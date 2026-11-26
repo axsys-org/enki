@@ -6,6 +6,7 @@
 (#bind g (#module clim-geometry))
 (#bind n (#module clim-native))
 (#bind r (#module clim-render))
+(#bind profile (#module clim-profile))
 (define (open title width height shader)
   (define window (n:resource "InputOpenWindow" [] [(n:bar title) width height 8224]))
   (define host (n:resource "InputSdlCreate" [] [1]))
@@ -37,25 +38,31 @@
 (define (pixel-matrix width height extent)
   [(g:div (g:integer (_0 extent)) (g:integer width)) g:zero g:zero
    (g:div (g:integer (_1 extent)) (g:integer height)) g:zero g:zero])
-(define (present session serial context width height drawing)
-  (If (Or (Nil width) (Nil height)) 0
+(define (present-cached session serial context width height drawing cache)
+  (If (Or (Nil width) (Nil height)) [0 cache]
     (begin
       (n:unit "GfxResetCommandPool" [(_5 session)] [])
       (define commands (n:resource "GfxBeginCommands" [(_5 session)] []))
       (define acquired (n:call "GfxAcquire" [commands] []))
       (define data (_1 acquired))
-      (Ifz (_0 (_1 data)) 0
+      (Ifz (_0 (_1 data)) [0 cache]
         (begin
           (define view (_0 (_2 acquired)))
           (define extent (_0 data))
           ;; Acquire supplies physical pixels, while the scene and hit testing
           ;; use logical points. Recompute even after a display-scale change.
-          (r:record (_3 session) commands (_4 session) (_7 session) context view
-            (_0 extent) (_1 extent) (pixel-matrix width height extent) drawing)
+          (define next-cache (r:record-cached (_3 session) commands (_4 session) (_7 session) context view
+            (_0 extent) (_1 extent) (pixel-matrix width height extent) drawing cache))
+          (DeepSeq next-cache 0)
           (n:unit "GfxEndCommands" [commands] [])
+          (define submit-start (profile:now 0))
+          (Seq submit-start 0)
           (n:unit "GfxSubmitAndPresent" [(_3 session) commands (_6 session)]
             [[1 [[1 1]] [] [1 [1 2] serial]]])
           ;; This fence protects command-pool reuse; no pixel readback follows.
           (n:unit "GfxWaitTimeline" [(_6 session)] [serial])
-          1)))))
-(#export open close events present pixel-matrix)
+          (profile:finish "gpu.submit-wait" submit-start)
+          [1 next-cache])))))
+(define (present session serial context width height drawing)
+  (_0 (present-cached session serial context width height drawing [])))
+(#export open close events present present-cached pixel-matrix)

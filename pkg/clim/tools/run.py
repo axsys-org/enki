@@ -22,6 +22,7 @@ p.add_argument('--timeout', type=int, default=180, help='per-phase timeout in se
 p.add_argument('--interactive', action='store_true', help='keep the native playground open')
 p.add_argument('--gpu', action='store_true', help='compile the matching Metal shader before the test')
 p.add_argument('--forbid-readback', action='store_true', help='fail if the test requests GPU pixels on the CPU')
+p.add_argument('--profile', action='store_true', help='record workbench and renderer phase timings in profile.csv')
 p.add_argument('--session', type=Path, help='reuse an isolated /tmp/enki-clim-* compiler snapshot')
 p.add_argument('--measure-memory', action='store_true', help='sample test-process resident KiB every 250 ms')
 p.add_argument('test', nargs='?', default='medium')
@@ -66,6 +67,9 @@ for directory in [work / 'src', *(d for d in (work / 'src').rglob('*') if d.is_d
     directory.chmod(0o755)
 for module in (root / 'src').glob('*.rvr'):
     shutil.copy2(module, work / 'src/reaver' / module.name)
+if a.profile:
+    profile_module = work / 'src/reaver/clim-profile.rvr'
+    profile_module.write_text(profile_module.read_text().replace('(define enabled 0)', '(define enabled 1)'))
 if a.forbid_readback:
     adapter = work / 'src/reaver/clim-native.rvr'
     adapter_source = adapter.read_text()
@@ -126,6 +130,9 @@ for phase, args, source in phases:
             r = subprocess.run(command, cwd=work, input=source, text=True, stdout=out,
                                stderr=out, timeout=None if a.interactive else a.timeout)
     log = (work / (phase + '.log')).read_text(errors='replace')
+    if a.profile and phase == 'test':
+        samples = re.findall(r'CLIM_PROFILE,([^,\n]+),(\d+)', log)
+        (work / 'profile.csv').write_text('phase,nanoseconds\n' + ''.join(f'{name},{ns}\n' for name, ns in samples))
     if r.returncode or re.search(r'\("ERROR"|wisp:|Read error:|ScannerError', log):
         print(log[-5000:])
         raise SystemExit(f'{phase} failed ({r.returncode}); see {work}')

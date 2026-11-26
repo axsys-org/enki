@@ -9,6 +9,7 @@
 (#bind h (#module clim-host))
 (#bind w (#module clim-window))
 (#bind jobs (#module clim-jobs))
+(#bind profile (#module clim-profile))
 ;; transition state event -> [state nativeActions closed? dirty?].
 ;; The finite mode accepts an explicit normalized replay trace for smoke tests.
 (define (run-sized title width height initialize transition drawing dimensions ticks trace)
@@ -16,13 +17,14 @@
   (define window (w:open title width height shader))
   (define context (n:resource "FontCreate" [] []))
   (define surface (_2 window))
-  (letrec ((loop (lambda (state tick serial dirty closed queue)
+  (letrec ((loop (lambda (state tick serial dirty closed queue render-cache)
     (DeepSeq state 0)
     (If (Or closed (And ticks (Ge tick ticks))) [state (Dec serial)]
       (begin
         (define extent (dimensions state))
-        (define presented (If dirty
-          (w:present window serial context (_0 extent) (_1 extent) (drawing state)) 0))
+        (define presentation (If dirty (profile:value "frame" (lambda (unused)
+          (w:present-cached window serial context (_0 extent) (_1 extent) (drawing state) render-cache))) [0 render-cache]))
+        (define presented (_0 presentation))
         ;; Submit before polling/closing: the frame count must not defer this
         ;; native effect until somebody inspects the returned result.
         (Seq presented 0)
@@ -34,15 +36,19 @@
           (Weld (If (Lt tick (Sz trace)) [(Up 2 surface (Ix tick trace))] [])
             [["Tick" (n:value "InputNow" [] []) surface 0 0 []]]))))
         (define next (foldl (lambda (acc event)
-          (define changed (transition (_0 acc) event))
+          (define changed (profile:value
+            (strcat ["event." (_0 event) (If (Eq (_0 event) "Key")
+              (strcat ["." (showNat (h:key-code (_5 event)))]) "")])
+            (lambda (unused) (transition (_0 acc) event))))
           (h:apply-actions (_1 window) surface (_1 changed))
           [(_0 changed) (Or (_1 acc) (_2 changed))
            (Or (_2 acc) (Or (_3 changed)
              (And (Eq (_0 event) "Surface") (includes (Eq (_1 (_5 event))) [1 2 4 5 7]))))])
           [state 0 0] events))
         (loop (_0 next) (Inc tick) (Add serial presented)
-          (Or (_2 next) (And dirty (Nil presented))) (_1 next) (_0 drained)))))))
-    (define result (loop (initialize window) 0 1 1 0 (i:queue 256)))
+          (Or (_2 next) (And dirty (Nil presented))) (_1 next) (_0 drained) (_1 presentation)))))))
+    (define initial (profile:value "initialize" (lambda (unused) (initialize window))))
+    (define result (loop initial 0 1 1 0 (i:queue 256) []))
     (Seq result 0)
     (n:unit "FontDestroy" [context] [])
     (w:close window)

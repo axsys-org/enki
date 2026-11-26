@@ -1,0 +1,18 @@
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind app (#module clim-workbench-app))
+(#bind g (#module clim-geometry))
+(define (key code) ["Key" 0 1 1 (If (Eq code 29) 2 0) [(Add 458752 code) 0 "Down" 0 0]])
+(define (repeat count events) (foldl Weld [] (gen count (lambda (i) events))))
+(define scroll-down ["Scroll" 0 1 0 0 [[(g:integer 750) (g:integer 80)] [g:zero (g:negative 40)] 1 5 0]])
+(define scroll-up (Up 5 [[(g:integer 750) (g:integer 80)] [g:zero (g:integer 40)] 1 5 0] scroll-down))
+;; Repeated edit/undo, caret motion, modal focus, then source-document scrolling.
+;; F2 uses the same editor replace path without fabricating OS IME revisions.
+(define trace (Weld (repeat 6 (map key [59 29 79 80 58 41]))
+  (Weld [(key 61)] (Weld (repeat 6 [scroll-down scroll-up]) [(key 64)]))))
+(define result (app:run (Add 3 (Sz trace)) trace))
+assert(Equal [0 0 0] (_1 result))
+assert(Gt (_2 result) 30)
+(Print "CLIM workbench-perf passed")

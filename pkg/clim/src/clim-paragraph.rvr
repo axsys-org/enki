@@ -19,10 +19,12 @@
 (define (font-for fonts bytes start end direction script language)
   (letrec ((go (lambda (index)
     (define font (Ix index fonts))
-    (define probe (n:value "FontShape" [(_0 font)]
-      [[1 bytes [start end] direction script language [] 0 0] 0]))
-    (If (Or (all (lambda (glyph) (Truth (_1 glyph))) (_1 probe))
-            (Eq (Inc index) (Sz fonts))) index (go (Inc index))))))
+    ;; The last face is selected even when it lacks a glyph. In the common
+    ;; single-font case, probing every grapheme cannot change that decision.
+    (If (Eq (Inc index) (Sz fonts)) index
+      (let ((probe (n:value "FontShape" [(_0 font)]
+        [[1 bytes [start end] direction script language [] 0 0] 0])))
+        (If (all (lambda (glyph) (Truth (_1 glyph))) (_1 probe)) index (go (Inc index))))))))
     (go 0)))
 ;; Resolve by whole grapheme, then coalesce adjacent font/script pieces so
 ;; ligatures and cursive shaping are not broken into individual characters.
@@ -105,6 +107,23 @@
       (And (Eq (Load8 (Sub end 2) bytes) 128)
            (includes (Eq (Load8 (Dec end) bytes)) [168 169])))) (Sub end 3))
     (else end)))
+;; Line fitting needs advances, not encoded outlines or caret geometry. Keep
+;; the same contextual bidi runs, fallback pieces and HB boundary flags as
+;; shape-line, and build full output only for the chosen line break.
+(define (measure-line fonts full start end size language direction)
+  (define bytes (n:slice full start end))
+  (define analysis (analyze bytes language direction []))
+  (define visual (_3 (analyze full language direction [start end])))
+  (define local-runs (map (lambda (run) (Up 1 (Sub (_1 run) start) (Up 0 (Sub (_0 run) start) run))) visual))
+  (foldl g:add g:zero (map (lambda (run)
+    (foldl g:add g:zero (map (lambda (piece)
+      (define font (Ix (_2 piece) fonts))
+      (define flags (Add (Ifz (_0 piece) 1 0) (If (Eq (_1 piece) (n:bar-size bytes)) 2 0)))
+      (define shaped (n:value "FontShape" [(_0 font)]
+        [[1 bytes [(_0 piece) (_1 piece)] (_2 run) (_3 piece) language [] flags 0] 0]))
+      (g:abs (g:mul (g:div size (g:integer (_2 font)))
+        (foldl g:add g:zero (map (lambda (glyph) (t:signed (_0 (_3 glyph)))) (_1 shaped))))))
+      (pieces fonts bytes analysis run language)))) local-runs)))
 (define (paragraph fonts bytes width size line-height rgba language direction)
   (If (Nil (And (And (Sz fonts) (all (lambda (font) (And (IsNat (_2 font)) (_2 font))) fonts)) (And (g:lt g:zero size)
     (And (g:lt g:zero line-height) (g:le g:zero width))))) (error "invalid-paragraph-style") 0)
@@ -112,22 +131,23 @@
   (define length (n:bar-size bytes))
   (define (shape start end) (shape-line fonts bytes analysis start (visible-end bytes start end)
     size rgba language direction))
+  (define (measure start end) (measure-line fonts bytes start (visible-end bytes start end) size language direction))
   (define (choose start candidates)
     (letrec ((go (lambda (remaining best)
       (Ifz (Sz remaining) best
-        (let* ((end (_0 remaining)) (shaped (shape start end)))
-          (If (g:le (_1 shaped) width)
-            (go (drop 1 remaining) [end shaped]) best))))))
+        (let ((end (_0 remaining)))
+          (If (g:le (measure start end) width)
+            (go (drop 1 remaining) [end]) best))))))
       (go candidates [])))
   (define (next-line start)
     (define mandatory (filter (lambda (b) (And (_1 b) (Gt (_0 b) start))) (_2 analysis)))
     (define limit (If (Sz mandatory) (_0 (_0 mandatory)) length))
     (define candidates (filter (lambda (x) (And (Gt x start) (Le x limit))) (map _0 (_2 analysis))))
     (define fit (choose start candidates))
-    (If (Sz fit) fit
+    (If (Sz fit) [(_0 fit) (shape start (_0 fit))]
       (let* ((graphemes (filter (lambda (x) (And (Gt x start) (Le x (_0 candidates)))) (_1 analysis)))
              (fit (choose start graphemes)))
-        (If (Sz fit) fit [(_0 graphemes) (shape start (_0 graphemes))]))))
+        (If (Sz fit) [(_0 fit) (shape start (_0 fit))] [(_0 graphemes) (shape start (_0 graphemes))]))))
   (define body-lines (letrec ((go (lambda (start out)
     (If (Ge start length) out
       (let ((line (next-line start)))
@@ -192,4 +212,4 @@
              (And (g:lt (_1 a) (_1 b)) (And (Ge low start) (Le high end))))
           (snoc (g:rect (_1 a) (_2 a) (g:sub (_1 b) (_1 a)) (_3 a)) out) out))
         [] (gen (Sub (Sz carets) 1) (lambda (i) i))))))
-(#export analyze paragraph shape-line caret hit visual-carets move selection)
+(#export analyze paragraph shape-line measure-line caret hit visual-carets move selection)

@@ -14,6 +14,16 @@
   (define serif (n:resource "FontOpenFont" [serif-face] [[0]]))
   (define fonts [[serif "DejaVuSerif" 2048] [sans "DejaVuSans" 2048]])
   (define white [g:one g:one g:one g:one])
+  ;; Fitting must match fully shaped advances, including contextual scripts,
+  ;; fallback faces and slices that start inside a bidi paragraph.
+  (foldl (lambda (unused source)
+    (define bytes (n:bar source))
+    (define analysis (p:analyze bytes (n:bar "en") 0 []))
+    (foldl (lambda (unused start)
+      (define end (n:bar-size bytes))
+      assert(Equal (p:measure-line fonts bytes start end (g:integer 16) (n:bar "en") 0)
+        (_1 (p:shape-line fonts bytes analysis start end (g:integer 16) white (n:bar "en") 0))))
+      0 (_1 analysis))) 0 ["office é" "العربية" "אבג abc" ""])
   (define (paragraph source width)
     (p:paragraph fonts (n:bar source) (g:integer width) (g:integer 16) (g:integer 24) white (n:bar "en") 0))
   (define mixed (paragraph "office é / العربية / עברית / Latin" 180))

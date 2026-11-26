@@ -71,8 +71,10 @@ nonzero is implemented. The renderer currently targets Metal with rectangular
 affine clips. Device errors propagate without mutating the immutable scene;
 automatic device recreation is not implemented. The offscreen reference API
 still reads pixels for captures. Live windows now draw directly at drawable
-resolution with GPU-only opacity layers and no CPU pixel readback; prepared
-resources are not yet cached. These remain explicit implementation gaps, not passing performance
+resolution with GPU-only opacity layers and no CPU pixel readback. Immutable
+layout, pane preparation and packed primitives are now reused, but GPU arenas
+are still allocated/uploaded per redraw and presentation waits for completion.
+These remain explicit implementation gaps, not passing performance
 or device-recovery claims. Paragraph bidi/fallback is implemented through ICU and HarfBuzz.
 
 Acceptance commands and golden tolerance are in README.md. The last acceptance

@@ -495,6 +495,14 @@ published record. `cache/get/put` provide a byte-budgeted LRU for prepared outpu
 keys must include every font, width, scale, registry and domain dependency.
 The runner drains bounded input/mailbox batches and submits only dirty frames.
 
+The live workbench reuses unchanged paragraphs, labels and presenter output.
+The renderer caches immutable pane preparation and packed primitives from the
+preceding frame, culls text outside pane clips, and flattens byte-tree uploads
+without repeatedly copying a growing buffer. Native opacity handles stay out
+of the caches. `--profile workbench-perf` records separate interaction, layout,
+preparation, packing and submission timings; see `perf/README.md` for the replay
+and measurement limits.
+
 The pure redisplay checks, native async publication and 1,200-frame differential
 GPU soak passed. Performance budgets are not met; measurements, raw samples,
 work counters and limitations are in [perf/README.md](perf/README.md).
