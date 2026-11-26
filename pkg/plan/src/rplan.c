@@ -24,6 +24,7 @@
 #include "axsys/fd.h"
 #include "axsys/util.h"
 #include "internal.h"
+#include "plan/canon.h"
 #include "plan/nat.h"
 #include "plan/store.h"
 #include "silo_internal.h"
@@ -54,6 +55,12 @@
 
 #define ARG(i) (t->vstack[ab + (i)])
 
+static bool unix_tool;
+
+void pl_rplan_unix_tool(void) {
+  unix_tool = true;
+}
+
 static int rp_write_all(pl_thread* t, int fd, const uint8_t* bytes,
                         size_t len) {
   pl_store* s = pl_heap_store(t->heap);
@@ -65,6 +72,8 @@ static int rp_write_all(pl_thread* t, int fd, const uint8_t* bytes,
     if (r < 0) {
       if (errno == EINTR)
         continue;
+      if (errno == EPIPE && unix_tool)
+        _exit(0);
       return -1;
     }
     if (r == 0) {
@@ -860,6 +869,12 @@ pl_val pl_op83_sleep(pl_thread* t, size_t ab) {
 
 /* ── op 83: deterministic cryptography ────────────────────────────────── */
 
+/* Validation and backend failures are PLAN exceptions, so Try can recover.
+ * The payload is a plain string nat (as with Throw), not a byte bar. */
+[[noreturn]] static void rp_crypto_raise(pl_thread* t, const char* message) {
+  pl_raise(t, pl_nat_from_bytes(t, (const uint8_t*)message, strlen(message)));
+}
+
 /* All byte strings are canonical bars (payload followed by 0x01).  Unlike
  * the permissive I/O decoder, crypto rejects missing/incorrect terminators.
  * In particular, 1 is the empty message and 0 is not a valid bar. */
@@ -888,13 +903,13 @@ static void rp_sodium_init(void) {
 static void rp_crypto_init(pl_thread* t) {
   if (pthread_once(&rp_sodium_once, rp_sodium_init) != 0 ||
       rp_sodium_status < 0)
-    pl_raise_msg(t, "crypto: sodium initialization failed");
+    rp_crypto_raise(t, "crypto: sodium initialization failed");
 }
 
 pl_val pl_op83_blake3(pl_thread* t, size_t ab) {
   size_t n;
   if (!rp_crypto_bar_size(ARG(0), &n))
-    pl_raise_msg(t, "Blake3: expected a byte bar");
+    rp_crypto_raise(t, "Blake3: expected a byte bar");
   uint8_t* message = rp_nat_bytes(ARG(0), true, &n);
   uint8_t digest[BLAKE3_OUT_LEN];
   blake3_hasher hasher;
@@ -908,7 +923,7 @@ pl_val pl_op83_blake3(pl_thread* t, size_t ab) {
 pl_val pl_op83_sha256(pl_thread* t, size_t ab) {
   size_t n;
   if (!rp_crypto_bar_size(ARG(0), &n))
-    pl_raise_msg(t, "Sha256: expected a byte bar");
+    rp_crypto_raise(t, "Sha256: expected a byte bar");
   rp_crypto_init(t);
   uint8_t* message = rp_nat_bytes(ARG(0), true, &n);
   uint8_t digest[crypto_hash_sha256_BYTES];
@@ -922,52 +937,64 @@ pl_val pl_op83_sha256(pl_thread* t, size_t ab) {
  * rebuilt from a stream.  Together they let a value leave one store and
  * arrive in another as the same pin, named by the same hash. */
 
-/* PinHash pin -> the pin's 32-byte content hash bar.  The pin is finalized
- * as Ice finalizes it: its closure is staged in this store and nothing is
- * published. */
+/* These observations finalize lazy PINs just like Ice, without publishing a
+ * root or committing the store. Non-PIN values get exactly one PIN wrapper. */
+static void pin_observe(pl_thread* t, size_t ab, const char* name) {
+  if (pl_as(PL_TAG_PIN, ARG(0)) == NULL) {
+    pl_val pin = pl_pin(t, ARG(0));
+    ARG(0) = pin;
+  }
+  if (pl_pin_is_hashed(ARG(0)))
+    return;
+  t->effect_epoch++;
+  char err[192] = {0};
+  if (!pl_store_save_pin(pl_heap_store(t->heap), ARG(0), NULL, err,
+                         sizeof(err)))
+    pl_raise_msgf(t, "%s: %s", name, err[0] != '\0' ? err : "store failure");
+}
+
 pl_val pl_op83_pin_hash(pl_thread* t, size_t ab) {
-  t->effect_epoch++; /* stages the closure, as Ice does */
-  if (pl_as(PL_TAG_PIN, ARG(0)) == NULL)
-    pl_raise_msg(t, "PinHash: expected a pin");
-  uint8_t hash[32];
-  char err[192] = {0};
-  if (!pl_store_save_pin(pl_heap_store(t->heap), ARG(0), hash, err,
-                         sizeof(err)))
-    pl_raise_msgf(t, "PinHash: %s", err[0] != '\0' ? err : "store failure");
-  return rp_bar(t, hash, sizeof(hash));
+  pin_observe(t, ab, "PinHash");
+  uint8_t digest[33];
+  memcpy(digest, pl_pin_hash(ARG(0)), 32);
+  digest[32] = 1;
+  return pl_nat_from_bytes(t, digest, sizeof(digest));
 }
 
-static const uint8_t* rp_pin_stream_hash(void* ctx, pl_val pin) {
-  AX_UNUSED(ctx);
-  return pl_pin_hash(pin);
-}
-
-/* PinBytes pin -> the canonical stream bar whose SHA-256 is the pin's hash.
- * Direct sub-pins are named in the stream by hash and are not included. */
 pl_val pl_op83_pin_bytes(pl_thread* t, size_t ab) {
-  t->effect_epoch++; /* stages the closure, as Ice does */
-  if (pl_as(PL_TAG_PIN, ARG(0)) == NULL)
-    pl_raise_msg(t, "PinBytes: expected a pin");
-  uint8_t hash[32];
-  char err[192] = {0};
-  if (!pl_store_save_pin(pl_heap_store(t->heap), ARG(0), hash, err,
-                         sizeof(err)))
-    pl_raise_msgf(t, "PinBytes: %s", err[0] != '\0' ? err : "store failure");
+  pin_observe(t, ab, "PinBytes");
+  pl_store* s = pl_heap_store(t->heap);
   pl_cell* p = pl_pin_resolved(pl_ptr(ARG(0)));
   uint8_t* bytes = NULL;
-  size_t len = 0;
-  uint8_t calculated[32];
-  if (!pl_silo_encode_buffer(pl_pin_body(p), pl_pin_subpins(p), pl_pin_npins(p),
-                             rp_pin_stream_hash, NULL, &bytes, &len, calculated,
-                             err, sizeof(err))) {
-    ax_arrfree(bytes);
-    pl_raise_msgf(t, "PinBytes: %s", err[0] != '\0' ? err : "encode failure");
+  size_t n = 0;
+  if (s->format == PL_STORE_FORMAT_NATIVE_V1 ||
+      s->format == PL_STORE_FORMAT_SILO_V1 ||
+      s->format == PL_STORE_FORMAT_BUNDLE_V1) {
+    uint8_t hash[32];
+    char err[192] = {0};
+    if (!pl_silo_encode_buffer(pl_pin_body(p), pl_pin_subpins(p),
+                               pl_pin_npins(p), NULL, NULL, &bytes, &n, hash,
+                               err, sizeof(err))) {
+      ax_arrfree(bytes);
+      pl_raise_msgf(t, "PinBytes: %s", err);
+    }
+    if (memcmp(hash, pl_pin_hash(ARG(0)), sizeof(hash)) != 0) {
+      ax_arrfree(bytes);
+      pl_raise_msg(t, "PinBytes: stream does not hash to the pin");
+    }
+  } else {
+    char* text = pl_canonize(ax_allocator_system(), pl_pin_body(p), &n);
+    ax_arrsetlen(bytes, n);
+    memcpy(bytes, text, n);
+    ax_free(ax_allocator_system(), text);
   }
-  if (memcmp(calculated, hash, sizeof(hash)) != 0) {
+  /* A bar is a nat with a high 0x01 sentinel, preserving trailing zeros. */
+  if (n >= (uint64_t)PL_HDR_META_MAX * 8) {
     ax_arrfree(bytes);
-    pl_raise_msg(t, "PinBytes: stream does not hash to the pin");
+    pl_raise_msg(t, "PinBytes: output too large");
   }
-  pl_val out = rp_bar(t, bytes, len);
+  ax_arrpush(bytes, 1);
+  pl_val out = pl_nat_from_bytes(t, bytes, n + 1);
   ax_arrfree(bytes);
   return out;
 }
@@ -1204,7 +1231,8 @@ pl_val pl_op83_blake3_keyed(pl_thread* t, size_t ab) {
   size_t key_n, n;
   if (!rp_crypto_bar_size(ARG(0), &key_n) || key_n != BLAKE3_KEY_LEN ||
       !rp_crypto_bar_size(ARG(1), &n))
-    pl_raise_msg(t, "Blake3Keyed: expected a 32-byte key bar and message bar");
+    rp_crypto_raise(t,
+                    "Blake3Keyed: expected a 32-byte key bar and message bar");
   uint8_t* message = rp_nat_bytes(ARG(1), true, &n);
   uint8_t key[BLAKE3_KEY_LEN];
   uint8_t digest[BLAKE3_OUT_LEN];
@@ -1224,7 +1252,7 @@ pl_val pl_op83_blake3_keyed(pl_thread* t, size_t ab) {
 pl_val pl_op83_hmac_sha256(pl_thread* t, size_t ab) {
   size_t key_n, n;
   if (!rp_crypto_bar_size(ARG(0), &key_n) || !rp_crypto_bar_size(ARG(1), &n))
-    pl_raise_msg(t, "HmacSha256: expected key and message byte bars");
+    rp_crypto_raise(t, "HmacSha256: expected key and message byte bars");
   rp_crypto_init(t);
   uint8_t* message = rp_nat_bytes(ARG(1), true, &n);
   uint8_t* key = rp_nat_bytes(ARG(0), true, &key_n);
@@ -1252,7 +1280,7 @@ static void rp_ed25519_keypair(pl_val seed_bar, uint8_t* pk, uint8_t* sk) {
 pl_val pl_op83_ed25519_public_key(pl_thread* t, size_t ab) {
   size_t n;
   if (!rp_crypto_bar_size(ARG(0), &n) || n != crypto_sign_ed25519_SEEDBYTES)
-    pl_raise_msg(t, "Ed25519PublicKey: expected a 32-byte seed bar");
+    rp_crypto_raise(t, "Ed25519PublicKey: expected a 32-byte seed bar");
   rp_crypto_init(t);
   uint8_t pk[crypto_sign_ed25519_PUBLICKEYBYTES];
   uint8_t sk[crypto_sign_ed25519_SECRETKEYBYTES];
@@ -1267,7 +1295,8 @@ pl_val pl_op83_ed25519_sign(pl_thread* t, size_t ab) {
   if (!rp_crypto_bar_size(ARG(0), &seed_n) ||
       seed_n != crypto_sign_ed25519_SEEDBYTES ||
       !rp_crypto_bar_size(ARG(1), &n))
-    pl_raise_msg(t, "Ed25519Sign: expected a 32-byte seed bar and message bar");
+    rp_crypto_raise(t,
+                    "Ed25519Sign: expected a 32-byte seed bar and message bar");
   rp_crypto_init(t);
   uint8_t* message = rp_nat_bytes(ARG(1), true, &n);
   uint8_t pk[crypto_sign_ed25519_PUBLICKEYBYTES];
@@ -1279,7 +1308,7 @@ pl_val pl_op83_ed25519_sign(pl_thread* t, size_t ab) {
   sodium_memzero(sk, sizeof(sk));
   free(message);
   if (rc != 0)
-    pl_raise_msg(t, "Ed25519Sign: signing failed");
+    rp_crypto_raise(t, "Ed25519Sign: signing failed");
   return rp_bar(t, signature, sizeof(signature));
 }
 
