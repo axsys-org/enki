@@ -418,3 +418,25 @@ The actor suite passed 28 tests / 6403 assertions in single-threaded and
 multi-threaded modes. `jobs` and native `async-app` pass: input proceeds during
 a long job, stale output is rejected, hits remain on the published tree, and
 the accepted replacement is displayed before teardown.
+
+## Frames and local text buffers
+
+`clim-frame` arranges Pane providers with Split and Tabs trees. Placements use
+logical edge rectangles and explicit safe insets; focus traversal visits visible
+panes. Modal stacks restore focus, navigation history is bounded to 64 entries,
+and close returns capture/acquisition cancellation, subscription release and
+resource-destruction actions exactly once. The owning foot delivers these
+actions. `accessibility` exposes roles, labels, values, actions, focus and bounds
+as immutable data; a platform accessibility bridge remains deferred.
+
+`clim-editor` is a byte-indexed immutable piece table, limited to 256 KiB per
+document. Undo/redo retain at most 64 snapshots and 4 MiB of accounted document
+bytes. `clim-editor-native` prepares ICU grapheme boundaries and validates UTF-8
+at the explicit boundary. Replace/select reject stale analyses or interior
+cluster positions. IME preedit is separate from committed text and creates one
+undo step on commit. Save requests carry path, namespace revision, edit serial
+and text; acknowledging an older edit cannot mark newer edits clean.
+
+`editor` and `frame` acceptance tests passed, including combining marks,
+Arabic composition/cancellation, stale ranges, undo/redo, bounded history,
+resize/safe insets, keyboard focus, active-modal closure and repeated lifecycle.
