@@ -30,7 +30,8 @@ Layout remains exact; raster conversion belongs at the native boundary.
 ## Drawing
 
 `clim-medium` exports `empty`, `fill`, `stroke`, `glyphs`, `image`, `group`,
-`transform`, `clip`, `opacity`, `bounds`, and `commands`. Paths use tagged
+`transform`, `clip`, `opacity`, `bounds`, `commands`, `push-transform`,
+`pop-transform`, and `from-commands`. Paths use tagged
 `Move`, `Line`, `Quadratic`, `Cubic`, and `Close` segments. Colors are straight
 RGBA scalar tuples in linear light; native compositing must premultiply and
 use linear render targets, converting at presentation. Clips are rectangles
@@ -40,6 +41,26 @@ Bounds use the control-point hull for curves and conservatively inflate
 strokes for caps and miter limits. Drawing order is retained. `commands`
 brackets opacity with `BeginLayer`/`EndLayer`: the backend must composite an
 isolated layer once. It cannot push alpha into overlapping children.
+
+`push-transform(matrix)` and `pop-transform` construct scoped commands;
+`from-commands` validates matching transforms, clips and layers and builds a
+normal immutable drawing. Nested scopes compose in parent-to-child order;
+a pop restores the parent's transform. Underflow, mismatched pops and unclosed
+scopes are errors. For example:
+
+```lisp
+(m:from-commands
+  [(m:push-transform pane-matrix)
+   (m:push-transform scroll-matrix)
+   document-drawing
+   m:pop-transform
+   heading-drawing
+   m:pop-transform])
+```
+
+This is equivalent to nested `transform` drawings, so existing drawings use the
+same renderer without conversion. `commands` also emits `PushClip`/`PopClip`
+and `BeginLayer`/`EndLayer`; `from-commands` accepts these scopes.
 
 Shaped runs retain text, glyph positions, clusters, direction and immutable
 font identity. Images refer to foot-local cache keys. Resource handles must
@@ -102,6 +123,22 @@ is reported as a native error; automatic device recreation remains pending.
 Native resource caching and performance work belong to the later retained
 renderer. The 64-live-GPU-heap Metal limit includes closed heaps retained by
 ranges or submitted work, and is checked before entering the native library.
+
+The live renderer caches local encoded primitive blocks by drawing-tree
+occurrence. Ancestor transforms and clips are separate scope records, shared
+by every glyph in a run and applied by the vertex/fragment shaders. Moving a
+pane, scrolling, changing a clip or changing drawable scale reuses its local
+blocks. Run visibility is recomputed; an encoded run remains cached while
+clipped out and can re-enter without encoding again. Paint/content changes
+invalidate the corresponding local blocks. Native opacity resources never
+enter the retained cache; unaffected siblings can still be reused.
+
+This cache is immutable CPU data, scoped to the current drawing tree. It is
+not persistent GPU storage: every presented frame still allocates and uploads
+an arena containing visible blocks, an instance offset table and scope records.
+Transforms are composed per drawing run on the CPU, then combined with local
+glyph transforms on the GPU. This avoids per-glyph CPU matrix rebuilding;
+it does not eliminate tree traversal, visibility work or full-frame upload.
 
 `direct-render` compares the live recording path against the reference at
 1×, 1.5× and 2×, checks nested opacity and sRGB output, and distinguishes native

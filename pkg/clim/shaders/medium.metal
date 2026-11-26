@@ -15,17 +15,30 @@ struct Root {
   uint4 reserved;
   float2 viewport, pad;
 };
+struct Scope { float4 affine0, affine1; uint clip_count; uint pad0, pad1, pad2; };
 struct Varyings {
   float4 position [[position]];
   float2 uv;
   uint primitive_offset [[flat]];
+  uint scope_offset [[flat]];
 };
 vertex Varyings medium_vertex(uint vid [[vertex_id]], uint instance [[instance_id]],
                               constant Root& root [[buffer(0)]]) {
-  const uint offset = root.reserved.x
-      ? reinterpret_cast<const device uint*>(root.base + 48)[instance] : 0;
+  const bool scoped = root.reserved.y != 0;
+  const uint2 entry = scoped
+      ? reinterpret_cast<const device uint2*>(root.base + 48)[instance] : uint2(0);
+  const uint offset = scoped ? entry.x : (root.reserved.x
+      ? reinterpret_cast<const device uint*>(root.base + 48)[instance] : 0);
   const device uchar* base = root.base + offset;
-  const Item item = *reinterpret_cast<const device Item*>(base + 48);
+  Item item = *reinterpret_cast<const device Item*>(base + 48);
+  if (scoped) {
+    const Scope scope = *reinterpret_cast<const device Scope*>(root.base + entry.y);
+    float3 x = item.affine0.xyz, y = item.affine1.xyz;
+    item.affine0.xyz = scope.affine0.x * x + scope.affine0.y * y
+                      + float3(0, 0, scope.affine0.z);
+    item.affine1.xyz = scope.affine1.x * x + scope.affine1.y * y
+                      + float3(0, 0, scope.affine1.z);
+  }
   const uint corners[6] = {0, 1, 2, 2, 1, 3};
   uint corner = corners[vid % 6];
   float2 uv = mix(item.bounds.xy, item.bounds.zw,
@@ -52,6 +65,7 @@ vertex Varyings medium_vertex(uint vid [[vertex_id]], uint instance [[instance_i
   out.position = float4(pos * 2 / root.viewport - 1, 0, 1);
   out.uv = uv;
   out.primitive_offset = offset;
+  out.scope_offset = scoped ? entry.y : 0;
   return out;
 }
 float4 image_pixel(const device short4* atlas, int2 p, uint width, uint height) {
@@ -68,6 +82,16 @@ fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[
     float2 p = float2(dot(clip.inverse0.xyz,float3(in.position.xy,1)),
                       dot(clip.inverse1.xyz,float3(in.position.xy,1)));
     if (any(p < clip.bounds.xy) || any(p >= clip.bounds.zw)) discard_fragment();
+  }
+  if (in.scope_offset) {
+    const device uchar* scope_base = root.base + in.scope_offset;
+    const Scope scope = *reinterpret_cast<const device Scope*>(scope_base);
+    for (uint i = 0; i < scope.clip_count; ++i) {
+      Clip clip = reinterpret_cast<const device Clip*>(scope_base + 48)[i];
+      float2 p = float2(dot(clip.inverse0.xyz, float3(in.position.xy, 1)),
+                        dot(clip.inverse1.xyz, float3(in.position.xy, 1)));
+      if (any(p < clip.bounds.xy) || any(p >= clip.bounds.zw)) discard_fragment();
+    }
   }
   Item item = *reinterpret_cast<const device Item*>(base + 48);
   // Mode 3 is an isolated layer copied into GPU-only storage. Its pointer is

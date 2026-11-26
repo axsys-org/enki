@@ -251,26 +251,121 @@
     ((Eq (Hd drawing) "Group") (all cacheable? (_0 drawing)))
     ((includes (Eq (Hd drawing)) ["Transform" "Clip"]) (cacheable? (_1 drawing)))
     (else 1)))
+(define (scope-bytes matrix clips)
+  (n:weld-many [(affine-bytes matrix)
+    (n:store32 0 (Sz clips) (n:zeros 16))
+    (n:weld-many (map clip-bytes clips))]))
+;; A cache node is [drawing [matrix clips] packets children local]. Packets are
+;; [scope-bytes blocks layer-primitives]. Local blocks never contain an ancestor
+;; transform, ancestor clip, viewport size, or native resource handle.
+;; Children retain their own caches even while clipped out. Only one tree lives.
+(define (prepare-scoped context raster matrix clips drawing previous)
+  (define same (And (Sz previous) (Equal drawing (_0 previous))))
+  (define state [matrix clips])
+  (define reusable (And same (Equal state (_1 previous))))
+  (If reusable previous
+    (let* ((op (Hd drawing))
+           (prior-children (If (And (Sz previous) (Eq op (Hd (_0 previous)))) (_3 previous) []))
+           (child-prior (lambda (i) (If (Lt i (Sz prior-children)) (Ix i prior-children) [])))
+           (old-local (If same (_4 previous) [])))
+      (define (node packets children local) [drawing state packets children local])
+      (define (branch children)
+        (node (foldl Weld [] (map _2 children)) children []))
+      (cond
+        ((Or (Nil (Sz (g:inverse matrix))) (Eq op "Empty")) (node [] prior-children old-local))
+        ((Eq op "Group")
+          (branch (gen (Sz (_0 drawing)) (lambda (i)
+            (prepare-scoped context raster matrix clips (Ix i (_0 drawing)) (child-prior i))))))
+        ((Eq op "Transform")
+          (branch [(prepare-scoped context raster (g:compose matrix (_0 drawing)) clips
+            (_1 drawing) (child-prior 0))]))
+        ((Eq op "Clip")
+          (If (Nil (Sz (_0 drawing))) (node [] prior-children old-local)
+            (branch [(prepare-scoped context raster matrix
+              (snoc [(_0 (g:inverse matrix)) (_0 drawing)] clips) (_1 drawing) (child-prior 0))])))
+        ;; Isolation still renders once in device space. Never retain its native
+        ;; resources in the immutable cache; the enclosing cache is scrubbed.
+        ((Eq op "Opacity")
+          (let ((primitives (prepare context raster matrix clips drawing)))
+            (force-primitives primitives)
+            (node [[(scope-bytes g:identity [])
+              (map (lambda (p) (primitive-bytes p 0 0)) primitives) primitives]] [] [])))
+        (else
+          ;; Cull runs before expanding glyphs. A previously encoded run remains
+          ;; cached while invisible, so scrolling it back in needs no repacking.
+          (If (Nil (visible? matrix (m:geometric-bounds drawing) clips))
+            (node [] [] old-local)
+            (let ((local (If (Sz old-local) old-local
+              (let ((primitives (prepare context raster g:identity [] drawing)))
+                [(map (lambda (p) (primitive-bytes p 0 0)) primitives)]))))
+              (DeepSeq local 0)
+              (node [[(scope-bytes matrix clips) (_0 local) []]] [] local))))))))
+(define (clean-scoped node)
+  ;; Opacity packets contain transient handles. Invalidate every ancestor's
+  ;; aggregate while preserving independent siblings and immutable local data.
+  (If (cacheable? (_0 node)) node
+    [(_0 node) [] [] (map clean-scoped (_3 node)) []]))
+(define (upload-scoped device packets width height)
+  (define count (foldl Add 0 (map (lambda (p) (Sz (_1 p))) packets)))
+  (If (Gt count 16384) (error "frame-primitive-budget") 0)
+  ;; Instance table entries are [block-offset scope-offset]. Each run shares one
+  ;; scope record; local blocks and encoded glyph data are copied unchanged.
+  (define table-size (Mul 16 (Div (Add (Mul 8 count) 15) 16)))
+  ;; state=[next-offset table-fragments payload-fragments relocations handles]
+  (define packed (foldl (lambda (state packet)
+    (define scope-offset (_0 state))
+    (define blocks (_1 packet))
+    (define primitives (_2 packet))
+    (foldl (lambda (acc i)
+      (define block (Ix i blocks))
+      (define layer (And (Lt i (Sz primitives)) (Eq 3 (_0 (Ix i primitives)))))
+      [(Add (_0 acc) (n:bar-size block))
+       (snoc (n:weld-bars (n:store32 0 (_0 acc) (n:zeros 4))
+                         (n:store32 0 scope-offset (n:zeros 4))) (_1 acc))
+       (snoc block (_2 acc))
+       (If layer (snoc [(Add (_0 acc) 16) (Add 2 (Sz (_4 acc)))] (_3 acc)) (_3 acc))
+       (If layer (snoc (_1 (_4 (Ix i primitives))) (_4 acc)) (_4 acc))])
+      [(Add scope-offset (n:bar-size (_0 packet))) (_1 state)
+       (snoc (_0 packet) (_2 state)) (_3 state) (_4 state)] (gen (Sz blocks) (lambda (i) i))))
+    [(Add 48 table-size) [] [] [[0 1]] []] packets))
+  (If (Gt (_0 packed) 67108864) (error "frame-upload-budget") 0)
+  (define header (n:weld-bars
+    (n:store32 20 1 (n:store32 16 count (n:zeros 32)))
+    (n:float-bar [(g:integer width) (g:integer height) g:zero g:zero])))
+  (define bytes (n:weld-many (Weld [header]
+    (Weld (_1 packed) (Weld [(n:zeros (Sub table-size (Mul 8 count)))] (_2 packed))))))
+  (define heap (n:resource "GfxCreateGpuHeap" [device] [(_0 packed) 0]))
+  (define cpu (n:resource "GfxGpuHeapCpuRange" [heap] []))
+  (define gpu (n:resource "GfxGpuHeapRange" [heap] []))
+  (n:unit "GfxUploadRelocated" (Weld [cpu gpu] (_4 packed)) [0 bytes (_3 packed)])
+  (foldl (lambda (unused packet)
+    (foldl (lambda (unused primitive)
+      (If (Eq (_0 primitive) 3)
+        (begin (n:unit "GfxRelease" [(_1 (_4 primitive))] [])
+          (n:unit "GfxDestroyGpuHeap" [(_0 (_4 primitive))] [])) 0)) 0 (_2 packet))) 0 packets)
+  [heap cpu gpu count])
 (define (record-cached device commands pso layer-pso context view width height matrix drawing previous)
   (define start (profile:now 0))
   (Seq start 0)
-  ;; Cache immutable preparation by top-level occurrence (workbench pane).
-  ;; Opacity contains transient GPU handles and is always prepared afresh.
-  (define children (If (Eq (Hd drawing) "Group") (_0 drawing) [drawing]))
-  (define old (If (Gt (Sz previous) 3) (_3 previous) []))
-  (define nodes (gen (Sz children) (lambda (i)
-    (define child (Ix i children))
-    (define key [matrix child])
-    (define prior (If (Lt i (Sz old)) (Ix i old) []))
-    (define safe (cacheable? child))
-    [key (If (And (Sz prior) (Equal key (_0 prior))) (_1 prior)
-      (prepare context (gpu-layer device commands layer-pso width height) matrix [] child)) safe])))
-  (define primitives (foldl Weld [] (map _1 nodes)))
-  (force-primitives primitives)
+  (define node (prepare-scoped context (gpu-layer device commands layer-pso width height)
+    matrix [] drawing previous))
+  ;; Force packet bytes, excluding opaque layer handles.
+  (foldl (lambda (unused p) (DeepSeq (take 2 p) 0)) 0 (_2 node))
   (profile:finish "gpu.prepare" start)
-  (define packed (record-pass-cached device commands pso view width height primitives previous))
-  (define next (snoc (map (lambda (node) (If (_2 node) (take 2 node) [])) nodes) packed))
+  (define pack-start (profile:now 0))
+  (Seq pack-start 0)
+  (define arena (upload-scoped device (_2 node) width height))
+  (Seq arena 0)
+  (profile:finish "gpu.pack-upload" pack-start)
+  (define pass (Up 1 [[1 (ref 1) 1 0 [0 0 0 0]]]
+    (n:value "GfxDefaultRenderingDesc" [] [])))
+  (n:unit "GfxBeginRenderPass" [commands view] [pass 0])
+  (n:unit "GfxBindPso" [commands pso] [])
+  (draw-uploaded commands arena)
+  (release-uploaded arena)
+  (n:unit "GfxEndRenderPass" [commands] [])
+  (define next (clean-scoped node))
   (DeepSeq next next))
 (define (record device commands pso layer-pso context view width height matrix drawing)
   (record-cached device commands pso layer-pso context view width height matrix drawing []))
-(#export pipeline pipeline-format render frame prepare segment draw-primitive record record-cached)
+(#export pipeline pipeline-format render frame prepare segment draw-primitive record record-cached prepare-scoped)

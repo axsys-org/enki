@@ -110,6 +110,42 @@
      [384 240 (m:clip [g:zero g:zero (g:integer 140) (g:integer 200)] scene)]
      [384 240 (m:group [scene (gallery:rectangle 0 0 80 40 [g:one g:zero g:zero g:one])])]
      [384 240 (m:opacity (g:scalar 0 1 2) scene)] [768 480 scene] [768 480 scene]])
+  ;; The public push/pop stream applies transforms only within each scope.
+  ;; Exercise deferred composition, nested clips, singular scopes, images and
+  ;; layer isolation against the independently flattened reference renderer.
+  (define translation [g:one g:zero g:zero g:one (g:integer 12) (g:integer 9)])
+  (define shear [g:one (g:scalar 0 1 4) (g:scalar 1 1 8) g:one (g:integer 20) g:zero])
+  (define reflection [(g:negative 1) g:zero g:zero g:one (g:integer 64) g:zero])
+  (define singular [g:zero g:zero g:zero g:zero g:zero g:zero])
+  (define scoped (m:from-commands [(m:push-transform translation)
+    (m:push-transform shear) solid m:pop-transform
+    (m:push-transform reflection) (m:clip [g:zero g:zero (g:integer 24) (g:integer 24)] solid) m:pop-transform
+    m:pop-transform (m:push-transform singular) solid m:pop-transform
+    (m:transform [g:one g:zero g:zero g:one (g:integer 4) (g:integer 48)] solid)]))
+  (foldl (lambda (unused scale)
+    (define extent (Mul 128 scale))
+    assert(Equal (capture extent extent 128 128 9 scoped)
+      (r:render device linear context extent extent (g:integer scale) scoped))) 0 [1 2])
+  (define image-scene (m:clip [g:zero g:zero (g:integer 100) (g:integer 100)]
+    (m:transform shear (m:group [upscaled (m:opacity (g:scalar 0 1 2) solid)]))))
+  assert(Equal (capture 128 128 128 128 9 image-scene)
+    (r:render device linear context 128 128 g:one image-scene))
+  ;; Fill preparation needs a native context. Reusing a cached local block with
+  ;; an invalid context proves a scope change does not invoke path encoding.
+  (define no-layer (lambda (x) (error "unexpected-layer")))
+  (define local-cache (r:prepare-scoped context no-layer g:identity [] solid []))
+  (define moved-cache (r:prepare-scoped 0 no-layer translation [] solid local-cache))
+  assert(Equal (map _1 (_2 local-cache)) (map _1 (_2 moved-cache)))
+  assert(Nil (Equal (map _0 (_2 local-cache)) (map _0 (_2 moved-cache))))
+  ;; Leaving and re-entering the viewport retains the encoded local block.
+  (define outside [[g:identity [(g:integer 200) (g:integer 200) (g:integer 220) (g:integer 220)]]])
+  (define hidden-cache (r:prepare-scoped 0 no-layer translation outside solid moved-cache))
+  assert(Equal [] (_2 hidden-cache))
+  (define shown-cache (r:prepare-scoped 0 no-layer translation [] solid hidden-cache))
+  assert(Equal (_2 moved-cache) (_2 shown-cache))
+  (define (fails f) (Truth (Hd (Try f 0))))
+  assert(fails (lambda (x) (r:prepare-scoped 0 no-layer translation []
+    (gallery:rectangle 0 0 32 32 [g:one g:zero g:zero g:one]) shown-cache)))
   ;; Window-format blending stays linear; sRGB conversion occurs at the target.
   (define gray (gallery:rectangle 0 0 32 32
     [(g:scalar 0 1 2) (g:scalar 0 1 2) (g:scalar 0 1 2) g:one]))

@@ -115,3 +115,62 @@ all 13 visible rows, never 100k hidden rows. Metadata changes conservatively
 invalidate the root. `Equal` uses the runtime pointer fast path for shared
 records; a separate RefEq primop is not implemented. Visit counters count
 record-walk calls, not internal equality comparisons.
+
+## Scoped transforms
+
+The push/pop transform implementation separates each drawing run's ancestor
+transform and clips from its cached local primitive blocks. Local blocks survive
+scrolling, drawable scale changes and temporary invisibility. The shader composes
+the run transform with each glyph's local matrix. Draw order, affine clipping
+and isolated opacity remain unchanged. Workbench placement uses the public
+`push-transform` / `pop-transform` / `from-commands` interface.
+
+The baseline below is revision `a9b4655`. Both native replays used a 960×560
+logical / 1920×1120 drawable window, release SLJIT, readback forbidden, and the
+same trace extended from six to twenty repetitions (163 presented frames).
+To repeat, copy the test to a temporary runner checkout and replace both
+`(repeat 6` occurrences in `tests/workbench-perf.rvr` with `(repeat 20`, then
+use the profiling command above. Keep the shader and source copies matched.
+
+Raw chronological samples: `workbench-transform-before.csv` and
+`workbench-transform-after.csv`. The companion `workbench-transform-frames.csv`
+labels frames by replay tick/action. There are 40 scroll frames and 20 frames
+per repeated keyboard action. Incidental native events can change the total
+number of non-frame samples. These remain single-run observations on a shared
+machine, not physical input-to-photon measurements or a 60 Hz guarantee.
+
+| Frame action | before median ms | after median ms | before p95 ms | after p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| source scroll | 73.27 | 25.36 | 88.93 | 43.06 |
+| insert | 18.36 | 7.38 | 21.51 | 13.31 |
+| undo | 17.39 | 6.42 | 35.53 | 7.88 |
+| caret right | 5.82 | 5.19 | 6.40 | 6.28 |
+| caret left | 5.87 | 5.19 | 6.21 | 20.23 |
+| open palette | 26.08 | 13.32 | 42.86 | 20.04 |
+| close palette | 18.44 | 6.40 | 37.00 | 7.44 |
+| all frames | 18.78 | 7.38 | 86.30 | 39.17 |
+
+Mean scroll frame time fell from 74.58 to 28.56 ms. Mean packing/upload fell
+from 45.25 to 6.96 ms; preparation fell from 27.09 to 19.50 ms. First-time local
+block encoding now happens within `gpu.prepare`, so phase labels alone are not
+an apples-to-apples comparison for cold or content-changing frames. Complete
+frame times have the same boundary. The scroll comparison includes first visits
+to newly visible runs. Occasional allocation/scheduling pauses remain, including
+the caret-left tail shown above; they were not removed from the samples.
+
+Remaining work includes CPU tree traversal, visibility and run-scope updates,
+plus assembling, allocating and uploading a complete frame arena. This is not
+persistent GPU geometry. Cold initialization (66.3 s in this after run) and
+first source opening (464 ms of event handling before rendering) remain separate
+startup/layout costs. They are not claimed as transform-interface improvements.
+
+Validation covers command stack balance/restoration; nested transforms,
+reflection, shear and singular scopes; clips inside/outside transforms;
+images and isolated layers; exact reference pixels at 1×/1.5×/2×; cached
+versus fresh redraws across content/paint/size changes; and encoding reuse
+while moving out of and back into the viewport. The reuse test deliberately
+passes an invalid native encoding context after the first frame, proving that
+scope-only changes do not re-encode paths. Native object counts return to zero.
+The no-readback replay, focus/resize/reopen lifecycle test and full workbench
+editing/saving/inspection/registry acceptance also passed. The 1× and 2×
+playground golden captures have zero differing channel values.
