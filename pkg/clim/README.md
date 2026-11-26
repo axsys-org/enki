@@ -285,3 +285,43 @@ nix develop --command python3 pkg/clim/tools/run.py \
   --timeout 600 --gpu browser-app
 # Add --interactive to keep the browser open.
 ```
+
+## Semantic presentations and scoped definitions
+
+`clim-registry.entry` records ID, kind, scope, optional exact Shrine type ID,
+optional view ID, priority, revision, source, provenance and implementation.
+`install` returns a new bounded registry snapshot; `revoke` removes a scoped
+entry. Resolution ranks scope depth, exact-match specificity, then priority.
+Ties produce an explicit ambiguity with a deterministic trace. IDs use the
+existing `shrine-brand` codec; untyped PLAN representations use the generic
+fallback. No subtype relation is invented.
+
+`clim-present.local` and `reference` distinguish local values from namespace
+paths with Current/Historical mode and revision. `present` accepts a registry,
+scope, snapshot validator, label preparation function, reference, view and
+occurrence key. Presenters return `[labelOrRecord, childRequests]`; requests are
+`[ObjectRef, view, key]`. Arbitrary records are supported. Generic inspection
+covers numbers, apps, laws, pins and unknown nominal values. Recursion is
+limited to depth 8 and 256 semantic occurrences, with cycle diagnostics.
+
+The result contains the record, a separately built semantic occurrence index,
+diagnostics and remaining budget. `at` intersects record hits with that index,
+returning nested child and parent candidates. Reserved annotations supplied by
+custom output are stripped; annotations alone cannot forge semantic identity
+or grant authority. Stale references and failing/ambiguous presenters remain
+inspectable diagnostics. Command execution must revalidate references.
+
+```sh
+python3 pkg/clim/tools/run.py present
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --gpu inspector-app
+# --interactive keeps the inspector open; P installs an independent presenter.
+```
+
+Both tests passed. The native inspector selects the same reference through
+three distinct view occurrences, installs a scoped presenter, redraws, and
+checks resource cleanup. Pure tests additionally cover nested selection,
+fallback, unknown nominal values, ambiguity independent of installation order,
+scoped overrides, cycles, stale references, renderer failure, arbitrary records
+and forged annotations.
