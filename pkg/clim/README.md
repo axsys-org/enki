@@ -3,8 +3,9 @@
 This directory implements the PLAN side of `shrine-clim-spec.md`. See
 [GAPS.md](GAPS.md) for the inspected repository mapping and acceptance ledger.
 
-The current executable portion is the immutable drawing algebra and exact
-2D geometry. It is not yet a graphical playground or a complete M0 renderer.
+The executable portion includes exact geometry, the immutable drawing algebra,
+a native Metal renderer, shaping and an interactive graphics playground.
+Later semantic interface milestones are tracked in the acceptance ledger.
 
 ```sh
 python3 pkg/clim/tools/run.py --wisp build/nogfx-full/bin/wisp \
@@ -43,3 +44,55 @@ isolated layer once. It cannot push alpha into overlapping children.
 Shaped runs retain text, glyph positions, clusters, direction and immutable
 font identity. Images refer to foot-local cache keys. Resource handles must
 never be embedded in a drawing or persisted with semantic state.
+
+## Native rendering and playground
+
+`clim-render.render(device, pso, context, width, height, scale, drawing)` returns
+an immutable premultiplied **linear RGBA8** byte bar. `clim-window` converts to
+sRGB at the native swapchain. `pipeline` compiles the supplied matching Metal
+library into a device-local PSO. `frame` is the full-recompute reference; group
+opacity uses an isolated offscreen layer. Native allocations are transient,
+explicitly closed and retained by commands until their completion fence.
+All glyphs and paths in a frame share one upload arena. Bounds include a
+conservative two-device-pixel margin; `bounds-at-scale` accepts the target
+scale, while `geometric-bounds` omits that raster margin.
+
+`clim-text.shape` preserves UTF-8 source clusters, glyph advances/offsets,
+direction, an immutable font key and encoded glyph data. Its result contains
+no font handle and survives font closure. This is run shaping; paragraph bidi
+and fallback selection are tracked separately for M3.
+
+Build the graphics-enabled `wisp` in the Nix shell, then run:
+
+```sh
+nix develop --command python3 pkg/clim/tools/run.py medium
+nix develop --command python3 pkg/clim/tools/run.py native
+nix develop --command python3 pkg/clim/tools/run.py --gpu render
+nix develop --command python3 pkg/clim/tools/run.py --gpu fonts
+nix develop --command python3 pkg/clim/tools/run.py --gpu playground
+nix develop --command python3 pkg/clim/tools/run.py --gpu demo
+nix develop --command python3 pkg/clim/tools/run.py --gpu --interactive demo
+```
+
+The native playground uses `+`/`-` to zoom, `0` to reset, and Escape to close.
+It waits for input without submitting idle frames. The finite `demo` check
+opens and presents the same scene, polls input, then verifies complete cleanup.
+The runner requires Apple's Metal compiler component for GPU tests and uses
+`FontShaderSource` from the pinned library to compile the coverage helpers.
+
+The two golden scenes in `golden/` were visually inspected. Their manifest
+pins DejaVu Sans and Serif by SHA-256 and records the platform. Nix provides
+the matching DejaVu 2.37 assets. Comparison permits at most 2/255 absolute
+error per channel and 0.02/255 mean error across the image, accommodating
+small GPU floating-point differences without tolerating missing geometry.
+PNG previews contain linear sample values; actual native presentation applies
+sRGB encoding. Goldens are never automatically updated by a test run.
+
+Current explicit limits: macOS/Metal renderer; rectangular affine clips;
+nonzero path coverage (upstream rejects even-odd encoding); no gradients or
+dashes. Opacity currently reads back its isolated layer before re-uploading,
+so this is a correctness reference, not a performance claim. Device failure
+is reported as a native error; automatic device recreation remains pending.
+Native resource caching and performance work belong to the later retained
+renderer. The 64-live-GPU-heap Metal limit includes closed heaps retained by
+ranges or submitted work, and is checked before entering the native library.

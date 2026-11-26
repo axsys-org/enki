@@ -46,6 +46,11 @@
            (And (Nil (_0 width)) (Nil (_0 height))))
     (If (And (_1 width) (_1 height)) [x y (add x width) (add y height)] [])
     (error "invalid-rectangle")))
+(define (valid-rect? r)
+  (Or (Equal r [])
+    (And (IsApp r) (And (Eq (Hd r) 0) (And (Eq (Sz r) 4)
+      (And (all valid-scalar? r)
+        (And (le (_0 r) (_2 r)) (le (_1 r) (_3 r)))))))))
 (define (union a b)
   (Ifz (Sz a) b (Ifz (Sz b) a
     [(min (_0 a) (_0 b)) (min (_1 a) (_1 b))
@@ -97,5 +102,5 @@
     (Ifz (Sz b) [] [(sub (_0 b) amount) (sub (_1 b) amount)
                    (add (_2 b) amount) (add (_3 b) amount)])))
 (#export scalar zero one integer negative negate add sub mul div lt le min max abs
-         valid-scalar? point empty rect union intersection contains identity matrix
+         valid-scalar? valid-rect? point empty rect union intersection contains identity matrix
          apply compose inverse hull transform-bounds inflate)

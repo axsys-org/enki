@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run CLIM PLAN tests with an isolated Reaver compiler/session snapshot."""
 import argparse
+import hashlib
+import json
+from golden import compare
 import os
 from pathlib import Path
 import re
@@ -12,29 +15,54 @@ root = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
 p.add_argument('--wisp', default=os.environ.get('WISP', str(root.parents[1] / 'build/nogfx-full/bin/wisp')))
 p.add_argument('--reaver', default=os.environ.get('ENKI_REAVER_SRC_DIR', str(root.parents[2] / 'reaver-two/src')))
+p.add_argument('--font', default=os.environ.get('ENKI_TEST_FONT'))
+p.add_argument('--interactive', action='store_true', help='keep the native playground open')
+p.add_argument('--gpu', action='store_true', help='compile the matching Metal shader before the test')
 p.add_argument('test', nargs='?', default='medium')
 a = p.parse_args()
 wisp = str(Path(a.wisp).resolve())
 reaver = Path(a.reaver).resolve()
-work = Path(tempfile.mkdtemp(prefix='enki-clim-'))
+work = Path(tempfile.mkdtemp(prefix='enki-clim-', dir='/tmp'))
 print(f'CLIM test {a.test}; logs: {work}', flush=True)
 shutil.copytree(reaver, work / 'src')
+for directory in [work / 'src', *(d for d in (work / 'src').rglob('*') if d.is_dir())]:
+    directory.chmod(0o755)
 for module in (root / 'src').glob('*.rvr'):
     shutil.copy2(module, work / 'src/reaver' / module.name)
+if a.font:
+    shutil.copy2(a.font, work / 'src/font.ttf')
+    serif = Path(a.font).with_name('DejaVuSerif.ttf')
+    if serif.exists(): shutil.copy2(serif, work / 'src/serif.ttf')
+if a.test == 'playground':
+    manifest = json.loads((root / 'golden/manifest.json').read_text())
+    for name, expected in manifest['font_sha256'].items():
+        assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
-for phase, args, source in [
-    ('boot', ['src/plan', 'reaver', 'main'], ''),
-    ('test', ['snap', 'root', '_'], script),
-]:
+if a.interactive:
+    if a.test != 'demo': p.error('--interactive requires demo')
+    script = script.replace('(demo:run 3)', '(demo:run 0)')
+phases = [('boot', ['src/plan', 'reaver', 'main'], '')]
+if a.gpu:
+    phases.append(('shaders', ['snap', 'root', '_'], (root / 'tests/shaders.rvr').read_text()))
+phases.append(('test', ['snap', 'root', '_'], script))
+for phase, args, source in phases:
     with (work / (phase + '.log')).open('w') as out:
         r = subprocess.run([wisp, '--file-root', str(work / 'src'), *args],
                            cwd=work, input=source, text=True, stdout=out,
-                           stderr=out, timeout=180)
+                           stderr=out, timeout=None if a.interactive else 180)
     log = (work / (phase + '.log')).read_text(errors='replace')
     if r.returncode or re.search(r'\("ERROR"|wisp:', log):
         print(log[-5000:])
         raise SystemExit(f'{phase} failed ({r.returncode}); see {work}')
+    if phase == 'shaders':
+        metal_env = os.environ.copy()
+        for key in ('DEVELOPER_DIR', 'SDKROOT', 'TOOLCHAINS'): metal_env.pop(key, None)
+        subprocess.run(['/usr/bin/xcrun', 'metal', '-std=metal3.1', '-I', str(work / 'src'),
+                        '-c', str(root / 'shaders/medium.metal'), '-o', str(work / 'medium.air')], check=True, env=metal_env)
+        subprocess.run(['/usr/bin/xcrun', 'metallib', str(work / 'medium.air'),
+                        '-o', str(work / 'src/medium.metallib')], check=True, env=metal_env)
     if phase == 'test' and f'CLIM {a.test} passed' not in log:
         print(log[-5000:])
         raise SystemExit('missing completion marker')
+if a.test == 'playground': compare(root, work)
 print(f'CLIM {a.test} passed')

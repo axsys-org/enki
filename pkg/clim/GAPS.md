@@ -40,18 +40,34 @@ Inspected before implementation, 2026-11-26.
   need explicit shutdown ownership. Current native-window presentation is
   macOS only; Linux headless Vulkan is wired, Linux surface glue is missing.
 - Test tooling: C unit/property suites under Make/Nix; Reaver `assert` tests
-  through a fresh native snapshot. Golden images and measured UI performance
-  do not yet exist. No CLIM milestone acceptance is claimed by this report.
+  through a fresh native snapshot. Golden images now cover the M0 playground at scales 1 and 2. UI performance
+  is not yet measured.
 
 ## Acceptance ledger
 
 | Stage | Status |
 | --- | --- |
 | Native primops | Committed 3c96cda; full Nix debug suite and 7 hardware GC-stress tests pass |
-| M0 geometry/bounds | PLAN assertions pass: empty/transformed bounds, clips, invalid inputs, immutable command construction |
-| M0 rendering | Pending native renderer, playground, golden images and resource-cycle checks |
+| Native drawing adapters | Committed 2d0c3fc; 8 hardware tests, 2878 assertions pass; 150-operation catalog checked |
+| M0 geometry/bounds | PLAN assertions pass: empty/transformed bounds, scale-aware raster margins, clips, invalid inputs, immutable command construction |
+| M0 drawing acceptance | Passed on macOS/Metal: native playground, zoom control, scale 1/2 pinned-font goldens (exact match), immutable repeat rendering, isolated opacity/source-over pixels, nested clips, stroke styles, font clusters, 20 render/cleanup cycles and zero remaining native resources |
 | M1–M9 | Pending implementation and acceptance runs |
 
 Only mark a milestone passing after its runnable demonstration and every
 applicable acceptance check have been exercised. Hardware-dependent omissions
 and failing provisional performance budgets remain explicit.
+
+## M0 implementation limits
+
+Even-odd coverage is explicitly rejected by the pinned upstream font encoder;
+nonzero is implemented. The renderer currently targets Metal with rectangular
+affine clips. Device errors propagate without mutating the immutable scene;
+automatic device recreation is not implemented. Offscreen opacity performs a
+readback/re-upload and the reference renderer does not yet cache prepared
+resources. These remain explicit implementation gaps, not passing performance
+or device-recovery claims. Paragraph bidi/fallback remains M3 work.
+
+Acceptance commands and golden tolerance are in README.md. The last acceptance
+run used the Nix-pinned Reaver and DejaVu 2.37: medium, native, render, fonts,
+demo and playground all completed successfully. Native tests used
+`ENKI_TEST_GPU=1`; no hardware test was silently skipped.
