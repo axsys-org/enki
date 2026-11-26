@@ -70,6 +70,11 @@ fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[
     if (any(p < clip.bounds.xy) || any(p >= clip.bounds.zw)) discard_fragment();
   }
   Item item = *reinterpret_cast<const device Item*>(base + 48);
+  // Mode 3 is an isolated layer copied into GPU-only storage. Its pointer is
+  // relocated with the frame arena; it never travels through PLAN/CPU pixels.
+  const device short4* atlas = item.mode == 3
+      ? *reinterpret_cast<const device short4* const device*>(base + 16)
+      : reinterpret_cast<const device short4*>(base + atlas_offset);
   if (item.mode == 0) {
     float alpha = item.color.a * hb_gpu_draw(in.uv, item.location, reinterpret_cast<const device short4*>(base + atlas_offset));
     return float4(item.color.rgb * alpha, alpha);
@@ -84,5 +89,5 @@ fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[
     float4 d=image_pixel(reinterpret_cast<const device short4*>(base + atlas_offset),texel+int2(1,1),item.width,item.height);
     return mix(mix(a,b,weight.x),mix(c,d,weight.x),weight.y)*item.color.a;
   }
-  return image_pixel(reinterpret_cast<const device short4*>(base + atlas_offset),int2(uv*float2(item.width,item.height)),item.width,item.height)*item.color.a;
+  return image_pixel(atlas,int2(uv*float2(item.width,item.height)),item.width,item.height)*item.color.a;
 }

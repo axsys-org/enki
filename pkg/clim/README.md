@@ -90,12 +90,29 @@ sRGB encoding. Goldens are never automatically updated by a test run.
 
 Current explicit limits: macOS/Metal renderer; rectangular affine clips;
 nonzero path coverage (upstream rejects even-odd encoding); no gradients or
-dashes. Opacity currently reads back its isolated layer before re-uploading,
-so this is a correctness reference, not a performance claim. Device failure
+dashes. The offscreen `render` API reads pixels for captures and reference tests.
+Live windows use `record` to draw straight into the acquired sRGB target at
+its actual pixel extent, scaling logical coordinates for Retina and fractional
+display scales. Paths and glyph coverage are evaluated at that resolution;
+there is no intermediate screen image to upscale or read back to the CPU.
+Isolated opacity layers stay on the GPU (render target to GPU-only buffer),
+including nested groups. A submission fence still protects command-pool reuse.
+Device failure
 is reported as a native error; automatic device recreation remains pending.
 Native resource caching and performance work belong to the later retained
 renderer. The 64-live-GPU-heap Metal limit includes closed heaps retained by
 ranges or submitted work, and is checked before entering the native library.
+
+`direct-render` compares the live recording path against the reference at
+1×, 1.5× and 2×, checks nested opacity and sRGB output, and distinguishes native
+Retina text from an upscaled 1× image. `--forbid-readback` makes any
+`GfxReadback` request fail in the isolated test session:
+
+```sh
+python3 pkg/clim/tools/run.py --gpu direct-render
+python3 pkg/clim/tools/run.py --gpu --forbid-readback window
+python3 pkg/clim/tools/run.py --gpu --forbid-readback workbench-lifecycle
+```
 
 ## Sheets, routing and the vector editor
 

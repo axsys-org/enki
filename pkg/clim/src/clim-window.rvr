@@ -17,12 +17,14 @@
   (define pso (r:pipeline-format device shader 3))
   (define pool (n:resource "GfxCreateCommandPool" [device] [0]))
   (define timeline (n:resource "GfxCreateTimelineSemaphore" [device] [0]))
-  [window host surface device pso pool timeline])
+  (define layer-pso (r:pipeline device shader))
+  [window host surface device pso pool timeline layer-pso])
 (define (close session)
   (n:unit "GfxWaitIdle" [(_3 session)] [])
   (n:unit "GfxDestroyCommandPool" [(_5 session)] [])
   (n:unit "GfxDestroyTimelineSemaphore" [(_6 session)] [])
   (n:unit "GfxDestroyPso" [(_4 session)] [])
+  (n:unit "GfxDestroyPso" [(_7 session)] [])
   (n:unit "GfxDestroyDevice" [(_3 session)] [])
   (n:unit "InputSdlDetach" [(_1 session)] [(_2 session)])
   (n:unit "InputSdlDestroy" [(_1 session)] [])
@@ -32,26 +34,28 @@
   (define batch (n:value "InputPoll" [(_1 session)] []))
   (n:unit "InputConsume" [(_1 session)] [(_0 batch) (Sz (_1 batch))])
   (_1 batch))
-(define (present session serial width height pixels)
-  (n:unit "GfxResetCommandPool" [(_5 session)] [])
-  (define commands (n:resource "GfxBeginCommands" [(_5 session)] []))
-  (define acquired (n:call "GfxAcquire" [commands] []))
-  (define data (_1 acquired))
-  (Ifz (_0 (_1 data)) 0
+(define (pixel-matrix width height extent)
+  [(g:div (g:integer (_0 extent)) (g:integer width)) g:zero g:zero
+   (g:div (g:integer (_1 extent)) (g:integer height)) g:zero g:zero])
+(define (present session serial context width height drawing)
+  (If (Or (Nil width) (Nil height)) 0
     (begin
-      (define view (_0 (_2 acquired)))
-      (define extent (_0 data))
-      (define pass (Up 1 [[1 [1 1] 1 0 [0 0 0 0]]]
-        (n:value "GfxDefaultRenderingDesc" [] [])))
-      (n:unit "GfxBeginRenderPass" [commands view] [pass 0])
-      (n:unit "GfxBindPso" [commands (_4 session)] [])
-      (r:draw-primitive (_3 session) commands
-        [2 g:identity [g:zero g:zero (g:integer (_0 extent)) (g:integer (_1 extent))]
-         [g:one g:one g:one g:one] pixels [] width height] (_0 extent) (_1 extent))
-      (n:unit "GfxEndRenderPass" [commands] [])
-      (n:unit "GfxEndCommands" [commands] [])
-      (n:unit "GfxSubmitAndPresent" [(_3 session) commands (_6 session)]
-        [[1 [[1 1]] [] [1 [1 2] serial]]])
-      (n:unit "GfxWaitTimeline" [(_6 session)] [serial])
-      1)))
-(#export open close events present)
+      (n:unit "GfxResetCommandPool" [(_5 session)] [])
+      (define commands (n:resource "GfxBeginCommands" [(_5 session)] []))
+      (define acquired (n:call "GfxAcquire" [commands] []))
+      (define data (_1 acquired))
+      (Ifz (_0 (_1 data)) 0
+        (begin
+          (define view (_0 (_2 acquired)))
+          (define extent (_0 data))
+          ;; Acquire supplies physical pixels, while the scene and hit testing
+          ;; use logical points. Recompute even after a display-scale change.
+          (r:record (_3 session) commands (_4 session) (_7 session) context view
+            (_0 extent) (_1 extent) (pixel-matrix width height extent) drawing)
+          (n:unit "GfxEndCommands" [commands] [])
+          (n:unit "GfxSubmitAndPresent" [(_3 session) commands (_6 session)]
+            [[1 [[1 1]] [] [1 [1 2] serial]]])
+          ;; This fence protects command-pool reuse; no pixel readback follows.
+          (n:unit "GfxWaitTimeline" [(_6 session)] [serial])
+          1)))))
+(#export open close events present pixel-matrix)

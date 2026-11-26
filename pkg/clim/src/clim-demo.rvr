@@ -6,7 +6,6 @@
 (#bind g (#module clim-geometry))
 (#bind m (#module clim-medium))
 (#bind n (#module clim-native))
-(#bind r (#module clim-render))
 (#bind w (#module clim-window))
 (#bind gallery (#module clim-playground))
 (define (control state event)
@@ -40,18 +39,16 @@
   (n:unit "FontCloseFont" [serif] [])
   (n:unit "FontCloseFace" [sans-face] [])
   (n:unit "FontCloseFace" [serif-face] [])
-  (define pso (r:pipeline (_3 session) shader))
   (letrec ((loop (lambda (state tick serial)
     (If (Or (_1 state) (And ticks (Ge tick ticks))) 0
       (begin
         (If (_2 state)
-          (w:present session serial 768 480
-            (r:render (_3 session) pso context 768 480
-              (g:mul (g:integer 2) (_0 state)) scene)) 0)
+          (w:present session serial context 768 480
+            (m:transform [(g:mul (g:integer 2) (_0 state)) g:zero g:zero
+              (g:mul (g:integer 2) (_0 state)) g:zero g:zero] scene)) 0)
         (define next (foldl control (Up 2 0 state) (w:events session 16)))
         (loop next (Inc tick) (Inc serial)))))))
     (loop [g:one 0 1] 0 1))
-  (n:unit "GfxDestroyPso" [pso] [])
   (n:unit "FontDestroy" [context] [])
   (w:close session)
   (n:value "GfxResourceStats" [] []))

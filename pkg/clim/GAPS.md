@@ -69,9 +69,10 @@ and failing provisional performance budgets remain explicit.
 Even-odd coverage is explicitly rejected by the pinned upstream font encoder;
 nonzero is implemented. The renderer currently targets Metal with rectangular
 affine clips. Device errors propagate without mutating the immutable scene;
-automatic device recreation is not implemented. Offscreen opacity performs a
-readback/re-upload and the reference renderer does not yet cache prepared
-resources. These remain explicit implementation gaps, not passing performance
+automatic device recreation is not implemented. The offscreen reference API
+still reads pixels for captures. Live windows now draw directly at drawable
+resolution with GPU-only opacity layers and no CPU pixel readback; prepared
+resources are not yet cached. These remain explicit implementation gaps, not passing performance
 or device-recovery claims. Paragraph bidi/fallback is implemented through ICU and HarfBuzz.
 
 Acceptance commands and golden tolerance are in README.md. The last acceptance
@@ -107,7 +108,8 @@ authored definitions through the registry API; the demo exposes a prepared
 alternate and a deliberately failing preview. Source compilation and execution continue through the caller's existing
 evaluator and authority policy.
 
-M7 metrics aggregate rendering, upload, submission and wait/readback. Separate
+The recorded M7 metrics aggregate rendering, upload, submission and wait/readback
+from the reference capture path; they do not measure the new direct window path. Separate
 CPU allocation and GPU/present-stage timings remain to be instrumented. The
 60/120 Hz budgets are not met. The 1,200-frame differential soak showed a stable
 memory plateau after forcing immutable state between iterations. See the raw

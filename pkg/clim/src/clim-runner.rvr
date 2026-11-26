@@ -4,11 +4,9 @@
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
-(#bind g (#module clim-geometry))
 (#bind n (#module clim-native))
 (#bind i (#module clim-input))
 (#bind h (#module clim-host))
-(#bind r (#module clim-render))
 (#bind w (#module clim-window))
 (#bind jobs (#module clim-jobs))
 ;; transition state event -> [state nativeActions closed? dirty?].
@@ -17,16 +15,17 @@
   (define shader (ReadFile "medium.metallib"))
   (define window (w:open title width height shader))
   (define context (n:resource "FontCreate" [] []))
-  (define pso (r:pipeline (_3 window) shader))
   (define surface (_2 window))
   (letrec ((loop (lambda (state tick serial dirty closed queue)
     (DeepSeq state 0)
     (If (Or closed (And ticks (Ge tick ticks))) [state (Dec serial)]
       (begin
         (define extent (dimensions state))
-        (If dirty
-          (w:present window serial (_0 extent) (_1 extent)
-            (r:render (_3 window) pso context (_0 extent) (_1 extent) g:one (drawing state))) 0)
+        (define presented (If dirty
+          (w:present window serial context (_0 extent) (_1 extent) (drawing state)) 0))
+        ;; Submit before polling/closing: the frame count must not defer this
+        ;; native effect until somebody inspects the returned result.
+        (Seq presented 0)
         (define filled (h:poll (_1 window) queue 16))
         (define drained (i:drain filled 256))
         (define mailbox (map (lambda (message)
@@ -37,12 +36,14 @@
         (define next (foldl (lambda (acc event)
           (define changed (transition (_0 acc) event))
           (h:apply-actions (_1 window) surface (_1 changed))
-          [(_0 changed) (Or (_1 acc) (_2 changed)) (Or (_2 acc) (_3 changed))])
+          [(_0 changed) (Or (_1 acc) (_2 changed))
+           (Or (_2 acc) (Or (_3 changed)
+             (And (Eq (_0 event) "Surface") (includes (Eq (_1 (_5 event))) [1 2 4 5 7]))))])
           [state 0 0] events))
-        (loop (_0 next) (Inc tick) (Add serial (Truth dirty)) (_2 next) (_1 next) (_0 drained)))))))
+        (loop (_0 next) (Inc tick) (Add serial presented)
+          (Or (_2 next) (And dirty (Nil presented))) (_1 next) (_0 drained)))))))
     (define result (loop (initialize window) 0 1 1 0 (i:queue 256)))
     (Seq result 0)
-    (n:unit "GfxDestroyPso" [pso] [])
     (n:unit "FontDestroy" [context] [])
     (w:close window)
     [(_0 result) (n:value "GfxResourceStats" [] []) (_1 result)]))

@@ -44,7 +44,8 @@
   (define header (n:weld-bars root
     (n:float-bar [(g:integer width) (g:integer height) g:zero g:zero])))
   (define bytes (n:weld-bars header
-    (n:weld-bars (item-bytes primitive) (n:weld-bars clips (_4 primitive)))))
+    (n:weld-bars (item-bytes primitive)
+      (n:weld-bars clips (If (Eq (_0 primitive) 3) 1 (_4 primitive))))))
   (n:weld-bars bytes (n:zeros (Mod (Sub 16 (Mod (n:bar-size bytes) 16)) 16))))
 (define (upload-primitives device primitives width height)
   ;; One instanced draw with an offset table. Each instance retains the exact
@@ -54,9 +55,13 @@
   (DeepSeq blocks 0)
   (define table-size (Mul 16 (Div (Add (Mul 4 (Sz blocks)) 15) 16)))
   (define packed (foldl (lambda (state block)
+    (define primitive (Ix (_2 state) primitives))
+    (define layer (Eq (_0 primitive) 3))
     [(Add (_0 state) (n:bar-size block))
-     (n:store32 (Mul 4 (_2 state)) (_0 state) (_1 state)) (Inc (_2 state))])
-    [(Add 48 table-size) (n:zeros table-size) 0] blocks))
+     (n:store32 (Mul 4 (_2 state)) (_0 state) (_1 state)) (Inc (_2 state))
+     (If layer (snoc [(Add (_0 state) 16) (Add 2 (Sz (_4 state)))] (_3 state)) (_3 state))
+     (If layer (snoc (_1 (_4 primitive)) (_4 state)) (_4 state))])
+    [(Add 48 table-size) (n:zeros table-size) 0 [[0 1]] []] blocks))
   (If (Gt (_0 packed) 67108864) (error "frame-upload-budget") 0)
   (define header (n:weld-bars (n:store32 16 (Sz blocks) (n:zeros 32))
     (n:float-bar [(g:integer width) (g:integer height) g:zero g:zero])))
@@ -64,7 +69,13 @@
   (define heap (n:resource "GfxCreateGpuHeap" [device] [(_0 packed) 0]))
   (define cpu (n:resource "GfxGpuHeapCpuRange" [heap] []))
   (define gpu (n:resource "GfxGpuHeapRange" [heap] []))
-  (n:unit "GfxUploadRelocated" [cpu gpu] [0 bytes [[0 1]]])
+  (n:unit "GfxUploadRelocated" (Weld [cpu gpu] (_4 packed)) [0 bytes (_3 packed)])
+  ;; The arena now retains each GPU-only opacity buffer through submission.
+  (foldl (lambda (unused primitive)
+    (If (Eq (_0 primitive) 3)
+      (begin
+        (n:unit "GfxRelease" [(_1 (_4 primitive))] [])
+        (n:unit "GfxDestroyGpuHeap" [(_0 (_4 primitive))] [])) 0)) 0 primitives)
   [heap cpu gpu (Sz blocks)])
 (define (draw-uploaded commands arena)
   (If (_3 arena) (n:unit "GfxDraw" [commands (_2 arena)] [(ref 1) 6 (_3 arena) 0 0]) 0))
@@ -136,7 +147,7 @@
     ((Eq (Hd drawing) "Opacity")
       (Ifz (_1 (_0 drawing)) []
         (let ((pixels (raster (prepare context raster matrix clips (_1 drawing)))))
-          [[1 g:identity [g:zero g:zero (g:integer (_0 pixels)) (g:integer (_1 pixels))]
+          [[(If (IsNat (_2 pixels)) 1 3) g:identity [g:zero g:zero (g:integer (_0 pixels)) (g:integer (_1 pixels))]
             [g:one g:one g:one (_0 drawing)] (_2 pixels) [] (_0 pixels) (_1 pixels)]])))
     ((Eq (Hd drawing) "Image")
       (let ((image (_0 drawing)))
@@ -175,4 +186,42 @@
     (frame device pso width height
       (prepare context (lambda (primitives)
         [width height (frame device pso width height primitives)]) [scale g:zero g:zero scale g:zero g:zero] [] drawing))))
-(#export pipeline pipeline-format render frame prepare segment draw-primitive)
+;; Record straight into a caller-owned target. Nested layers finish before the
+;; parent pass starts; none of these operations waits for or reads GPU pixels.
+(define (force-primitives primitives)
+  ;; Native layer handles are opaque effects, not deeply evaluable PLAN data.
+  (foldl (lambda (unused primitive)
+    (DeepSeq (If (Eq (_0 primitive) 3) (Up 4 1 primitive) primitive) 0)) 0 primitives))
+(define (record-pass device commands pso view width height primitives)
+  (force-primitives primitives)
+  (define arena (upload-primitives device primitives width height))
+  (Seq arena 0)
+  (define pass (Up 1 [[1 (ref 1) 1 0 [0 0 0 0]]]
+    (n:value "GfxDefaultRenderingDesc" [] [])))
+  (n:unit "GfxBeginRenderPass" [commands view] [pass 0])
+  (n:unit "GfxBindPso" [commands pso] [])
+  (draw-uploaded commands arena)
+  (release-uploaded arena)
+  (n:unit "GfxEndRenderPass" [commands] []))
+(define (gpu-layer device commands pso width height primitives)
+  (force-primitives primitives)
+  (define desc [1 1 [width height 1] 1 1 9 0 20])
+  (define need (n:value "GfxGetTextureSizeAlign" [device] [desc]))
+  (define heap (n:resource "GfxCreateTextureHeap" [device] [(_0 need)]))
+  (define texture (n:resource "GfxCreateTexture" [device heap] [desc 0]))
+  (define view (n:resource "GfxCreateRenderView" [texture] [none]))
+  (define pixels (n:resource "GfxCreateGpuHeap" [device] [(Mul 4 (Mul width height)) 1]))
+  (define gpu (n:resource "GfxGpuHeapRange" [pixels] []))
+  (n:unit "GfxInitializeTexture" [commands texture] [])
+  (record-pass device commands pso view width height primitives)
+  (n:unit "GfxBarrier" [commands] [128 32 512 1])
+  (n:unit "GfxCopyTextureToMemory" [commands texture gpu] [none])
+  (n:unit "GfxBarrier" [commands] [512 2 64 4])
+  (n:unit "GfxDestroyRenderView" [view] [])
+  (n:unit "GfxDestroyTexture" [texture] [])
+  (n:unit "GfxDestroyTextureHeap" [heap] [])
+  [width height [pixels gpu]])
+(define (record device commands pso layer-pso context view width height matrix drawing)
+  (define primitives (prepare context (gpu-layer device commands layer-pso width height) matrix [] drawing))
+  (record-pass device commands pso view width height primitives))
+(#export pipeline pipeline-format render frame prepare segment draw-primitive record)

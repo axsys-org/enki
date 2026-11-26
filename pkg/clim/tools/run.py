@@ -21,6 +21,7 @@ p.add_argument('--font', default=os.environ.get('ENKI_TEST_FONT'))
 p.add_argument('--timeout', type=int, default=180, help='per-phase timeout in seconds')
 p.add_argument('--interactive', action='store_true', help='keep the native playground open')
 p.add_argument('--gpu', action='store_true', help='compile the matching Metal shader before the test')
+p.add_argument('--forbid-readback', action='store_true', help='fail if the test requests GPU pixels on the CPU')
 p.add_argument('--session', type=Path, help='reuse an isolated /tmp/enki-clim-* compiler snapshot')
 p.add_argument('--measure-memory', action='store_true', help='sample test-process resident KiB every 250 ms')
 p.add_argument('test', nargs='?', default='medium')
@@ -65,6 +66,14 @@ for directory in [work / 'src', *(d for d in (work / 'src').rglob('*') if d.is_d
     directory.chmod(0o755)
 for module in (root / 'src').glob('*.rvr'):
     shutil.copy2(module, work / 'src/reaver' / module.name)
+if a.forbid_readback:
+    adapter = work / 'src/reaver/clim-native.rvr'
+    adapter_source = adapter.read_text()
+    call_definition = '(define (call name handles data)'
+    assert adapter_source.count(call_definition) == 1, 'readback guard requires the native call boundary'
+    adapter.write_text(adapter_source.replace(
+        call_definition, call_definition + '\n'
+        '  (If (Eq name "GfxReadback") (error "unexpected-gpu-readback") 0)'))
 for module in (root / 'foil').rglob('*.foil'):
     target = work / 'src/foil' / module.relative_to(root / 'foil')
     target.parent.mkdir(parents=True, exist_ok=True)
