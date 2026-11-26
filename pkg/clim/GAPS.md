@@ -54,7 +54,8 @@ Inspected before implementation, 2026-11-26.
 | M2 retained records | Passed: occurrence/hit/extraction tests, native replay pixel comparisons, actual Shrine REPL evaluation and bounded history, native graphical listener selection/scroll/cleanup |
 | M3 formatted output | Passed layout, extents, native paragraph, actual namespace snapshot/epoch tests and native browser expansion/scroll/13-row realization/cleanup |
 | M4 presentations | Passed semantic resolution/reference/occurrence tests and native three-view inspector, selection, extension installation and cleanup |
-| M5–M9 | Pending implementation and acceptance runs |
+| M5 typed commands | Passed acquisition/validation/authority tests, actual helm record transactions and native click/keyboard manager acceptance; subtree moves require an explicit bounded plan |
+| M6–M9 | Pending implementation and acceptance runs |
 
 Only mark a milestone passing after its runnable demonstration and every
 applicable acceptance check have been exercised. Hardware-dependent omissions

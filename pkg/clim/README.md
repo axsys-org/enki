@@ -325,3 +325,43 @@ checks resource cleanup. Pure tests additionally cover nested selection,
 fallback, unknown nominal values, ambiguity independent of installation order,
 scoped overrides, cycles, stale references, renderer failure, arbitrary records
 and forged annotations.
+
+## Typed commands and acquisition
+
+`clim-commands` owns explicit, foot-local invocation stacks. Arguments declare
+an existing Shrine type ID, optional/default value, validator, text parser and
+completion provider. Commands declare documentation, required grant labels,
+confirmation policy and a planner; `with-result` adds result-type validation.
+Grant labels describe availability; actual namespace authority is still checked
+by the authorized service endpoint.
+
+`push` captures the domain revision and focus. `resume` accepts a single current
+token and a Value, Text, Default, Back, Cancel, Confirm, Execute or Complete
+response. Each accepted transition renews the token. Nested acquisition restores
+focus and renews the parent's token. Execution rechecks argument types,
+validators, current references, snapshot revision and authority, then emits a
+Request action exactly once. Only the effect boundary delivers it. Outcomes are
+bounded and log command IDs/status without argument values.
+
+`clim-manager` maps record inspect/copy/move/rename/compare onto real Shrine
+snapshots and atomic `helm/commit` with revision preconditions. Existing
+destinations are rejected. The initial demo moves leaf records into directory
+destinations; subtree operations explicitly require a separate bounded plan.
+Protected publications remain guarded by Shrine. Its test namespace is local
+immutable fixture data, not a live user namespace.
+
+```sh
+python3 pkg/clim/tools/run.py commands
+python3 pkg/clim/tools/run.py --wisp build/nogfx-release-sljit/bin/wisp \
+  --reaver ../reaver-two/src --timeout 600 manager
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --timeout 600 --gpu manager-app
+```
+
+All passed. The native manager acquires source and destination through semantic
+hits and also supports keyboard-only S/D selection, Enter confirmation/execution,
+Backspace backtracking and Escape cancellation. M/C/R/I select operations.
+Tests cover invalid selections, defaults/completion, cancellation at each step,
+stale snapshots/references, authorization denial, duplicate resume, nested focus,
+result types, destination conflicts and atomic real namespace transactions.

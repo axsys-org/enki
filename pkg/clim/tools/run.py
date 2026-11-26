@@ -23,6 +23,29 @@ p.add_argument('test', nargs='?', default='medium')
 a = p.parse_args()
 wisp = str(Path(a.wisp).resolve())
 reaver = Path(a.reaver).resolve()
+def check_delimiters(path):
+    stack, quoted, escaped, comment = [], False, False, False
+    line = 1
+    for char in path.read_text():
+        if char == '\n':
+            line += 1
+            comment = False
+        if comment:
+            continue
+        if quoted:
+            if escaped: escaped = False
+            elif char == '\\': escaped = True
+            elif char == '"': quoted = False
+        elif char == ';': comment = True
+        elif char == '"': quoted = True
+        elif char in '([': stack.append((char, line))
+        elif char in ')]':
+            assert stack and stack[-1][0] == {')': '(', ']': '['}[char], f'{path}:{line}: mismatched delimiter'
+            stack.pop()
+    assert not quoted and not stack, f'{path}: unterminated syntax {stack[-1:]}'
+
+for module in [*(root / 'src').glob('*.rvr'), root / 'tests' / (a.test + '.rvr')]:
+    check_delimiters(module)
 work = Path(tempfile.mkdtemp(prefix='enki-clim-', dir='/tmp'))
 print(f'CLIM test {a.test}; logs: {work}', flush=True)
 shutil.copytree(reaver, work / 'src')
@@ -44,11 +67,11 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app'): p.error('--interactive requires demo, vector or listener-app')
+    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
-    if a.test in ('listener-app', 'browser-app', 'inspector-app'):
+    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
 phases = [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:

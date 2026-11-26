@@ -1,0 +1,62 @@
+- clim/namespace
+- stdlib/runtime/helm
+- tests/namespace [at=fixture]
+
++ clim_manager
+  + file
+    : target=path
+  + directory
+    : target=path
+  + initial
+    ^ namespace
+    fixture/namespace_tests/initial
+  + version
+    \ state=namespace
+    ^ nat
+    state.local.top
+  + file_ref
+    \ target=path
+    ^ clim_manager/file
+    | clim_manager/file target
+  + directory_ref
+    \ target=path
+    ^ clim_manager/directory
+    | clim_manager/directory target
+  + reply
+    : state=namespace ok=nat diagnostic=nat revision=nat result=nat
+  + fail
+    \ state=namespace reason=nat
+    ^ clim_manager/reply
+    | clim_manager/reply state 0 reason state.local.top 0
+  + act
+    ' 0 inspect, 1 copy, 2 move, 3 rename, 4 compare. Record operations
+    ' are atomic through helm; directories are navigational destinations.
+    \ state=namespace expected=nat source=path target=path operation=nat
+    ^ clim_manager/reply
+    ? !(eq expected state.local.top) (clim_manager/fail state "revision_conflict")
+    ? (gt operation 4) (clim_manager/fail state "invalid_operation")
+    > (./ok snapshot) (namespace_console/read source .none .none .false .false state)
+      | clim_manager/fail state "source_missing"
+    > (./ok held) (namespace_console/record snapshot)
+      | clim_manager/fail state "source_record_missing"
+    ? (eq operation 0) (clim_manager/reply state 1 0 state.local.top 1)
+    ? (eq operation 4)
+      > (./ok other) (namespace_console/read target .none .none .false .false state)
+        | clim_manager/fail state "target_missing"
+      > (./ok other_record) (namespace_console/record other)
+        | clim_manager/fail state "target_record_missing"
+      | clim_manager/reply state 1 0 state.local.top (? (equal held other_record) 1 0)
+    ? (gt snapshot.own.children 0) (clim_manager/fail state "subtree_operation_requires_plan")
+    ? (pith_prefix source target) (clim_manager/fail state "invalid_destination")
+    = exists=bool
+        ? (namespace_console/read target .none .none .false .false state)
+         > (./ok _) .true
+         > (./err _) .false
+    ? exists (clim_manager/fail state "destination_exists")
+    = writes=row[[path writ]] [[target (writ/make (unpin held))]]
+      writes (? (eq operation 1) writes writes.snoc([source (writ/cull)]))
+      [next answer] (helm/commit '/clim/manager (./some (feet/revision_of state)) [(task/vines writes)] state)
+    > (feet/result/committed err revision ignored) answer.body
+      | clim_manager/fail state "invalid_reply"
+    ? (maybe/is_some err) (clim_manager/fail state "commit_denied")
+    | clim_manager/reply next 1 0 next.local.top 0
