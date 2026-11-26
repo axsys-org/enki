@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 root = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
@@ -19,6 +20,8 @@ p.add_argument('--font', default=os.environ.get('ENKI_TEST_FONT'))
 p.add_argument('--timeout', type=int, default=180, help='per-phase timeout in seconds')
 p.add_argument('--interactive', action='store_true', help='keep the native playground open')
 p.add_argument('--gpu', action='store_true', help='compile the matching Metal shader before the test')
+p.add_argument('--session', type=Path, help='reuse an isolated /tmp/enki-clim-* compiler snapshot')
+p.add_argument('--measure-memory', action='store_true', help='sample test-process resident KiB every 250 ms')
 p.add_argument('test', nargs='?', default='medium')
 a = p.parse_args()
 wisp = str(Path(a.wisp).resolve())
@@ -46,9 +49,12 @@ def check_delimiters(path):
 
 for module in [*(root / 'src').glob('*.rvr'), root / 'tests' / (a.test + '.rvr')]:
     check_delimiters(module)
-work = Path(tempfile.mkdtemp(prefix='enki-clim-', dir='/tmp'))
+work = a.session or Path(tempfile.mkdtemp(prefix='enki-clim-', dir='/tmp'))
+if a.session:
+    assert work.resolve().parent == Path('/private/tmp') and work.name.startswith('enki-clim-'), 'only isolated CLIM sessions may be reused'
+    assert (work / 'snap').is_dir()
 print(f'CLIM test {a.test}; logs: {work}', flush=True)
-shutil.copytree(reaver, work / 'src')
+if not a.session: shutil.copytree(reaver, work / 'src')
 for directory in [work / 'src', *(d for d in (work / 'src').rglob('*') if d.is_dir())]:
     directory.chmod(0o755)
 for module in (root / 'src').glob('*.rvr'):
@@ -58,6 +64,8 @@ for module in (root / 'foil').rglob('*.foil'):
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(module, target)
 if a.font:
+    (work / 'src/font.ttf').unlink(missing_ok=True)
+    (work / 'src/serif.ttf').unlink(missing_ok=True)
     shutil.copy2(a.font, work / 'src/font.ttf')
     serif = Path(a.font).with_name('DejaVuSerif.ttf')
     if serif.exists(): shutil.copy2(serif, work / 'src/serif.ttf')
@@ -73,15 +81,35 @@ if a.interactive:
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
     if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
-phases = [('boot', ['src/plan', 'reaver', 'main'], '')]
+phases = [] if a.session else [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:
     phases.append(('shaders', ['snap', 'root', '_'], (root / 'tests/shaders.rvr').read_text()))
 phases.append(('test', ['snap', 'root', '_'], script))
 for phase, args, source in phases:
-    with (work / (phase + '.log')).open('w') as out:
-        r = subprocess.run([wisp, '--file-root', str(work / 'src'), *args],
-                           cwd=work, input=source, text=True, stdout=out,
-                           stderr=out, timeout=None if a.interactive else a.timeout)
+    log_path = work / (phase + '.log')
+    if log_path.exists(): log_path.rename(work / f'{phase}-{time.time_ns()}.log')
+    with log_path.open('w') as out:
+        command = [wisp, '--file-root', str(work / 'src'), *args]
+        if a.measure_memory and phase == 'test':
+            with (work / 'test-input.rvr').open('w+') as inp:
+                inp.write(source)
+                inp.seek(0)
+                r = subprocess.Popen(command, cwd=work, stdin=inp, stdout=out, stderr=out)
+                started = time.monotonic()
+                with (work / 'memory.csv').open('w') as memory:
+                    memory.write('elapsed_s,resident_kib\n')
+                    while r.poll() is None:
+                        elapsed = time.monotonic() - started
+                        if not a.interactive and elapsed > a.timeout:
+                            r.kill()
+                            r.wait()
+                            raise TimeoutError('test timeout')
+                        sample = subprocess.run(['ps', '-o', 'rss=', '-p', str(r.pid)], capture_output=True, text=True)
+                        if sample.stdout.strip(): memory.write(f'{elapsed:.3f},{sample.stdout.strip()}\n'); memory.flush()
+                        time.sleep(.25)
+        else:
+            r = subprocess.run(command, cwd=work, input=source, text=True, stdout=out,
+                               stderr=out, timeout=None if a.interactive else a.timeout)
     log = (work / (phase + '.log')).read_text(errors='replace')
     if r.returncode or re.search(r'\("ERROR"|wisp:|Read error:|ScannerError', log):
         print(log[-5000:])

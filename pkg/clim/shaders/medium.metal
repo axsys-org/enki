@@ -18,9 +18,14 @@ struct Root {
 struct Varyings {
   float4 position [[position]];
   float2 uv;
+  uint primitive_offset [[flat]];
 };
-vertex Varyings medium_vertex(uint vid [[vertex_id]], constant Root& root [[buffer(0)]]) {
-  const Item item = *reinterpret_cast<const device Item*>(root.base + 48);
+vertex Varyings medium_vertex(uint vid [[vertex_id]], uint instance [[instance_id]],
+                              constant Root& root [[buffer(0)]]) {
+  const uint offset = root.reserved.x
+      ? reinterpret_cast<const device uint*>(root.base + 48)[instance] : 0;
+  const device uchar* base = root.base + offset;
+  const Item item = *reinterpret_cast<const device Item*>(base + 48);
   const uint corners[6] = {0, 1, 2, 2, 1, 3};
   uint corner = corners[vid % 6];
   float2 uv = mix(item.bounds.xy, item.bounds.zw,
@@ -46,6 +51,7 @@ vertex Varyings medium_vertex(uint vid [[vertex_id]], constant Root& root [[buff
   Varyings out;
   out.position = float4(pos * 2 / root.viewport - 1, 0, 1);
   out.uv = uv;
+  out.primitive_offset = offset;
   return out;
 }
 float4 image_pixel(const device short4* atlas, int2 p, uint width, uint height) {
@@ -54,26 +60,29 @@ float4 image_pixel(const device short4* atlas, int2 p, uint width, uint height) 
   return float4(rgba&255,(rgba>>8)&255,(rgba>>16)&255,(rgba>>24)&255)/255.0;
 }
 fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[buffer(0)]]) {
-  for (uint i=0; i<root.clip_count; ++i) {
-    Clip clip = reinterpret_cast<const device Clip*>(root.base + 128)[i];
+  const device uchar* base = root.base + in.primitive_offset;
+  uint2 info = *reinterpret_cast<const device uint2*>(base + 8);
+  const uint atlas_offset = info.x, clip_count = info.y;
+  for (uint i=0; i<clip_count; ++i) {
+    Clip clip = reinterpret_cast<const device Clip*>(base + 128)[i];
     float2 p = float2(dot(clip.inverse0.xyz,float3(in.position.xy,1)),
                       dot(clip.inverse1.xyz,float3(in.position.xy,1)));
     if (any(p < clip.bounds.xy) || any(p >= clip.bounds.zw)) discard_fragment();
   }
-  Item item = *reinterpret_cast<const device Item*>(root.base + 48);
+  Item item = *reinterpret_cast<const device Item*>(base + 48);
   if (item.mode == 0) {
-    float alpha = item.color.a * hb_gpu_draw(in.uv, item.location, reinterpret_cast<const device short4*>(root.base + root.atlas_offset));
+    float alpha = item.color.a * hb_gpu_draw(in.uv, item.location, reinterpret_cast<const device short4*>(base + atlas_offset));
     return float4(item.color.rgb * alpha, alpha);
   }
   float2 uv = (in.uv-item.bounds.xy)/(item.bounds.zw-item.bounds.xy);
   if (item.mode == 2) {
     float2 p = uv*float2(item.width,item.height)-.5;
-    int2 base=int2(floor(p)); float2 weight=fract(p);
-    float4 a=image_pixel(reinterpret_cast<const device short4*>(root.base + root.atlas_offset),base,item.width,item.height);
-    float4 b=image_pixel(reinterpret_cast<const device short4*>(root.base + root.atlas_offset),base+int2(1,0),item.width,item.height);
-    float4 c=image_pixel(reinterpret_cast<const device short4*>(root.base + root.atlas_offset),base+int2(0,1),item.width,item.height);
-    float4 d=image_pixel(reinterpret_cast<const device short4*>(root.base + root.atlas_offset),base+int2(1,1),item.width,item.height);
+    int2 texel=int2(floor(p)); float2 weight=fract(p);
+    float4 a=image_pixel(reinterpret_cast<const device short4*>(base + atlas_offset),texel,item.width,item.height);
+    float4 b=image_pixel(reinterpret_cast<const device short4*>(base + atlas_offset),texel+int2(1,0),item.width,item.height);
+    float4 c=image_pixel(reinterpret_cast<const device short4*>(base + atlas_offset),texel+int2(0,1),item.width,item.height);
+    float4 d=image_pixel(reinterpret_cast<const device short4*>(base + atlas_offset),texel+int2(1,1),item.width,item.height);
     return mix(mix(a,b,weight.x),mix(c,d,weight.x),weight.y)*item.color.a;
   }
-  return image_pixel(reinterpret_cast<const device short4*>(root.base + root.atlas_offset),int2(uv*float2(item.width,item.height)),item.width,item.height)*item.color.a;
+  return image_pixel(reinterpret_cast<const device short4*>(base + atlas_offset),int2(uv*float2(item.width,item.height)),item.width,item.height)*item.color.a;
 }

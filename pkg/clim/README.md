@@ -462,3 +462,23 @@ preview without activation, explicit activation, resolution, revert, failing
 presenter isolation and generic recovery. `clim-source-tools` independently
 contributes canonical Shrine type descriptors, a presenter, a typed command and
 a direct source-location translator without owning a frame.
+
+## Incremental publication and measured rendering
+
+`clim-redisplay.patch-row` uses Reaver's actual structural ILC change rule.
+`diff` matches stable sibling keys, skips equal shared records and reports old
+and new world ink bounds; damage is clipped to the viewport. Reorders and
+metadata changes conservatively replace a subtree. The Metal renderer uses full
+redraw for correctness, batching primitives into one relocated arena and one
+instanced draw. Immutable session states are deeply prepared before the next
+iteration so lazy fields do not retain earlier frames.
+
+`request/complete/hits` coalesce invalidations, reject stale dependency tokens
+and publish a record with its traversal index atomically. Hits use the last
+published record. `cache/get/put` provide a byte-budgeted LRU for prepared output;
+keys must include every font, width, scale, registry and domain dependency.
+The runner drains bounded input/mailbox batches and submits only dirty frames.
+
+The pure redisplay checks, native async publication and 1,200-frame differential
+GPU soak passed. Performance budgets are not met; measurements, raw samples,
+work counters and limitations are in [perf/README.md](perf/README.md).

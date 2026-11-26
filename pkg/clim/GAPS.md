@@ -40,7 +40,7 @@ Inspected before implementation, 2026-11-26.
   macOS only; Linux headless Vulkan is wired, Linux surface glue is missing.
 - Test tooling: C unit/property suites under Make/Nix; Reaver `assert` tests
   through a fresh native snapshot. Golden images now cover the M0 playground at scales 1 and 2. UI performance
-  is not yet measured.
+  is measured in perf/README.md; provisional frame budgets are not met.
 
 ## Acceptance ledger
 
@@ -56,7 +56,9 @@ Inspected before implementation, 2026-11-26.
 | M4 presentations | Passed semantic resolution/reference/occurrence tests and native three-view inspector, selection, extension installation and cleanup |
 | M5 typed commands | Passed acquisition/validation/authority tests, actual helm record transactions and native click/keyboard manager acceptance; subtree moves require an explicit bounded plan |
 | M6 translators | Passed direct/identity/scope/ambiguity/revocation tests and native independent-app bridge/context-menu demonstration |
-| M7–M9 | Pending implementation and acceptance runs |
+| M7 | Differential images/hits, stale worker publication, bounded realization/cache and 1,200-frame memory soak passed; 60/120 Hz and CPU timing goals remain unmet/unresolved; see perf/README.md |
+| M8 | Editor/frame/document tests passed; native workbench acceptance in progress |
+| M9 | Preview/activation/trace/recovery tests passed; native workbench acceptance in progress |
 
 Only mark a milestone passing after its runnable demonstration and every
 applicable acceptance check have been exercised. Hardware-dependent omissions
