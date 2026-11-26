@@ -448,3 +448,17 @@ full feet revision into the atomic transaction. Missing records, conflicts and
 protected destinations return diagnostics. The `document` acceptance test
 passed against the isolated namespace fixture: edit/undo/save/readback,
 conflicting stale save and protected system-record rejection.
+
+`clim-meta` stores base/active registries, a monotonic dependency epoch, one
+preview and diagnostics. Preview deeply prepares a display under the caller's
+existing authority and rejects exceptions or presentation diagnostics. Activate
+requires a preview of the current epoch; failed previews retain the active
+registry. Revert restores the base. Recover bypasses custom tables and uses
+generic presentation. Definition inspection retains provenance, scope, revision,
+source reference and the exact resolution trace from the published occurrence.
+
+The `meta` acceptance test passed for object/presenter/source inspection,
+preview without activation, explicit activation, resolution, revert, failing
+presenter isolation and generic recovery. `clim-source-tools` independently
+contributes canonical Shrine type descriptors, a presenter, a typed command and
+a direct source-location translator without owning a frame.
