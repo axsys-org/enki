@@ -1307,6 +1307,10 @@ const pl_opdesc pl_ops[] = {
   {83, 0, name, 2, 0, 0b10, 0, 0b1, true, coord, pl_op83_nogfx},
 #include "../../nogfx/include/ops.def"
 #undef NG_OP
+    /* Append after every established operation: nonblocking mailbox receive
+     * for UI actors which also pump native input. The response has exactly
+     * Recv's [message,caps] shape, or the empty row when no mail is queued. */
+    OP83C("TryRecv", 1, 0b1, 0, pl_op82_recv),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
@@ -1353,7 +1357,8 @@ static const uint16_t pl_op82_argc3[] = {120, 123};
 
 static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,
                                          136, 142, 144, 147, 148, 149,
-                                         150, 151, 157, 158, 159, 160};
+                                         150, 151, 157, 158, 159, 160,
+                                         sizeof(pl_ops) / sizeof(pl_ops[0]) - 1};
 static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140,
                                          143, 152, 154, 163, 164};
 static const uint16_t pl_op83_argc3[] = {138, 161, 162};
@@ -1472,7 +1477,8 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
       return (int)i;
   }
   if (opset == 83 && argc == 2) {
-    for (size_t i = pl_nops - PL_MESA_OP_COUNT - PL_NOGFX_OP_COUNT; i < pl_nops;
+    for (size_t i = pl_nops - 1 - PL_MESA_OP_COUNT - PL_NOGFX_OP_COUNT;
+         i < pl_nops - 1;
          i++)
       if (nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;

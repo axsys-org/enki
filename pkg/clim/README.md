@@ -397,3 +397,24 @@ the local draft, right-click shows applicable commands, and R revokes the bridge
 No message is sent. Tests cover gesture eligibility, competing candidates,
 scoped overrides, invalid targets, revoked definitions, stale snapshots,
 identity, and conversion failures without invoking conversion during hover.
+
+## UI workers and mailbox polling
+
+`clim-jobs.start/submit/close` owns a CPU worker capability. Submit immutable
+`[id, dependencyToken, function, argument]` requests; replies are
+`["WorkResult", id, token, TryResult, finishedMonotonicNs]`. The reply capability
+is transferred explicitly and closed after delivery. Keep one active job and
+coalesce pending invalidations with `clim-redisplay.request`.
+
+The appended effect `(#pin 83) ("TryRecv" 0)` returns the ordinary receiver-local
+`[message, capabilities]` row, or `0` if no message is queued. It does not park.
+It preserves existing operation indices and the capability rules of `Recv`.
+Polling is a scheduling observation, not deterministic domain data. Callers
+must close any received capabilities they do not retain. `clim-jobs.poll n`
+drains at most n messages. The native runner drains 32 per iteration and emits
+normalized Message and Tick events while continuing native input polling.
+
+The actor suite passed 28 tests / 6403 assertions in single-threaded and
+multi-threaded modes. `jobs` and native `async-app` pass: input proceeds during
+a long job, stale output is rejected, hits remain on the published tree, and
+the accepted replacement is displayed before teardown.

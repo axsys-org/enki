@@ -547,12 +547,19 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     return;
   }
 
-  if (er_op_is(name, "Recv")) {
+  if (er_op_is(name, "Recv") || er_op_is(name, "TryRecv")) {
     ax_assume(argc == 1, "Recv arity");
-    if (a->mbox_head == NULL)
-      a->status = ER_ACTOR_BLOCKED; /* park; a deliver will wake us */
-    else
+    if (a->mbox_head == NULL) {
+      if (er_op_is(name, "TryRecv")) {
+        pl_thread_deposit(t, 0);
+        a->status = ER_ACTOR_RUNNABLE;
+        er_enqueue(a);
+      } else {
+        a->status = ER_ACTOR_BLOCKED; /* park; a deliver will wake us */
+      }
+    } else {
       er_recv_ready(a);
+    }
     return;
   }
 

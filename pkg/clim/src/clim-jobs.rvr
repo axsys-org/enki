@@ -1,0 +1,33 @@
+;; Actor boundary for immutable CPU/Unicode/layout jobs. A UI mailbox remains
+;; available while a worker computes. Callers keep one active job and coalesce
+;; later invalidations with clim-redisplay.request; stale completions are data.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind n (#module clim-native))
+(define (worker self)
+  (define incoming (Recv 0))
+  (define request (_0 incoming))
+  (define reply (_0 (_1 incoming)))
+  (define result (Try (lambda (unused)
+    (define value ((_2 request) (_3 request)))
+    (DeepSeq value value)) 0))
+  (DeepSeq result 0)
+  (define finished (n:value "InputNow" [] []))
+  (Seq (Send reply ["WorkResult" (_0 request) (_1 request) result finished]) 0)
+  (Seq (CloseHandle reply) 0)
+  (worker self))
+(define (start unused) (Spawn worker))
+(define (submit worker id token function argument)
+  (SendCaps worker [id token function argument] [0]))
+(define (close worker) (CloseHandle worker))
+(define mailbox (#pin 83))
+(define (poll limit)
+  (letrec ((drain (lambda (remaining out)
+    (Ifz remaining out
+      (let ((message (mailbox ("TryRecv" 0))))
+        (Ifz (Sz message) out
+          (drain (Dec remaining) (snoc message out))))))))
+    (drain limit [])))
+(#export start submit close poll)
