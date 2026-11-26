@@ -164,3 +164,45 @@ are never invoked during replay or hit testing.
 python3 pkg/clim/tools/run.py records
 nix develop --command python3 pkg/clim/tools/run.py --gpu records-gpu
 ```
+
+## Retained listener
+
+`clim-listener` keeps a bounded row of output entries, stable serial occurrence
+keys, selection, scroll and evaluator context. `submit` receives the existing
+REPL evaluator and an output-record preparation function; successful output
+and its new context are committed together. Evaluation failures preserve the
+previous bindings. `extract` returns independently replayable selected output.
+
+The graphical listener uses Shrine's actual `repl_language/eval` from
+`stdlib/runtime/repl/language.foil`. It supports the existing bootstrap
+language (`+`, `-`, `*`, `def`) and its existing rejection of arbitrary host
+operations. It does not introduce a second evaluator or grant namespace
+mutation rights. `clim-repl` also exposes the existing foot's `offer`,
+`subscribe`, `next` and `unsubscribe` wire rows; delivering those to a live
+foot requires a caller-supplied authorized service endpoint.
+
+The listener shows a prompt, retained source/results, selectable occurrences,
+and an inspector with child counts, layout/ink bounds, local transform and
+extracted replay. Input uses the native text mirror with revision/sequence
+checks, focus restoration and measured caret position. Scroll and history
+remain local to the session.
+
+These integration tests require the adjacent current Reaver sources: the
+older flake pin predates the Shrine REPL modules. Use the optimized runtime
+for the cold compiler load (the debug build exceeded the 180-second default):
+
+```sh
+python3 pkg/clim/tools/run.py --wisp build/nogfx-release-sljit/bin/wisp \
+  --reaver ../reaver-two/src --timeout 600 listener
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --timeout 600 --gpu listener-app
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --gpu --interactive listener-app
+```
+
+Native acceptance evaluates real REPL expressions, then replays selection and
+scrolling through the window. It does not manufacture native text revisions:
+IME mirror changes must originate in the host. Protocol tests separately cover
+commit/composition/cancel and duplicate rejection.

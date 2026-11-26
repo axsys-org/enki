@@ -16,6 +16,7 @@ p = argparse.ArgumentParser()
 p.add_argument('--wisp', default=os.environ.get('WISP', str(root.parents[1] / 'build/nogfx-full/bin/wisp')))
 p.add_argument('--reaver', default=os.environ.get('ENKI_REAVER_SRC_DIR', str(root.parents[2] / 'reaver-two/src')))
 p.add_argument('--font', default=os.environ.get('ENKI_TEST_FONT'))
+p.add_argument('--timeout', type=int, default=180, help='per-phase timeout in seconds')
 p.add_argument('--interactive', action='store_true', help='keep the native playground open')
 p.add_argument('--gpu', action='store_true', help='compile the matching Metal shader before the test')
 p.add_argument('test', nargs='?', default='medium')
@@ -39,10 +40,12 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector'): p.error('--interactive requires demo or vector')
+    if a.test not in ('demo', 'vector', 'listener-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
+    if a.test == 'listener-app':
+        script = '(#bind app (#module clim-listener-app))\n(app:run 0 [])\n'
 phases = [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:
     phases.append(('shaders', ['snap', 'root', '_'], (root / 'tests/shaders.rvr').read_text()))
@@ -51,9 +54,9 @@ for phase, args, source in phases:
     with (work / (phase + '.log')).open('w') as out:
         r = subprocess.run([wisp, '--file-root', str(work / 'src'), *args],
                            cwd=work, input=source, text=True, stdout=out,
-                           stderr=out, timeout=None if a.interactive else 180)
+                           stderr=out, timeout=None if a.interactive else a.timeout)
     log = (work / (phase + '.log')).read_text(errors='replace')
-    if r.returncode or re.search(r'\("ERROR"|wisp:', log):
+    if r.returncode or re.search(r'\("ERROR"|wisp:|Read error:|ScannerError', log):
         print(log[-5000:])
         raise SystemExit(f'{phase} failed ({r.returncode}); see {work}')
     if phase == 'shaders':
