@@ -3,6 +3,10 @@
 #include <shrine/font.h>
 #include <shrine/input_sdl.h>
 #include <SDL3/SDL_metal.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_STROKER_H
+#include FT_OUTLINE_H
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -333,13 +337,15 @@ template <class T> const char* type_kind();
 PTR(nogfx_device, "Device")
 PTR(nogfx_command_pool, "CommandPool")
 PTR(nogfx_command_buffer, "Commands")
-PTR(nogfx_texture, "Texture") PTR(nogfx_render_view, "RenderView")
-    PTR(nogfx_pso, "Pso") PTR(nogfx_timeline_semaphore, "Timeline")
-        PTR(nogfx_texture_descriptor_heap, "TextureDescriptors")
-            PTR(nogfx_sampler_descriptor_heap, "SamplerDescriptors")
+PTR(nogfx_texture, "Texture")
+PTR(nogfx_render_view, "RenderView")
+PTR(nogfx_pso, "Pso")
+PTR(nogfx_timeline_semaphore, "Timeline")
+    PTR(nogfx_texture_descriptor_heap, "TextureDescriptors")
+        PTR(nogfx_sampler_descriptor_heap, "SamplerDescriptors")
 #undef PTR
-                template <class T>
-                T get(Ctx& c, const V& v) {
+            template <class T>
+            T get(Ctx& c, const V& v) {
   if constexpr (std::is_pointer_v<T>) {
     using E = std::remove_cv_t<std::remove_pointer_t<T>>;
     auto p = c.ref(v);
@@ -555,8 +561,18 @@ void close_resource(const P& p) {
           close_resource(d);
   }
   p->closed = true;
-  if (p->kind == "CommandPool")
+  if (p->kind == "CommandPool") {
     ++p->generation;
+    for (auto& weak : resources)
+      if (auto child = weak.lock())
+        if (child->kind == "Commands" && child->parent.lock() == p)
+          close_resource(child);
+  }
+  if (p->kind == "Commands")
+    for (auto& weak : resources)
+      if (auto child = weak.lock())
+        if (child->kind == "FrameView" && child->parent.lock() == p)
+          close_resource(child);
   for (auto& weak : wrappers)
     if (auto h = weak.lock())
       if (h->p == p) {
@@ -801,7 +817,55 @@ void input_pump() {
     }
   }
 }
+#include "stroke.inc"
 V dispatch(Ctx& c, const std::string& op, const V& d) {
+  if (op == "GfxCreateGpuHeap" && nogfx_get_backend() == NOGFX_BACKEND_METAL) {
+    c.args(d, 2, 1);
+    auto target = c.handle(0, "Device");
+    size_t heaps = 0;
+    // The pinned Metal backend has a 64-entry BufferAddressMap. Closed heaps
+    // retained by ranges or submissions still occupy a slot until destroyed.
+    for (auto& weak : resources)
+      if (auto p = weak.lock())
+        if (p->kind == "GpuHeap" && device(p) == target)
+          ++heaps;
+    require(heaps < 64, "Metal device GPU heap limit (64)");
+  }
+  if (op == "FontStrokePath")
+    return stroke_path(c, d);
+  if (op == "InputNow") {
+    c.args(d, 0, 0);
+    return num(SDL_GetTicksNS());
+  }
+  if (op == "InputWait") {
+    c.args(d, 1, 1);
+    auto h = c.handle(0, "InputHost");
+    auto ms = get<uint32_t>(c, at(d, 0));
+    require(ms <= 60000, "input wait limit");
+    auto now = SDL_GetTicksNS();
+    if (!h->offset)
+      h->offset = now + uint64_t(ms) * 1000000;
+    bool events = si_poll((si_host*)h->ptr).count != 0;
+    c.pending = !events && now < h->offset;
+    if (!c.pending)
+      h->offset = 0;
+    return num(events);
+  }
+  if (op == "GfxResourceStats") {
+    c.args(d, 0, 0);
+    uint64_t objects = 0, bytes = 0, pending = 0;
+    for (auto& weak : resources)
+      if (auto p = weak.lock())
+        if (p->session == c.session) {
+          ++objects;
+          if (p->kind == "GpuHeap" || p->kind == "TextureHeap")
+            bytes += p->size;
+        }
+    for (auto& flight : flights)
+      if (flight.device->session == c.session)
+        ++pending;
+    return row({num(objects), num(bytes), num(pending)});
+  }
 #include "dispatch.inc"
   if (op == "GfxSetErrorCallback") {
     c.args(d, 1, 0);

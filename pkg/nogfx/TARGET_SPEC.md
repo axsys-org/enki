@@ -590,3 +590,21 @@ driver, and font tests against fixed fonts. GPU integration tests need real
 Metal/Vulkan devices: verify readback, timeline retirement, timestamp storage,
 presentation and shader/encoding compatibility. A headless package test that
 skips for no device is not evidence those GPU paths passed.
+
+### Drawing-medium adapter
+
+`FontStrokePath` uses FreeType's outline stroker; it expands paths without
+rasterizing them. Coordinates and width use finite f32 wire scalars, converted
+to 16.16 coordinates for stroking. Coordinates are limited to +/-100000, width
+to (0,100000\], miter limit to [1,10000], output to 30000 points/contours.
+
+| Primop | Input handles | Data argument | Successful result |
+| --- | --- | --- | --- |
+| `FontStrokePath` | [] | [Path, width, join, cap, miter_limit] | Path; join 0=miter,1=round,2=bevel; cap 0=butt,1=round,2=square |
+| `GfxResourceStats` | [] | [] | [native_objects, heap_bytes, in_flight_submissions]; session-local, includes retained closed dependencies |
+| `InputNow` | [] | [] | monotonic host nanoseconds; same clock as input event timestamps |
+| `InputWait` | [InputHost] | [timeout_ms] | boolean: events available; parks until an event or timeout (0–60000 ms), never consumes the batch |
+
+The pinned Metal backend has 64 GPU buffer slots per device. `GfxCreateGpuHeap`
+returns a structured error before exceeding that capacity. Closed heaps still
+retained by ranges or in-flight commands count until native destruction.

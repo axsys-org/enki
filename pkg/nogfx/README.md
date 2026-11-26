@@ -1,6 +1,6 @@
 # Graphics, input and fonts from PLAN
 
-The bridge implements the 146 op-set-83 operations in [TARGET_SPEC.md](TARGET_SPEC.md).
+The bridge implements the 150 op-set-83 operations in [TARGET_SPEC.md](TARGET_SPEC.md).
 `include/ops.def` is the append-only registration list. `primops.plan` contains
 ordinary PLAN wrappers for every operation; it has no Reaver macro dependency.
 
@@ -37,7 +37,7 @@ charges are estimates, including heaps, font bytes and retained font results.
 
 Nix enables graphics on aarch64-darwin and x86_64-linux; macOS binaries require
 macOS 26. Make detects the three pkg-config modules (`nogfx`, `shrine-input-sdl`,
-`shrine-font-hb`). `NOGFX=0` preserves every opcode and returns unavailable
+`shrine-font-hb`, `freetype2`). `NOGFX=0` preserves every opcode and returns unavailable
 errors. Use a different build directory when changing this option. The C++20
 bridge object is included in `libplan.a`; static embedders must also link the
 three pkg-config libraries and the C++ runtime. No C++ types cross the PLAN ABI.

@@ -40,7 +40,7 @@
         stdenv = pkgs.stdenv;
         # Upstream does not currently support aarch64-linux.
         nogfxPackages = nogfx.packages.${system} or {};
-        graphicsInputs = lib.optional (nogfxPackages ? nogfx) nogfxPackages.nogfx;
+        graphicsInputs = lib.optionals (nogfxPackages ? nogfx) [nogfxPackages.nogfx pkgs.freetype];
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [
@@ -194,7 +194,7 @@
             makeTarget = "test";
             installPackage = false;
           }).overrideAttrs (_old: {
-            ENKI_TEST_FONT = "${pkgs.dejavu_fonts.minimal}/share/fonts/truetype/DejaVuSans.ttf";
+            ENKI_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
             SDL_VIDEODRIVER = "dummy";
             ENKI_REAVER_SRC_DIR = "${reaver}/src";
             ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
@@ -271,7 +271,7 @@
             pkgs.pkg-config
           ];
 
-          ENKI_TEST_FONT = "${pkgs.dejavu_fonts.minimal}/share/fonts/truetype/DejaVuSans.ttf";
+          ENKI_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
           ENKI_REAVER_SRC_DIR = "${reaver}/src";
           ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
           buildInputs =
@@ -379,7 +379,7 @@
           PGO_CC = "${pkgs.llvmPackages.stdenv.cc}/bin/clang";
           LLVM_PROFDATA = "${pkgs.llvmPackages.llvm}/bin/llvm-profdata";
           SLJIT_DEFAULT_DIR = "${sljit}";
-          ENKI_TEST_FONT = "${pkgs.dejavu_fonts.minimal}/share/fonts/truetype/DejaVuSans.ttf";
+          ENKI_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
           ENKI_REAVER_SRC_DIR = "${reaver}/src";
           ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
 

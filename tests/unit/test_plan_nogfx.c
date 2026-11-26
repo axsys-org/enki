@@ -413,4 +413,32 @@ TEST(nogfx, gpu_copy_retains_closed_heap_until_completion) {
     ASSERT_EQ(pl_nat_byte_at(out(&rt, read), i), (uint8_t)"nogfx\0\0\0"[i]);
   cleanup(&rt);
 }
+#ifdef __APPLE__
+TEST(nogfx, metal_heap_capacity_includes_closed_retained_heaps) {
+  if (!getenv("ENKI_TEST_GPU"))
+    SKIP_TEST("set ENKI_TEST_GPU=1 for hardware integration");
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  pl_vpush(t, nr(t, 1, (pl_val)0));
+  size_t dev = call(&rt, "GfxCreateDevice", 0, nr(t, 1, t->vstack[0]));
+  size_t heaps[64];
+  for (size_t i = 0; i < 64; ++i) {
+    heaps[i] = call(&rt, "GfxCreateGpuHeap", nr(t, 1, handle(&rt, dev)),
+                    nr(t, 2, (pl_val)256, (pl_val)0));
+    ok(&rt, heaps[i]);
+  }
+  size_t range =
+      call(&rt, "GfxGpuHeapRange", nr(t, 1, handle(&rt, heaps[0])), 0);
+  ok(&rt, call(&rt, "GfxDestroyGpuHeap", nr(t, 1, handle(&rt, heaps[0])), 0));
+  size_t overflow = call(&rt, "GfxCreateGpuHeap", nr(t, 1, handle(&rt, dev)),
+                         nr(t, 2, (pl_val)256, (pl_val)0));
+  ASSERT_EQ(field(t->vstack[overflow], 0), 1);
+  ok(&rt, call(&rt, "GfxRelease", nr(t, 1, handle(&rt, range)), 0));
+  pl_nogfx_poll();
+  size_t replacement = call(&rt, "GfxCreateGpuHeap", nr(t, 1, handle(&rt, dev)),
+                            nr(t, 2, (pl_val)256, (pl_val)0));
+  ok(&rt, replacement);
+  cleanup(&rt);
+}
+#endif
 #endif

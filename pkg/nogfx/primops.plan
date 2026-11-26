@@ -150,3 +150,7 @@
 (#bind NogfxIo (#pin 82))
 (#bind NogfxBase (#pin 66))
 (#bind smoke (#pin (#law "smoke" (smoke args) (NogfxBase ("Seq" (GfxGetBackend 0 0) (NogfxIo ("Print" "nogfx primops ready")))))))
+(#bind FontStrokePath (#pin (#law "FontStrokePath" (FontStrokePath handles data) (NogfxOps ("FontStrokePath" handles data)))))
+(#bind GfxResourceStats (#pin (#law "GfxResourceStats" (GfxResourceStats handles data) (NogfxOps ("GfxResourceStats" handles data)))))
+(#bind InputNow (#pin (#law "InputNow" (InputNow handles data) (NogfxOps ("InputNow" handles data)))))
+(#bind InputWait (#pin (#law "InputWait" (InputWait handles data) (NogfxOps ("InputWait" handles data)))))
