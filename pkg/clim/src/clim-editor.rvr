@@ -34,10 +34,17 @@
   (foldl (lambda (out piece)
     (define last (If (Sz out) (Ix (Dec (Sz out)) out) []))
     (Ifz (_3 piece) out
-      (If (And (Sz out) (And (Eq (_0 last) (_0 piece))
+      (If (And (Sz out) (And (Equal (_0 last) (_0 piece))
           (Eq (Add (_2 last) (_3 last)) (_2 piece))))
         (Up (Dec (Sz out)) (Up 3 (Add (_3 last) (_3 piece)) last) out)
         (snoc piece out)))) [] pieces))
+ ;; Trim sliced chunks so a one-byte piece cannot retain a huge discarded bar.
+;; Full pieces remain shared; cropped pieces get unique IDs for safe merging.
+(define (compact pieces serial)
+  (gen (Sz pieces) (lambda (index)
+    (define piece (Ix index pieces))
+    (If (And (Eq (_2 piece) 0) (Eq (_3 piece) (n:bar-size (_1 piece)))) piece
+      [["slice" serial index] (n:slice (_1 piece) (_2 piece) (Add (_2 piece) (_3 piece))) 0 (_3 piece)]))))
 ;; Analysis=[serial graphemeByteBoundaries], prepared explicitly with ICU.
 (define (range? state range analysis)
   (And (Eq (_0 analysis) (_7 state))
@@ -50,7 +57,7 @@
     (let* ((serial (Inc (_7 state)))
            (start (_0 (split (_0 state) (_0 range))))
            (end (_1 (split (_0 state) (_1 range))))
-           (pieces (merge (Weld start (Weld [[serial bytes 0 (n:bar-size bytes)]] end))))
+           (pieces (compact (merge (Weld start (Weld [[serial bytes 0 (n:bar-size bytes)]] end))) serial))
            (text (flatten pieces))
            (caret (Add (_0 range) (n:bar-size bytes))))
       (If (Gt (n:bar-size text) 262144) (error "editor-document-budget")

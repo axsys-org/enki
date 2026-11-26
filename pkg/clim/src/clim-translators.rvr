@@ -44,7 +44,9 @@
           (If (Hd result) ("Error" "translation-failed")
             (let ((value (_0 result)))
               (If (And (includes (Eq (Hd value)) ["Local" "Namespace"])
-                    (And (Eq (p:type value) (_0 context)) ((_4 context) value)))
+                    (And (Eq (p:type value) (_0 context))
+                      (let ((checked (Try (_4 context) value)))
+                        (And (Eq (Hd checked) 0) (Eq (_0 checked) 1)))))
                 ("Value" value) ("Error" "invalid-translation-target")))))))))
 ;; Universal contextual menu: each command with an acquirable first argument
 ;; contributes its direct translations. Choosing still enters command acquisition.
