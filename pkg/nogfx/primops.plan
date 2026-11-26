@@ -154,3 +154,4 @@
 (#bind GfxResourceStats (#pin (#law "GfxResourceStats" (GfxResourceStats handles data) (NogfxOps ("GfxResourceStats" handles data)))))
 (#bind InputNow (#pin (#law "InputNow" (InputNow handles data) (NogfxOps ("InputNow" handles data)))))
 (#bind InputWait (#pin (#law "InputWait" (InputWait handles data) (NogfxOps ("InputWait" handles data)))))
+(#bind TextAnalyze (#pin (#law "TextAnalyze" (TextAnalyze handles data) (NogfxOps ("TextAnalyze" handles data)))))

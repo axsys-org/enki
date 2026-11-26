@@ -66,7 +66,7 @@ for name,fields in structs.items():
 spec=(root/'TARGET_SPEC.md').read_text()
 ops=re.findall(r'^\| `(\w+)` \|',spec,re.M)
 assert len(ops)==len(set(ops))
-local=lambda n:n.startswith(('GfxDefault','Font')) or n in ('GfxGetBackend','GfxGetTextureFormatInfo','InputNoRange')
+local=lambda n:n.startswith(('GfxDefault','Font')) or n in ('GfxGetBackend','GfxGetTextureFormatInfo','InputNoRange','TextAnalyze')
 oldops=re.findall(r'NG_OP\("(\w+)"', (root/'include/ops.def').read_text()) if (root/'include/ops.def').exists() else []
 assert ops[:len(oldops)]==oldops, 'opcode order is append-only'
 (root/'include/ops.def').write_text('/* Append-only: opcode indices are bytecode ABI. */\n'+''.join(f'NG_OP("{n}", {str(not local(n)).lower()})\n' for n in ops))

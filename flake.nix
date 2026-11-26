@@ -40,7 +40,7 @@
         stdenv = pkgs.stdenv;
         # Upstream does not currently support aarch64-linux.
         nogfxPackages = nogfx.packages.${system} or {};
-        graphicsInputs = lib.optionals (nogfxPackages ? nogfx) [nogfxPackages.nogfx pkgs.freetype];
+        graphicsInputs = lib.optionals (nogfxPackages ? nogfx) [nogfxPackages.nogfx pkgs.freetype pkgs.icu];
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [

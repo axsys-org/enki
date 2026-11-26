@@ -3,6 +3,12 @@
 #include <shrine/font.h>
 #include <shrine/input_sdl.h>
 #include <SDL3/SDL_metal.h>
+#include <unicode/ubidi.h>
+#include <unicode/ubrk.h>
+#include <unicode/uchar.h>
+#include <unicode/uscript.h>
+#include <unicode/ustring.h>
+#include <unicode/utf8.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_STROKER_H
@@ -341,11 +347,10 @@ PTR(nogfx_texture, "Texture")
 PTR(nogfx_render_view, "RenderView")
 PTR(nogfx_pso, "Pso")
 PTR(nogfx_timeline_semaphore, "Timeline")
-    PTR(nogfx_texture_descriptor_heap, "TextureDescriptors")
-        PTR(nogfx_sampler_descriptor_heap, "SamplerDescriptors")
+PTR(nogfx_texture_descriptor_heap, "TextureDescriptors")
+PTR(nogfx_sampler_descriptor_heap, "SamplerDescriptors")
 #undef PTR
-            template <class T>
-            T get(Ctx& c, const V& v) {
+template <class T> T get(Ctx& c, const V& v) {
   if constexpr (std::is_pointer_v<T>) {
     using E = std::remove_cv_t<std::remove_pointer_t<T>>;
     auto p = c.ref(v);
@@ -818,6 +823,7 @@ void input_pump() {
   }
 }
 #include "stroke.inc"
+#include "unicode.inc"
 V dispatch(Ctx& c, const std::string& op, const V& d) {
   if (op == "GfxCreateGpuHeap" && nogfx_get_backend() == NOGFX_BACKEND_METAL) {
     c.args(d, 2, 1);
@@ -831,6 +837,8 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
           ++heaps;
     require(heaps < 64, "Metal device GPU heap limit (64)");
   }
+  if (op == "TextAnalyze")
+    return analyze_text(c, d);
   if (op == "FontStrokePath")
     return stroke_path(c, d);
   if (op == "InputNow") {

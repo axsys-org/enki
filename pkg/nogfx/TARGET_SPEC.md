@@ -608,3 +608,15 @@ to (0,100000\], miter limit to [1,10000], output to 30000 points/contours.
 The pinned Metal backend has 64 GPU buffer slots per device. `GfxCreateGpuHeap`
 returns a structured error before exceeding that capacity. Closed heaps still
 retained by ranges or in-flight commands count until native destruction.
+
+| Operation | Handles | Data | Result |
+| --- | --- | --- | --- |
+| `TextAnalyze` | [] | [utf8_bar, locale_bar, base_direction, line_range] | [1, grapheme_byte_boundaries, line_breaks, visual_bidi_runs, script_runs, unicode_version_bar] |
+
+`TextAnalyze` uses ICU UAX #9/#14/#29. Direction is 0=auto, 1=LTR, 2=RTL.
+Line range is [] for the full paragraph or [start,end] UTF-8 byte offsets;
+line resolution retains the full paragraph's bidi context and rejects split
+graphemes. A line-break entry is [byte_offset,mandatory]. A visual bidi run is
+[start,end,direction,embedding_level]; script runs are [start,end,HB_script_tag].
+All offsets refer to the original UTF-8 bytes, never UTF-16 indices. Invalid
+UTF-8 is rejected. Text is limited to 262144 bytes per call; locale to 128.

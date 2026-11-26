@@ -196,10 +196,10 @@ PERF_SRCS := $(wildcard $(PERF_DIR)/*.c)
 AXSYS_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(AXSYS_SRCS))
 PLAN_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(PLAN_SRCS))
 PKG_CONFIG ?= pkg-config
-NOGFX ?= $(shell $(PKG_CONFIG) --exists nogfx shrine-input-sdl shrine-font-hb freetype2 2>/dev/null && echo 1 || echo 0)
+NOGFX ?= $(shell $(PKG_CONFIG) --exists nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n 2>/dev/null && echo 1 || echo 0)
 ifeq ($(NOGFX),1)
-CPPFLAGS_ALL += -DPL_NOGFX $(shell $(PKG_CONFIG) --cflags nogfx shrine-input-sdl shrine-font-hb freetype2)
-LDFLAGS_ALL := $(shell $(PKG_CONFIG) --libs nogfx shrine-input-sdl shrine-font-hb freetype2) $(LDFLAGS_ALL)
+CPPFLAGS_ALL += -DPL_NOGFX $(shell $(PKG_CONFIG) --cflags nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n)
+LDFLAGS_ALL := $(shell $(PKG_CONFIG) --libs nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n) $(LDFLAGS_ALL)
 PLAN_OBJS += $(BUILD_DIR)/pkg/nogfx/src/bridge.o
 ifeq ($(UNAME_S),Darwin)
 LDFLAGS_ALL += -lc++ -mmacosx-version-min=26.0
@@ -208,7 +208,7 @@ LDFLAGS_ALL += -lstdc++
 endif
 endif
 
-$(BUILD_DIR)/pkg/nogfx/src/bridge.o: pkg/nogfx/src/bridge.cpp pkg/nogfx/src/codecs.inc pkg/nogfx/src/dispatch.inc pkg/nogfx/src/stroke.inc pkg/nogfx/include/bridge.h
+$(BUILD_DIR)/pkg/nogfx/src/bridge.o: pkg/nogfx/src/bridge.cpp pkg/nogfx/src/codecs.inc pkg/nogfx/src/dispatch.inc pkg/nogfx/src/stroke.inc pkg/nogfx/src/unicode.inc pkg/nogfx/include/bridge.h
 	@mkdir -p $(dir $@)
 	$(CC) -x c++ -std=c++20 $(CPPFLAGS_ALL) -Wall -Wextra -Werror -Wno-unused-function -MMD -MP $(BUILD_CFLAGS_$(BUILD_TYPE)) -c $< -o $@
 ifneq ($(SLJIT_DIR),)
@@ -281,7 +281,7 @@ FORMAT_FILES := $(HEADERS) $(AXSYS_SRCS) $(PLAN_SRCS) $(ENKI_SRCS) $(APP_SRCS) \
 	$(VENDOR_THEFT_DIR)/theft.h $(VENDOR_THEFT_DIR)/theft.c \
 	tests/support/fff.h tests/support/test.h tests/support/test_plan.h \
 	tests/support/test_http_server.h pkg/nogfx/include/bridge.h \
-	pkg/nogfx/src/bridge.cpp pkg/nogfx/src/codecs.inc pkg/nogfx/src/dispatch.inc pkg/nogfx/src/stroke.inc
+	pkg/nogfx/src/bridge.cpp pkg/nogfx/src/codecs.inc pkg/nogfx/src/dispatch.inc pkg/nogfx/src/stroke.inc pkg/nogfx/src/unicode.inc
 
 FUZZ_CFLAGS := -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
 FUZZ_ARGS ?= $(FUZZ_DIR)/corpus -max_total_time=10
