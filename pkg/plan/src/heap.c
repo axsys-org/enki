@@ -10,6 +10,7 @@
 #include "axsys/assume.h"
 #include "axsys/perf.h"
 #include "internal.h"
+#include "plan/nogfx.h"
 #include "plan/store.h"
 
 #ifdef PL_CACHE_STATS
@@ -729,6 +730,7 @@ pl_thread* pl_thread_new(pl_heap* h) {
 void pl_thread_free(pl_thread* t) {
   if (t == NULL)
     return;
+  pl_nogfx_shutdown(t);
   pl_profile_thread_free(t);
 #ifdef PL_CACHE_STATS
   pl_cache_stats_merge(&t->cache_stats);

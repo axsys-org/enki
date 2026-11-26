@@ -195,6 +195,22 @@ PERF_SRCS := $(wildcard $(PERF_DIR)/*.c)
 
 AXSYS_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(AXSYS_SRCS))
 PLAN_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(PLAN_SRCS))
+PKG_CONFIG ?= pkg-config
+NOGFX ?= $(shell $(PKG_CONFIG) --exists nogfx shrine-input-sdl shrine-font-hb 2>/dev/null && echo 1 || echo 0)
+ifeq ($(NOGFX),1)
+CPPFLAGS_ALL += -DPL_NOGFX $(shell $(PKG_CONFIG) --cflags nogfx shrine-input-sdl shrine-font-hb)
+LDFLAGS_ALL := $(shell $(PKG_CONFIG) --libs nogfx shrine-input-sdl shrine-font-hb) $(LDFLAGS_ALL)
+PLAN_OBJS += $(BUILD_DIR)/pkg/nogfx/src/bridge.o
+ifeq ($(UNAME_S),Darwin)
+LDFLAGS_ALL += -lc++ -mmacosx-version-min=26.0
+else
+LDFLAGS_ALL += -lstdc++
+endif
+endif
+
+$(BUILD_DIR)/pkg/nogfx/src/bridge.o: pkg/nogfx/src/bridge.cpp pkg/nogfx/src/codecs.inc pkg/nogfx/src/dispatch.inc pkg/nogfx/include/bridge.h
+	@mkdir -p $(dir $@)
+	$(CC) -x c++ -std=c++20 $(CPPFLAGS_ALL) -Wall -Wextra -Werror -Wno-unused-function -MMD -MP $(BUILD_CFLAGS_$(BUILD_TYPE)) -c $< -o $@
 ifneq ($(SLJIT_DIR),)
 CPPFLAGS_ALL += -DPL_SLJIT -isystem $(SLJIT_DIR)/sljit_src
 PLAN_OBJS += $(BUILD_DIR)/vendor/sljit.o
@@ -264,7 +280,8 @@ FORMAT_FILES := $(HEADERS) $(AXSYS_SRCS) $(PLAN_SRCS) $(ENKI_SRCS) $(APP_SRCS) \
 	$(UNIT_SRCS) $(TSAN_UNIT_SRCS) $(PROPERTY_SRCS) $(FUZZ_SRCS) \
 	$(VENDOR_THEFT_DIR)/theft.h $(VENDOR_THEFT_DIR)/theft.c \
 	tests/support/fff.h tests/support/test.h tests/support/test_plan.h \
-	tests/support/test_http_server.h
+	tests/support/test_http_server.h pkg/nogfx/include/bridge.h \
+	pkg/nogfx/src/bridge.cpp pkg/nogfx/src/codecs.inc pkg/nogfx/src/dispatch.inc
 
 FUZZ_CFLAGS := -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
 FUZZ_ARGS ?= $(FUZZ_DIR)/corpus -max_total_time=10

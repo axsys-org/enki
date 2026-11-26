@@ -1303,6 +1303,10 @@ const pl_opdesc pl_ops[] = {
   {83, 0, name, 2, 0, 0b10, 0, 0b1, true, false, pl_op83_mesa},
 #include "../../mesa/include/ops.def"
 #undef MESA_OP
+#define NG_OP(name, coord)                                                     \
+  {83, 0, name, 2, 0, 0b10, 0, 0b1, true, coord, pl_op83_nogfx},
+#include "../../nogfx/include/ops.def"
+#undef NG_OP
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
@@ -1445,6 +1449,11 @@ static bool nat_name_eq(pl_val v, const char* s) {
 }
 
 enum {
+  PL_NOGFX_OP_COUNT = 0
+#define NG_OP(name, coord) +1
+#include "../../nogfx/include/ops.def"
+#undef NG_OP
+  ,
   PL_MESA_OP_COUNT = 0
 #define MESA_OP(name) +1
 #include "../../mesa/include/ops.def"
@@ -1463,7 +1472,8 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
       return (int)i;
   }
   if (opset == 83 && argc == 2) {
-    for (size_t i = pl_nops - PL_MESA_OP_COUNT; i < pl_nops; i++)
+    for (size_t i = pl_nops - PL_MESA_OP_COUNT - PL_NOGFX_OP_COUNT; i < pl_nops;
+         i++)
       if (nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;
   }

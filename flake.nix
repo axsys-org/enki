@@ -16,6 +16,8 @@
       url = "github:zherczeg/sljit/39c508d1b8fbae332d60c7450db20236913089da";
       flake = false;
     };
+    # Keep its newer nixpkgs pin for Metal 4, SDL3 and HarfBuzz GPU support.
+    nogfx.url = "github:axsys-org/no-gfx";
   };
 
   outputs = {
@@ -25,6 +27,7 @@
     treefmt-nix,
     reaver,
     sljit,
+    nogfx,
   }:
     flake-utils.lib.eachSystem [
       "x86_64-linux"
@@ -35,6 +38,9 @@
         pkgs = import nixpkgs {inherit system;};
         lib = pkgs.lib;
         stdenv = pkgs.stdenv;
+        # Upstream does not currently support aarch64-linux.
+        nogfxPackages = nogfx.packages.${system} or {};
+        graphicsInputs = lib.optional (nogfxPackages ? nogfx) nogfxPackages.nogfx;
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [
@@ -91,6 +97,8 @@
           settings.formatter.clang-format.includes = [
             "*.c"
             "*.h"
+            "*.cpp"
+            "*.inc"
           ];
           settings.formatter.mdformat.includes = [
             "*.md"
@@ -129,8 +137,8 @@
           selected = compilerFor buildType;
         in
           import ./nix/mkenki.nix {
-            inherit lib src sljit mesaBridge;
-            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 secp256k1 python3 criterion;
+            inherit lib src sljit mesaBridge graphicsInputs;
+            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 secp256k1 python3 criterion pkg-config;
             inherit (selected) stdenv compiler cc;
           };
 
@@ -186,6 +194,8 @@
             makeTarget = "test";
             installPackage = false;
           }).overrideAttrs (_old: {
+            ENKI_TEST_FONT = "${pkgs.dejavu_fonts.minimal}/share/fonts/truetype/DejaVuSans.ttf";
+            SDL_VIDEODRIVER = "dummy";
             ENKI_REAVER_SRC_DIR = "${reaver}/src";
             ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
             # The HTTP tests talk to a loopback mock server; the Darwin
@@ -258,8 +268,10 @@
             pkgs.gnumake
             pkgs.lcov
             pkgs.python3
+            pkgs.pkg-config
           ];
 
+          ENKI_TEST_FONT = "${pkgs.dejavu_fonts.minimal}/share/fonts/truetype/DejaVuSans.ttf";
           ENKI_REAVER_SRC_DIR = "${reaver}/src";
           ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
           buildInputs =
@@ -273,6 +285,7 @@
               pkgs.secp256k1
               pkgs.criterion
             ]
+            ++ graphicsInputs
             # The Mesa library is Rust; on Darwin its standard library links
             # libiconv, which the GCC used for coverage does not bring.
             ++ lib.optionals stdenv.isDarwin [pkgs.libiconv];
@@ -310,20 +323,25 @@
           '';
         };
       in {
-        packages = {
-          default = enkiRelease;
-          enki = enkiRelease;
-          enki-release = enkiReleaseNoPGO;
-          wisp = wispPackage;
-          assembler = assemblerPackage;
-          mesa = mesaBridge;
-          enki-debug = mkenki "debug";
-          enki-asan = mkenki "asan";
-          enki-ubsan = mkenki "ubsan";
-          enki-tsan = mkenki "tsan";
-          enki-coverage = mkenki "coverage";
-          coverage = coverageReport;
-        };
+        packages =
+          {
+            default = enkiRelease;
+            enki = enkiRelease;
+            enki-release = enkiReleaseNoPGO;
+            wisp = wispPackage;
+            assembler = assemblerPackage;
+            mesa = mesaBridge;
+            enki-debug = mkenki "debug";
+            enki-asan = mkenki "asan";
+            enki-ubsan = mkenki "ubsan";
+            enki-tsan = mkenki "tsan";
+            enki-coverage = mkenki "coverage";
+            coverage = coverageReport;
+          }
+          // lib.optionalAttrs (nogfxPackages ? nogfx) {
+            nogfx = nogfxPackages.nogfx;
+            nogfx-static = nogfxPackages.nogfx-static;
+          };
 
         checks =
           testChecks
@@ -361,6 +379,7 @@
           PGO_CC = "${pkgs.llvmPackages.stdenv.cc}/bin/clang";
           LLVM_PROFDATA = "${pkgs.llvmPackages.llvm}/bin/llvm-profdata";
           SLJIT_DEFAULT_DIR = "${sljit}";
+          ENKI_TEST_FONT = "${pkgs.dejavu_fonts.minimal}/share/fonts/truetype/DejaVuSans.ttf";
           ENKI_REAVER_SRC_DIR = "${reaver}/src";
           ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
 
@@ -375,6 +394,7 @@
               pkgs.cargo
               pkgs.rustfmt
               pkgs.gnumake
+              pkgs.pkg-config
               pkgs.curl
               pkgs.gmp
               pkgs.lmdb
@@ -392,6 +412,7 @@
               pkgs.samply
               treefmtEval.config.build.wrapper
             ]
+            ++ graphicsInputs
             ++ lib.optionals stdenv.isLinux [
               pkgs.valgrind
               pkgs.binutils

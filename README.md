@@ -19,6 +19,17 @@ the PGO training workload. Set `PL_JIT=0` to disable native execution at runtime
 Use `make BUILD_TYPE=debug` for a debug build or `make SLJIT_DIR=` for PGO
 without SLJIT. See [DEVELOP.md](DEVELOP.md#clang-pgo) for build details.
 
+## Graphics dependency
+
+The flake provides `nogfx` and `nogfx-static` on Apple Silicon macOS and
+x86-64 Linux. `nix develop` exposes the `nogfx`, `shrine-input-sdl` and
+`shrine-font-hb` pkg-config modules for graphics, input and font APIs.
+Build the shared package with `nix build .#nogfx`. ARM Linux continues to
+build Enki without this dependency. See the
+[PLAN primop catalog](pkg/nogfx/TARGET_SPEC.md) and
+[build and usage guide](pkg/nogfx/README.md). The runtime exposes graphics,
+input and font operations through op-set 83.
+
 ## Entering a reaver dev environment
 
 ```sh

@@ -1,0 +1,1226 @@
+#include "../include/bridge.h"
+#include <nogfx/nogfx.h>
+#include <shrine/font.h>
+#include <shrine/input_sdl.h>
+#include <SDL3/SDL_metal.h>
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
+namespace {
+constexpr size_t limit = 16 * 1024 * 1024;
+struct V {
+  bool isrow = false;
+  std::vector<uint8_t> b;
+  std::vector<V> a;
+};
+struct Error : std::runtime_error {
+  unsigned code;
+  std::string domain;
+  Error(std::string s, unsigned c = 1, std::string d = "bridge")
+      : runtime_error(s), code(c), domain(d) {}
+};
+void require(bool b, const char* s) {
+  if (!b)
+    throw Error(s);
+}
+V num(uint64_t n) {
+  V v;
+  while (n) {
+    v.b.push_back(uint8_t(n));
+    n >>= 8;
+  }
+  return v;
+}
+V row(std::initializer_list<V> xs) {
+  V v;
+  v.isrow = true;
+  v.a = xs;
+  return v;
+}
+V rows(std::vector<V> xs) {
+  V v;
+  v.isrow = true;
+  v.a = std::move(xs);
+  return v;
+}
+size_t length(const V& v) {
+  require(v.isrow || v.b.empty(), "expected row");
+  return v.a.size();
+}
+const V& at(const V& v, size_t i) {
+  require(i < length(v), "row index out of bounds");
+  return v.a[i];
+}
+uint64_t uint(const V& v) {
+  require(!v.isrow && v.b.size() <= 8, "expected u64");
+  uint64_t n = 0;
+  for (size_t i = v.b.size(); i; i--)
+    n = (n << 8) | v.b[i - 1];
+  return n;
+}
+void record(const V& v, size_t n, unsigned version) {
+  require(length(v) == n + version, "incorrect record arity");
+  if (version)
+    require(uint(at(v, 0)) == 1, "unsupported record version");
+}
+std::vector<uint8_t> bytes(const V& v) {
+  require(!v.isrow && !v.b.empty() && v.b.back() == 1, "expected sentinel bar");
+  return {v.b.begin(), v.b.end() - 1};
+}
+V bar(const void* p, size_t n) {
+  require(n < limit, "byte limit");
+  require(p || !n, "null bytes");
+  V v;
+  if (n)
+    v.b.assign((const uint8_t*)p, (const uint8_t*)p + n);
+  v.b.push_back(1);
+  return v;
+}
+V text(const char* p) {
+  return bar(p, strlen(p));
+}
+V cord(const std::string& s) {
+  V v;
+  v.b.assign(s.begin(), s.end());
+  return v;
+}
+V absent() {
+  return row({num(0)});
+}
+V some(V v) {
+  return row({num(1), std::move(v)});
+}
+bool present(const V& v) {
+  size_t n = length(v);
+  require(n == 1 || n == 2, "invalid option");
+  uint64_t tag = uint(at(v, 0));
+  require((tag == 0 && n == 1) || (tag == 1 && n == 2), "invalid option");
+  return tag == 1;
+}
+V parse(const uint8_t*& p, const uint8_t* end, unsigned depth, size_t& count) {
+  require(depth <= 64 && ++count <= 1000000 && end - p >= 5,
+          "invalid input encoding");
+  unsigned tag = *p++;
+  uint32_t n = 0;
+  for (unsigned i = 0; i < 4; i++)
+    n |= uint32_t(*p++) << (i * 8);
+  V v;
+  require(n <= limit, "input limit");
+  if (tag == 0) {
+    require(size_t(end - p) >= n, "truncated input");
+    v.b.assign(p, p + n);
+    p += n;
+  } else {
+    require(tag == 1 && n <= 1000000, "invalid row");
+    v.isrow = true;
+    for (uint32_t i = 0; i < n; i++)
+      v.a.push_back(parse(p, end, depth + 1, count));
+  }
+  return v;
+}
+void encode(const V& v, std::vector<uint8_t>& b, unsigned depth = 0) {
+  require(depth <= 64, "reply nesting limit");
+  size_t n = v.isrow ? v.a.size() : v.b.size();
+  require(n <= limit && b.size() + 5 + n <= limit, "reply limit");
+  b.push_back(v.isrow ? 1 : 0);
+  for (unsigned i = 0; i < 4; i++)
+    b.push_back(uint8_t(n >> (8 * i)));
+  if (v.isrow) {
+    for (auto& x : v.a)
+      encode(x, b, depth + 1);
+  } else
+    b.insert(b.end(), v.b.begin(), v.b.end());
+}
+struct N;
+using P = std::shared_ptr<N>;
+struct N {
+  std::string kind;
+  void* ptr = nullptr;
+  std::function<void()> destroy;
+  std::vector<P> deps;
+  std::vector<P> relocated;
+  std::weak_ptr<N> parent;
+  uint64_t generation = 0, parent_generation = 0, offset = 0, size = 0,
+           serial = 0, value = 0;
+  unsigned state = 0, memory = 0;
+  bool closed = false, ready = false, manual = false;
+  nogfx_gpu_heap gpu{};
+  nogfx_texture_heap texheap{};
+  nogfx_texture_desc texture{};
+  V result;
+  std::string result_kind;
+  size_t result_count = 0;
+  uintptr_t session = 0;
+  ~N() {
+    if (destroy)
+      destroy();
+  }
+};
+struct H {
+  P p;
+};
+std::recursive_mutex mutex;
+std::vector<P> garbage;
+struct Flight {
+  P device, timeline;
+  uint64_t value;
+  std::vector<P> commands;
+};
+std::vector<Flight> flights;
+std::vector<std::weak_ptr<N>> hosts;
+std::vector<std::weak_ptr<N>> resources;
+std::vector<std::weak_ptr<H>> wrappers;
+std::vector<uintptr_t> closing_sessions;
+std::deque<std::pair<uintptr_t, V>> diagnostics;
+thread_local uintptr_t calling_session = 0;
+std::string last_error;
+std::vector<uintptr_t> muted;
+void error_callback(const char* msg, bool fatal) {
+  last_error = msg ? msg : "native error";
+  if (std::find(muted.begin(), muted.end(), calling_session) == muted.end()) {
+    if (diagnostics.size() == 4096)
+      diagnostics.pop_front();
+    diagnostics.emplace_back(calling_session,
+                             row({num(fatal), text(last_error.c_str())}));
+  }
+}
+bool main_thread() {
+#ifdef __APPLE__
+  return pthread_main_np() != 0;
+#else
+  return SDL_IsMainThread();
+#endif
+}
+P make(const char* kind, void* ptr, std::function<void()> d = {}) {
+  require(ptr, "native allocation failed");
+  auto p = std::make_shared<N>();
+  p->kind = kind;
+  p->ptr = ptr;
+  p->destroy = std::move(d);
+  p->session = calling_session;
+  resources.push_back(p);
+  return p;
+}
+P plain(const char* kind) {
+  return make(kind, (void*)1);
+}
+void live(const P& p) {
+  require(p && !p->closed, "closed resource");
+  if (auto parent = p->parent.lock())
+    require((p->kind == "Timestamp" && p->ready) ||
+                parent->generation == p->parent_generation,
+            "stale resource generation");
+}
+void depend(const P& p, const P& q) {
+  if (p != q && std::find(p->deps.begin(), p->deps.end(), q) == p->deps.end())
+    p->deps.push_back(q);
+}
+bool uses(const P& p, const P& q, unsigned depth = 0) {
+  if (p == q)
+    return true;
+  if (depth > 64)
+    return false;
+  for (auto& d : p->deps)
+    if (uses(d, q, depth + 1))
+      return true;
+  return false;
+}
+void retire() {
+  flights.erase(
+      std::remove_if(flights.begin(), flights.end(),
+                     [](const Flight& f) {
+                       return nogfx_timeline_completed_value(
+                                  (nogfx_timeline_semaphore*)f.timeline->ptr) >=
+                              f.value;
+                     }),
+      flights.end());
+  garbage.clear();
+}
+bool busy(const P& p) {
+  for (auto& f : flights)
+    for (auto& c : f.commands)
+      if (uses(c, p))
+        return true;
+  return false;
+}
+struct Ctx;
+template <class T> T get(Ctx&, const V&);
+template <class T> V val(const T&);
+struct Ctx {
+  std::vector<P> h, out;
+  std::vector<std::shared_ptr<void>> allocations;
+  size_t allocated = 0;
+  V result;
+  bool pending = false;
+  bool releasing = false;
+  uintptr_t session;
+  P handle(size_t i, const char* kind = nullptr) {
+    require(i < h.size(), "handle index");
+    auto p = h[i];
+    live(p);
+    require(!kind || p->kind == kind, "wrong resource type");
+    require(p->session == session, "resource belongs to another session");
+    if (!releasing && p->kind != "FontResult") {
+      std::function<void(const P&)> check = [&](const P& q) {
+        for (auto& d : q->deps) {
+          if (d->kind == "FontContext" || d->kind == "Device")
+            require(!d->closed, "resource owner closed");
+          check(d);
+        }
+      };
+      check(p);
+    }
+    return p;
+  }
+  P ref(const V& v, const char* kind = nullptr) {
+    if (!present(v))
+      return {};
+    return handle(size_t(uint(at(v, 1))), kind);
+  }
+  template <class T> T* alloc(size_t n) {
+    require(n <= limit / sizeof(T) && n * sizeof(T) <= limit - allocated,
+            "allocation limit");
+    allocated += n * sizeof(T);
+    auto p = std::shared_ptr<T[]>(new T[n]{});
+    T* raw = p.get();
+    allocations.emplace_back(p, raw);
+    return raw;
+  }
+  void* copy(const std::vector<uint8_t>& b) {
+    auto p = alloc<uint8_t>(b.size() + 1);
+    if (!b.empty())
+      memcpy(p, b.data(), b.size());
+    return p;
+  }
+  const char* string(const V& v) {
+    auto b = bytes(v);
+    require(std::find(b.begin(), b.end(), 0) == b.end(), "embedded NUL");
+    return (char*)copy(b);
+  }
+  template <class T> T* array(const V& v) {
+    size_t n = length(v);
+    auto p = alloc<T>(n);
+    for (size_t i = 0; i < n; i++)
+      p[i] = get<T>(*this, at(v, i));
+    return p;
+  }
+  void output(P p) {
+    out.push_back(std::move(p));
+  }
+  void args(const V& d, size_t n, size_t hn) {
+    record(d, n, 0);
+    require(h.size() == hn, "incorrect handle count");
+  }
+};
+template <class T> const char* type_kind();
+#define PTR(T, K)                                                              \
+  template <> const char* type_kind<T>() {                                     \
+    return K;                                                                  \
+  }
+PTR(nogfx_device, "Device")
+PTR(nogfx_command_pool, "CommandPool")
+PTR(nogfx_command_buffer, "Commands")
+PTR(nogfx_texture, "Texture") PTR(nogfx_render_view, "RenderView")
+    PTR(nogfx_pso, "Pso") PTR(nogfx_timeline_semaphore, "Timeline")
+        PTR(nogfx_texture_descriptor_heap, "TextureDescriptors")
+            PTR(nogfx_sampler_descriptor_heap, "SamplerDescriptors")
+#undef PTR
+                template <class T>
+                T get(Ctx& c, const V& v) {
+  if constexpr (std::is_pointer_v<T>) {
+    using E = std::remove_cv_t<std::remove_pointer_t<T>>;
+    auto p = c.ref(v);
+    if (!p)
+      return nullptr;
+    if constexpr (std::is_void_v<E>) {
+      require(p->kind == "Window", "expected Window");
+      return (T)p->ptr;
+    } else {
+      bool compatible = p->kind == type_kind<E>();
+      if constexpr (std::is_same_v<E, nogfx_render_view>)
+        compatible |= p->kind == "FrameView";
+      require(compatible, "wrong reference type");
+      return (T)p->ptr;
+    }
+  } else if constexpr (std::is_same_v<T, float>) {
+    uint64_t n = uint(v);
+    require(n <= UINT32_MAX, "f32 overflow");
+    float f = std::bit_cast<float>(uint32_t(n));
+    require(std::isfinite(f), "nonfinite float");
+    return f;
+  } else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+    uint64_t n = uint(v);
+    if constexpr (std::is_signed_v<T>) {
+      require(n <=
+                  uint64_t(std::numeric_limits<std::make_unsigned_t<T>>::max()),
+              "signed overflow");
+      int64_t x = int64_t(n >> 1);
+      return T((n & 1) ? -x - 1 : x);
+    } else {
+      require(n <= uint64_t(std::numeric_limits<T>::max()), "integer overflow");
+      return T(n);
+    }
+  } else {
+    static_assert(sizeof(T) == 0, "missing decoder");
+  }
+}
+template <class T> V val(const T& x) {
+  if constexpr (std::is_same_v<T, float>)
+    return num(std::bit_cast<uint32_t>(x));
+  else if constexpr (std::is_pointer_v<T>)
+    return absent();
+  else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+    if constexpr (std::is_signed_v<T>)
+      return num(x >= 0 ? uint64_t(x) * 2
+                        : uint64_t(-(int64_t(x) + 1)) * 2 + 1);
+    else
+      return num(uint64_t(x));
+  } else
+    static_assert(sizeof(T) == 0, "missing encoder");
+}
+template <class T> V arrayval(const T* p, size_t n) {
+  require(n <= 1000000, "array limit");
+  std::vector<V> a;
+  for (size_t i = 0; i < n; i++)
+    a.push_back(val(p[i]));
+  return rows(std::move(a));
+}
+template <> sf_bytes get<sf_bytes>(Ctx& c, const V& v) {
+  auto b = bytes(v);
+  return {(uint8_t*)c.copy(b), b.size()};
+}
+template <> V val<sf_bytes>(const sf_bytes& b) {
+  return bar(b.data, b.len);
+}
+template <> si_text get<si_text>(Ctx& c, const V& v) {
+  auto b = bytes(v);
+  return {(char*)c.copy(b), b.size()};
+}
+template <> V val<si_text>(const si_text& b) {
+  return bar(b.ptr, b.len);
+}
+template <> sf_optional_int get<sf_optional_int>(Ctx& c, const V& v) {
+  return present(v) ? sf_optional_int{1, get<int32_t>(c, at(v, 1))}
+                    : sf_optional_int{};
+}
+template <> V val<sf_optional_int>(const sf_optional_int& v) {
+  return v.present ? some(val(v.value)) : absent();
+}
+#include "codecs.inc"
+V input_event(const si_event& e) {
+  V p;
+  switch (e.kind) {
+  case SI_EV_POINTER:
+    p = val(e.as.pointer);
+    break;
+  case SI_EV_KEY:
+    p = val(e.as.key);
+    break;
+  case SI_EV_SCROLL:
+    p = val(e.as.scroll);
+    break;
+  case SI_EV_GESTURE:
+    p = val(e.as.gesture);
+    break;
+  case SI_EV_TEXT:
+    p = val(e.as.text);
+    break;
+  case SI_EV_SURFACE:
+    p = val(e.as.surface);
+    break;
+  case SI_EV_CLIPBOARD:
+    p = val(e.as.clipboard);
+    break;
+  default:
+    throw Error("unknown input event");
+  }
+  return row(
+      {num(1), num(e.surface), num(e.time_ns), num(e.seq), num(e.kind), p});
+}
+void sfcheck(sf_status s) {
+  if (s != SF_OK)
+    throw Error("font operation failed", unsigned(s), "font");
+}
+void sicheck(int s) {
+  if (s != SI_OK)
+    throw Error("input operation failed", unsigned(s), "input");
+}
+void gfcheck(nogfx_error s) {
+  if (s != NOGFX_ERROR_NONE)
+    throw Error(last_error.empty() ? "graphics operation failed" : last_error,
+                unsigned(s), "graphics");
+}
+template <class T> T optional(Ctx& c, const V& v, T fallback) {
+  return present(v) ? get<T>(c, at(v, 1)) : fallback;
+}
+size_t value_charge(const V& v) {
+  size_t total = sizeof(V) + v.b.size() + v.a.size() * sizeof(V);
+  for (auto& x : v.a) {
+    size_t n = value_charge(x);
+    if (n > SIZE_MAX - total)
+      return SIZE_MAX;
+    total += n;
+  }
+  return total;
+}
+void font_result(Ctx& c, sf_result* owner, V value, const char* kind,
+                 size_t count, unsigned mode, P parent) {
+  std::unique_ptr<sf_result, decltype(&sf_release)> guard(owner, sf_release);
+  require(mode <= 1, "invalid result mode");
+  if (!mode) {
+    c.result = std::move(value);
+    return;
+  }
+  auto p = make("FontResult", owner, [owner] { sf_release(owner); });
+  guard.release();
+  p->size = value_charge(value);
+  p->result = std::move(value);
+  p->result_kind = kind;
+  p->result_count = count;
+  depend(p, parent);
+  c.result = row({cord(kind), num(count)});
+  c.output(p);
+}
+V dispatch(Ctx& c, const std::string& op, const V& d);
+} // namespace
+struct ng_handle {
+  std::shared_ptr<H> h;
+};
+struct ng_reply {
+  bool pending = false;
+  unsigned status = 0;
+  std::vector<uint8_t> bytes;
+  std::vector<ng_handle*> handles;
+  ~ng_reply() {
+    for (auto h : handles)
+      if (h)
+        ng_handle_free(h);
+  }
+};
+namespace {
+P device(const P& p) {
+  if (p->kind == "Device")
+    return p;
+  for (auto& d : p->deps)
+    if (auto q = device(d))
+      return q;
+  return {};
+}
+void same_device(const P& p, const P& q) {
+  require(device(p) && device(p) == device(q),
+          "resources belong to different devices");
+}
+bool device_busy(const P& p) {
+  return std::any_of(flights.begin(), flights.end(),
+                     [&](const Flight& f) { return f.device == p; });
+}
+bool recorded(const P& p) {
+  if (busy(p))
+    return true;
+  for (auto& w : resources)
+    if (auto q = w.lock())
+      if (q->kind == "Commands" && q->state < 4 && uses(q, p))
+        return true;
+  return false;
+}
+void close_resource(const P& p) {
+  if (p->closed)
+    return;
+  if (p->kind == "Window") {
+    for (auto& w : hosts)
+      if (auto h = w.lock())
+        if (!h->closed) {
+          auto s = si_sdl_surface((si_host*)h->ptr, (SDL_Window*)p->ptr);
+          if (s)
+            si_sdl_detach((si_host*)h->ptr, s);
+          h->deps.erase(std::remove(h->deps.begin(), h->deps.end(), p),
+                        h->deps.end());
+        }
+    for (auto& w : resources)
+      if (auto d = w.lock())
+        if (d->kind == "Device" && uses(d, p))
+          close_resource(d);
+  }
+  p->closed = true;
+  if (p->kind == "CommandPool")
+    ++p->generation;
+  for (auto& weak : wrappers)
+    if (auto h = weak.lock())
+      if (h->p == p) {
+        garbage.push_back(p);
+        h->p.reset();
+      }
+}
+P commands(Ctx& c, size_t i) {
+  auto p = c.handle(i, "Commands");
+  require(p->state < 2, "command buffer is not recording");
+  return p;
+}
+P range(Ctx& c, size_t i) {
+  auto p = c.handle(i);
+  require(p->kind == "GpuRange" || p->kind == "CpuGpuRange",
+          "expected GPU range");
+  return p;
+}
+P heap_of(const P& p) {
+  if (p->kind == "GpuHeap")
+    return p;
+  for (auto& d : p->deps)
+    if (d->kind == "GpuHeap")
+      return d;
+  throw Error("range has no heap");
+}
+nogfx_gpu_range gpurange(const P& p) {
+  auto heap = heap_of(p);
+  return {heap->gpu.range.gpu + p->offset, p->size};
+}
+void* rootptr(Ctx& c, const V& v) {
+  auto p = c.ref(v, "GpuRange");
+  if (!p)
+    return nullptr;
+  require(p->offset % 16 == 0 && p->size > 0, "root alignment/size");
+  return gpurange(p).gpu;
+}
+void validate_texture(const nogfx_texture_desc& d) {
+  require(d.type <= NOGFX_TEXTURE_TYPE_CUBE_ARRAY &&
+              d.format < NOGFX_FORMAT_UNDEFINED && d.extent.x && d.extent.y &&
+              d.extent.z && d.extent.x <= 65536 && d.extent.y <= 65536 &&
+              d.extent.z <= 65536 && d.mip_levels && d.mip_levels <= 17 &&
+              d.layer_count && d.layer_count <= 65536,
+          "invalid texture descriptor");
+}
+void validate_pipeline(const nogfx_shader_stage& s) {
+  require(s.code && s.code_size && s.code_size <= limit && s.entry_point &&
+              *s.entry_point,
+          "invalid shader stage");
+  if (nogfx_get_backend() == NOGFX_BACKEND_VULKAN)
+    require(s.code_size % 4 == 0, "SPIR-V length");
+}
+void validate_pipeline(const nogfx_graphics_pso_desc& d) {
+  require(d.color_target_count <= 8, "color target limit");
+  validate_pipeline(d.vertex);
+  if (d.fragment.code_size)
+    validate_pipeline(d.fragment);
+}
+void validate_pipeline(const nogfx_mesh_pso_desc& d) {
+  require(d.color_target_count <= 8, "color target limit");
+  validate_pipeline(d.mesh);
+  if (d.task.code_size)
+    validate_pipeline(d.task);
+  if (d.fragment.code_size)
+    validate_pipeline(d.fragment);
+}
+void validate_copy(const P& t, const P& r, const nogfx_texture_copy_desc& d) {
+  require(d.mip_level < t->texture.mip_levels, "copy mip");
+  uint64_t x = std::max(1u, t->texture.extent.x >> d.mip_level),
+           y = std::max(1u, t->texture.extent.y >> d.mip_level),
+           z = std::max(1u, t->texture.extent.z >> d.mip_level);
+  require(d.offset.x <= x && d.offset.y <= y && d.offset.z <= z, "copy offset");
+  uint64_t w = d.extent.x ? d.extent.x : x - d.offset.x,
+           hh = d.extent.y ? d.extent.y : y - d.offset.y,
+           dd = d.extent.z ? d.extent.z : z - d.offset.z;
+  require(w && hh && dd && w <= x - d.offset.x && hh <= y - d.offset.y &&
+              dd <= z - d.offset.z,
+          "copy extent");
+  require(d.base_slice < t->texture.layer_count, "copy layer");
+  uint64_t slices =
+      d.slice_count ? d.slice_count : t->texture.layer_count - d.base_slice;
+  require(slices <= t->texture.layer_count - d.base_slice, "copy layers");
+  auto f = nogfx_get_texture_format_info(t->texture.format);
+  require(f.block_extent.x && f.block_extent.y, "format block");
+  uint64_t rowbytes =
+      ((w + f.block_extent.x - 1) / f.block_extent.x) * f.bytes_per_block;
+  uint64_t pitch = d.row_pitch_bytes ? d.row_pitch_bytes : rowbytes,
+           rowsn = (hh + f.block_extent.y - 1) / f.block_extent.y;
+  require(pitch >= rowbytes && pitch <= r->size, "row pitch");
+  require(rowsn <= UINT64_MAX / pitch, "copy overflow");
+  uint64_t plane = pitch * rowsn;
+  uint64_t stride = d.slice_pitch_bytes ? d.slice_pitch_bytes : plane;
+  require(stride >= plane && dd <= UINT64_MAX / slices, "slice pitch");
+  uint64_t n = dd * slices;
+  require(n && stride <= UINT64_MAX / n &&
+              stride * (n - 1) + pitch * (rowsn - 1) + rowbytes <= r->size,
+          "copy range too small");
+}
+Flight prepare_submit(Ctx& c, const P& dev, const nogfx_submit_desc& d,
+                      uint32_t queue, bool present_frame) {
+  require(d.command_count && d.command_count <= 1024 && d.wait_count <= 1024 &&
+              d.completion.semaphore,
+          "invalid submission");
+  require(queue < nogfx_get_device_caps((nogfx_device*)dev->ptr)->queue_count,
+          "queue index");
+  Flight f{dev, {}, d.completion.value, {}};
+  for (auto& h : c.h)
+    if (h->kind == "Timeline" && h->ptr == d.completion.semaphore)
+      f.timeline = h;
+  require(bool(f.timeline), "completion timeline");
+  same_device(dev, f.timeline);
+  require(d.completion.value > f.timeline->value,
+          "completion value must increase");
+  bool acquired = false;
+  for (size_t i = 0; i < d.command_count; i++) {
+    P cmd;
+    for (auto& h : c.h)
+      if (h->kind == "Commands" && h->ptr == d.commands[i])
+        cmd = h;
+    require(cmd && cmd->state == 2 && !busy(cmd) && cmd->value == queue,
+            "invalid submitted command buffer");
+    same_device(dev, cmd);
+    require(std::find(f.commands.begin(), f.commands.end(), cmd) ==
+                f.commands.end(),
+            "duplicate command");
+    acquired |= cmd->ready;
+    f.commands.push_back(cmd);
+  }
+  require(acquired == present_frame,
+          "acquired frame requires submit and present");
+  for (size_t i = 0; i < d.wait_count; i++) {
+    P sem;
+    for (auto& h : c.h)
+      if (h->kind == "Timeline" && h->ptr == d.waits[i].semaphore)
+        sem = h;
+    require(bool(sem), "wait timeline");
+    same_device(dev, sem);
+    for (auto& cmd : f.commands)
+      depend(cmd, sem);
+  }
+  f.timeline->value = d.completion.value;
+  for (auto& cmd : f.commands) {
+    depend(cmd, f.timeline);
+    if (cmd->ready) {
+      ++cmd->generation;
+      cmd->ready = false;
+    }
+    cmd->state = 3;
+  }
+  return f;
+}
+void indirect_bounds(const P& r, uint64_t count, uint64_t stride,
+                     uint64_t command_size) {
+  require(r->offset % 4 == 0, "indirect buffer alignment");
+  require(!count || (stride >= command_size && stride % 4 == 0 &&
+                     count - 1 <= UINT64_MAX / stride &&
+                     stride * (count - 1) <= r->size &&
+                     command_size <= r->size - stride * (count - 1)),
+          "indirect buffer bounds");
+}
+struct OwnedEvent {
+  SDL_Event e{};
+  std::vector<std::string> strings;
+  std::vector<const char*> pointers;
+};
+std::shared_ptr<OwnedEvent> copy_event(const SDL_Event& e) {
+  auto o = std::make_shared<OwnedEvent>();
+  o->e = e;
+  auto str = [&](const char* s) { o->strings.emplace_back(s ? s : ""); };
+  switch (e.type) {
+  case SDL_EVENT_TEXT_INPUT:
+    str(e.text.text);
+    o->e.text.text = o->strings[0].c_str();
+    break;
+  case SDL_EVENT_TEXT_EDITING:
+    str(e.edit.text);
+    o->e.edit.text = o->strings[0].c_str();
+    break;
+  case SDL_EVENT_TEXT_EDITING_CANDIDATES:
+    for (int i = 0; i < e.edit_candidates.num_candidates; i++)
+      str(e.edit_candidates.candidates[i]);
+    for (auto& s : o->strings)
+      o->pointers.push_back(s.c_str());
+    o->e.edit_candidates.candidates = o->pointers.data();
+    break;
+  case SDL_EVENT_DROP_FILE:
+  case SDL_EVENT_DROP_TEXT:
+  case SDL_EVENT_DROP_BEGIN:
+  case SDL_EVENT_DROP_COMPLETE:
+  case SDL_EVENT_DROP_POSITION:
+    str(e.drop.source);
+    str(e.drop.data);
+    o->e.drop.source = o->strings[0].c_str();
+    o->e.drop.data = o->strings[1].c_str();
+    break;
+  case SDL_EVENT_CLIPBOARD_UPDATE:
+    for (int i = 0; i < e.clipboard.num_mime_types; i++)
+      str(e.clipboard.mime_types[i]);
+    for (auto& s : o->strings)
+      o->pointers.push_back(s.c_str());
+    o->e.clipboard.mime_types = o->pointers.data();
+    break;
+  default:
+    break; // SDL private events remain opaque and are fed only on the UI
+           // thread.
+  }
+  return o;
+}
+void surface(P h, uint64_t s) {
+  require(si_sdl_window((si_host*)h->ptr, s) != nullptr, "unknown surface");
+}
+void sdl_init() {
+  require(main_thread(), "SDL requires the process UI thread");
+  if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO))
+    require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
+}
+void input_pump() {
+  bool managed = false;
+  for (auto& w : hosts)
+    if (auto p = w.lock())
+      if (!p->closed && !p->manual) {
+        managed = true;
+        si_batch b = si_poll((si_host*)p->ptr);
+        (void)b;
+      }
+  if (managed) {
+    SDL_Event quit;
+    while (SDL_PeepEvents(&quit, 1, SDL_GETEVENT, SDL_EVENT_QUIT,
+                          SDL_EVENT_QUIT) > 0) {
+      for (auto& w : hosts)
+        if (auto h = w.lock())
+          if (!h->closed && !h->manual)
+            for (auto& window : h->deps)
+              if (window->kind == "Window" && !window->closed) {
+                SDL_Event close{};
+                close.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+                close.window.timestamp = SDL_GetTicksNS();
+                close.window.windowID =
+                    SDL_GetWindowID((SDL_Window*)window->ptr);
+                si_sdl_feed((si_host*)h->ptr, &close);
+              }
+    }
+  }
+}
+V dispatch(Ctx& c, const std::string& op, const V& d) {
+#include "dispatch.inc"
+  if (op == "GfxSetErrorCallback") {
+    c.args(d, 1, 0);
+    bool enabled = get<bool>(c, at(d, 0));
+    muted.erase(std::remove(muted.begin(), muted.end(), c.session),
+                muted.end());
+    if (!enabled)
+      muted.push_back(c.session);
+  } else if (op == "GfxPollErrors") {
+    c.args(d, 1, 0);
+    size_t n = get<size_t>(c, at(d, 0));
+    require(n <= 4096, "diagnostic limit");
+    std::vector<V> out;
+    for (auto i = diagnostics.begin();
+         i != diagnostics.end() && out.size() < n;)
+      if (i->first == c.session) {
+        out.push_back(i->second);
+        i = diagnostics.erase(i);
+      } else
+        ++i;
+    c.result = rows(std::move(out));
+  } else if (op == "GfxGpuHeapRange" || op == "GfxGpuHeapCpuRange" ||
+             op == "GfxGpuRangeOf" || op == "GfxRangeSlice") {
+    c.args(d, op == "GfxRangeSlice" ? 2 : 0, 1);
+    auto p = c.handle(0);
+    bool slice = op == "GfxRangeSlice";
+    bool cpu =
+        op == "GfxGpuHeapCpuRange" || (slice && p->kind == "CpuGpuRange");
+    require(slice ? (p->kind == "GpuRange" || p->kind == "CpuGpuRange")
+                  : (op == "GfxGpuRangeOf" ? p->kind == "CpuGpuRange"
+                                           : p->kind == "GpuHeap"),
+            "range source type");
+    auto heap = heap_of(p);
+    require(!cpu || heap->gpu.range.cpu, "GPU heap has no CPU mapping");
+    uint64_t offset = slice ? get<uint64_t>(c, at(d, 0)) : 0,
+             n = slice ? get<uint64_t>(c, at(d, 1)) : p->size;
+    require(offset <= p->size && n <= p->size - offset, "range bounds");
+    auto q = plain(cpu ? "CpuGpuRange" : "GpuRange");
+    q->offset = p->offset + offset;
+    q->size = n;
+    q->memory = heap->memory;
+    depend(q, heap);
+    c.output(q);
+  } else if (op == "GfxRangeInfo") {
+    c.args(d, 0, 1);
+    auto p = range(c, 0);
+    c.result = row({num(p->offset), num(p->size), num(p->memory)});
+  } else if (op == "GfxUpload" || op == "GfxUploadRelocated" ||
+             op == "GfxReadback") {
+    bool reloc = op == "GfxUploadRelocated", read = op == "GfxReadback";
+    record(d, reloc ? 3 : 2, 0);
+    require(c.h.size() > 0 && (reloc || c.h.size() == 1), "handle count");
+    auto p = c.handle(0, "CpuGpuRange"), heap = heap_of(p);
+    require(!(read ? busy(heap) : recorded(heap)),
+            "CPU access conflicts with recorded or in-flight GPU work");
+    uint64_t off = get<uint64_t>(c, at(d, 0));
+    auto b = read ? std::vector<uint8_t>{} : bytes(at(d, 1));
+    uint64_t n = read ? get<uint64_t>(c, at(d, 1)) : b.size();
+    require(n < limit && off <= p->size && n <= p->size - off,
+            "CPU range bounds");
+    auto dest = heap->gpu.range.cpu + p->offset + off;
+    std::vector<P> refs;
+    if (reloc)
+      length(at(d, 2));
+    if (reloc)
+      for (auto& r : at(d, 2).a) {
+        record(r, 2, 0);
+        size_t atbyte = get<size_t>(c, at(r, 0));
+        auto q = c.handle(size_t(uint(at(r, 1))), "GpuRange");
+        same_device(p, q);
+        require(atbyte % alignof(void*) == 0 && atbyte <= b.size() &&
+                    sizeof(void*) <= b.size() - atbyte,
+                "relocation bounds/alignment");
+        void* addr = gpurange(q).gpu;
+        memcpy(b.data() + atbyte, &addr, sizeof(addr));
+        if (heap_of(q) != heap) {
+          require(!uses(q, heap), "cyclic cross-heap relocation");
+          refs.push_back(q);
+        }
+      }
+    if (read)
+      c.result = bar(dest, size_t(n));
+    else {
+      if (n)
+        memcpy(dest, b.data(), size_t(n));
+      for (auto& q : refs)
+        depend(heap, q);
+    }
+  } else if (op == "GfxTimestampValue") {
+    c.args(d, 0, 1);
+    auto p = c.handle(0, "Timestamp");
+    require(p->ready, "timestamps not read");
+    c.result = num(p->value);
+  } else if (op == "GfxRelease") {
+    c.args(d, 0, 1);
+    auto p = c.handle(0);
+    require(p->kind == "GpuRange" || p->kind == "CpuGpuRange" ||
+                p->kind == "Timestamp",
+            "release type");
+    close_resource(p);
+  } else if (op == "InputOpenWindow") {
+    c.args(d, 4, 0);
+    sdl_init();
+    const char* title = c.string(at(d, 0));
+    int w = int(get<uint32_t>(c, at(d, 1))),
+        h = int(get<uint32_t>(c, at(d, 2)));
+    require(w > 0 && h > 0 && w <= 65536 && h <= 65536, "window dimensions");
+    auto flags = get<uint64_t>(c, at(d, 3));
+    require(!(flags &
+              ~uint64_t(SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                        SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS |
+                        SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALWAYS_ON_TOP)),
+            "unsupported window flags");
+#ifdef __APPLE__
+    bool metal = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
+    if (metal)
+      flags |= SDL_WINDOW_METAL;
+#endif
+    auto x = SDL_CreateWindow(title, w, h, flags);
+    require(x, SDL_GetError());
+    auto p = make("Window", x, [x] { SDL_DestroyWindow(x); });
+#ifdef __APPLE__
+    if (metal) {
+      auto view = SDL_Metal_CreateView(x);
+      require(view, SDL_GetError());
+      auto layer = SDL_Metal_GetLayer(view);
+      auto q = make("MetalLayer", layer);
+      p->destroy = [view, x] {
+        SDL_Metal_DestroyView(view);
+        SDL_DestroyWindow(x);
+      };
+      depend(p, q);
+    }
+#endif
+    c.output(p);
+  } else if (op == "InputSdlCreate") {
+    c.args(d, 1, 0);
+    sdl_init();
+    auto flags = get<uint32_t>(c, at(d, 0));
+    require(flags == 0 || flags == SI_SDL_PUMP, "input host flags");
+    auto x = si_sdl_create(flags);
+    require(x, SDL_GetError());
+    auto p = make("InputHost", x, [x] { si_sdl_destroy(x); });
+    p->manual = flags == 0;
+    hosts.push_back(p);
+    c.output(p);
+  } else if (op == "InputSdlAttach") {
+    c.args(d, 0, 2);
+    auto h = c.handle(0, "InputHost"), w = c.handle(1, "Window");
+    auto s = si_sdl_attach((si_host*)h->ptr, (SDL_Window*)w->ptr);
+    require(s, "surface attachment failed");
+    depend(h, w);
+    c.result = num(s);
+  } else if (op == "InputSdlDetach") {
+    c.args(d, 1, 1);
+    auto h = c.handle(0, "InputHost");
+    auto s = uint(at(d, 0));
+    surface(h, s);
+    si_sdl_detach((si_host*)h->ptr, s);
+  } else if (op == "InputSdlWindow") {
+    c.args(d, 1, 1);
+    auto h = c.handle(0, "InputHost");
+    auto x = si_sdl_window((si_host*)h->ptr, uint(at(d, 0)));
+    c.result = absent();
+    if (x) {
+      for (auto& w : h->deps)
+        if (w->kind == "Window" && w->ptr == x && !w->closed) {
+          c.output(w);
+          c.result = some(num(0));
+          break;
+        }
+    }
+  } else if (op == "InputSdlSurface") {
+    c.args(d, 0, 2);
+    auto h = c.handle(0, "InputHost"), w = c.handle(1, "Window");
+    c.result = num(si_sdl_surface((si_host*)h->ptr, (SDL_Window*)w->ptr));
+  } else if (op == "InputSdlFeed") {
+    c.args(d, 0, 2);
+    auto h = c.handle(0, "InputHost"), e = c.handle(1, "SdlEvent");
+    require(h->manual, "manual feed requires manual host");
+    require(!e->deps.empty() && e->deps[0] == h,
+            "event belongs to another input host");
+    require(e->state == 0, "event already fed");
+    c.result =
+        num(si_sdl_feed((si_host*)h->ptr, &((OwnedEvent*)e->ptr)->e) != 0);
+    e->state = 1;
+  } else if (op == "InputSdlFailed") {
+    c.args(d, 0, 1);
+    c.result = num(si_sdl_failed((si_host*)c.handle(0, "InputHost")->ptr) != 0);
+  } else if (op == "InputNextSdlEvent") {
+    c.args(d, 0, 1);
+    auto h = c.handle(0, "InputHost");
+    require(h->manual, "manual event mode required");
+    SDL_Event event;
+    c.result = absent();
+    if (SDL_PollEvent(&event)) {
+      auto owned = copy_event(event);
+      auto p = make("SdlEvent", owned.get(), [owned] {});
+      depend(p, h);
+      c.output(p);
+      c.result = some(num(0));
+    }
+  } else if (op == "InputSdlEventInfo") {
+    c.args(d, 0, 1);
+    auto p = c.handle(0, "SdlEvent");
+    auto& e = ((OwnedEvent*)p->ptr)->e;
+    auto w = SDL_GetWindowFromEvent(&e);
+    c.result = row({num(e.type), num(e.common.timestamp),
+                    num(w ? SDL_GetWindowID(w) : 0)});
+  } else if (op == "InputPoll") {
+    c.args(d, 0, 1);
+    auto h = c.handle(0, "InputHost");
+    auto b = si_poll((si_host*)h->ptr);
+    require(b.count <= 1000000, "input batch limit");
+    std::vector<V> events;
+    for (size_t i = 0; i < b.count; i++)
+      events.push_back(input_event(b.events[i]));
+    h->size = b.count;
+    ++h->serial;
+    h->ready = true;
+    c.result = row({num(h->serial), rows(std::move(events))});
+  } else if (op == "InputConsume") {
+    c.args(d, 2, 1);
+    auto h = c.handle(0, "InputHost");
+    auto id = uint(at(d, 0));
+    auto n = get<size_t>(c, at(d, 1));
+    require(h->ready && id == h->serial && n <= h->size,
+            "stale batch or consume bounds");
+    si_consume((si_host*)h->ptr, n);
+    h->ready = false;
+  } else if (op == "InputCapture" || op == "InputRawPointer" ||
+             op == "InputCursor" || op == "InputTextOpen" ||
+             op == "InputTextClose" || op == "InputTextAck" ||
+             op == "InputTextLayout" || op == "InputTextKeyboard" ||
+             op == "InputClipboardRead" || op == "InputClipboardWrite") {
+    require(c.h.size() == 1, "handle count");
+    auto h = c.handle(0, "InputHost");
+    auto s = get<uint64_t>(c, at(d, 0));
+    surface(h, s);
+    auto host = (si_host*)h->ptr;
+    if (op == "InputCapture") {
+      record(d, 3, 0);
+      si_capture(host, s, uint(at(d, 1)), get<bool>(c, at(d, 2)));
+    } else if (op == "InputRawPointer") {
+      record(d, 2, 0);
+      si_raw_pointer(host, s, get<bool>(c, at(d, 1)));
+    } else if (op == "InputCursor") {
+      record(d, 2, 0);
+      auto cursor = get<uint32_t>(c, at(d, 1));
+      require(cursor >= SI_CURSOR_DEFAULT && cursor <= SI_CURSOR_RESIZE_NE_SW,
+              "cursor enum");
+      si_cursor(host, s, cursor);
+    } else if (op == "InputTextOpen") {
+      record(d, 2, 0);
+      auto state = get<si_text_state>(c, at(d, 1));
+      sicheck(si_text_open(host, s, &state));
+    } else if (op == "InputTextClose") {
+      record(d, 2, 0);
+      si_text_close(host, s, uint(at(d, 1)));
+    } else if (op == "InputTextAck") {
+      record(d, 4, 0);
+      sicheck(
+          si_text_ack(host, s, uint(at(d, 1)), uint(at(d, 2)), uint(at(d, 3))));
+    } else if (op == "InputTextLayout") {
+      record(d, 2, 0);
+      auto geometry = get<si_text_geometry>(c, at(d, 1));
+      sicheck(si_text_layout(host, s, &geometry));
+    } else if (op == "InputTextKeyboard") {
+      record(d, 2, 0);
+      si_text_keyboard(host, s, get<bool>(c, at(d, 1)));
+    } else if (op == "InputClipboardRead") {
+      record(d, 3, 0);
+      sicheck(si_clipboard_read(host, s, uint(at(d, 1)),
+                                get<si_text>(c, at(d, 2))));
+    } else {
+      record(d, 4, 0);
+      sicheck(si_clipboard_write(host, s, uint(at(d, 1)),
+                                 get<si_text>(c, at(d, 2)),
+                                 get<si_text>(c, at(d, 3))));
+    }
+  } else
+    throw Error("unknown graphics/input/font operation");
+  return c.result;
+}
+} // namespace
+extern "C" ng_reply* ng_call(const char* name, ng_handle* const* handles,
+                             size_t count, const uint8_t* data, size_t size,
+                             uintptr_t session) {
+  auto reply = new ng_reply;
+  std::lock_guard lock(mutex);
+  try {
+    require(count <= 256 && size <= limit, "request limit");
+    Ctx c;
+    c.session = session;
+    c.releasing = strstr(name, "Destroy") || strstr(name, "Close") ||
+                  strstr(name, "Release");
+    calling_session = session;
+    last_error.clear();
+    bool local = strncmp(name, "Font", 4) == 0 ||
+                 strncmp(name, "GfxDefault", 10) == 0 ||
+                 strcmp(name, "GfxGetBackend") == 0 ||
+                 strcmp(name, "GfxGetTextureFormatInfo") == 0 ||
+                 strcmp(name, "InputNoRange") == 0;
+    if (!local) {
+      require(main_thread(), "graphics/input must run on the UI owner");
+      retire();
+    }
+    for (size_t i = 0; i < count; i++) {
+      require(handles[i] && handles[i]->h && handles[i]->h->p,
+              "closed resource");
+      c.h.push_back(handles[i]->h->p);
+    }
+    const uint8_t* p = data;
+    size_t items = 0;
+    V d = parse(p, data + size, 0, items);
+    require(p == data + size, "trailing input");
+    nogfx_set_error_callback(error_callback);
+    V result = dispatch(c, name, d);
+    nogfx_set_error_callback(nullptr);
+    for (size_t i = 0; i < count; i++)
+      if (handles[i]->h->p && handles[i]->h->p->closed) {
+        garbage.push_back(handles[i]->h->p);
+        handles[i]->h->p.reset();
+      }
+    reply->pending = c.pending;
+    if (!c.pending) {
+      encode(result, reply->bytes);
+      for (auto& out : c.out) {
+        auto h = std::make_shared<H>(H{out});
+        wrappers.push_back(h);
+        reply->handles.push_back(new ng_handle{h});
+      }
+    }
+  } catch (const Error& e) {
+    reply->status = 1;
+    reply->bytes.clear();
+    encode(row({cord(e.domain), num(e.code), text(e.what())}), reply->bytes);
+  } catch (const std::exception& e) {
+    reply->status = 1;
+    reply->bytes.clear();
+    encode(row({cord("bridge"), num(2), text(e.what())}), reply->bytes);
+  }
+  nogfx_set_error_callback(nullptr);
+  return reply;
+}
+extern "C" void ng_reply_free(ng_reply* r) {
+  delete r;
+}
+extern "C" bool ng_reply_pending(const ng_reply* r) {
+  return r->pending;
+}
+extern "C" unsigned ng_reply_status(const ng_reply* r) {
+  return r->status;
+}
+extern "C" const uint8_t* ng_reply_bytes(const ng_reply* r, size_t* n) {
+  *n = r->bytes.size();
+  return r->bytes.data();
+}
+extern "C" size_t ng_reply_count(const ng_reply* r) {
+  return r->handles.size();
+}
+extern "C" ng_handle* ng_reply_take(ng_reply* r, size_t i) {
+  auto h = r->handles.at(i);
+  r->handles[i] = nullptr;
+  return h;
+}
+extern "C" void ng_handle_free(void* value) {
+  auto h = (ng_handle*)value;
+  std::lock_guard lock(mutex);
+  if (h && h->h && h->h->p)
+    garbage.push_back(h->h->p);
+  delete h;
+}
+extern "C" size_t ng_handle_charge(const ng_handle* h) {
+  std::lock_guard lock(mutex);
+  return h && h->h && h->h->p
+             ? sizeof(N) + size_t(std::min<uint64_t>(h->h->p->size,
+                                                     SIZE_MAX - sizeof(N)))
+             : 0;
+}
+extern "C" void ng_poll(void) {
+  std::lock_guard lock(mutex);
+  if (!main_thread())
+    return;
+  retire();
+  for (auto session : closing_sessions) {
+    for (auto& weak : wrappers)
+      if (auto h = weak.lock())
+        if (h->p && h->p->session == session) {
+          h->p->closed = true;
+          garbage.push_back(h->p);
+          h->p.reset();
+        }
+    muted.erase(std::remove(muted.begin(), muted.end(), session), muted.end());
+    diagnostics.erase(
+        std::remove_if(diagnostics.begin(), diagnostics.end(),
+                       [&](auto& x) { return x.first == session; }),
+        diagnostics.end());
+  }
+  closing_sessions.clear();
+  retire();
+  resources.erase(std::remove_if(resources.begin(), resources.end(),
+                                 [](auto& w) { return w.expired(); }),
+                  resources.end());
+  wrappers.erase(std::remove_if(wrappers.begin(), wrappers.end(),
+                                [](auto& w) { return w.expired(); }),
+                 wrappers.end());
+  hosts.erase(std::remove_if(hosts.begin(), hosts.end(),
+                             [](auto& w) { return w.expired(); }),
+              hosts.end());
+  input_pump();
+}
+extern "C" void ng_shutdown(uintptr_t session) {
+  std::lock_guard lock(mutex);
+  closing_sessions.push_back(session);
+  if (main_thread()) {
+    for (auto& f : flights)
+      if (f.device->session == session)
+        nogfx_wait_idle((nogfx_device*)f.device->ptr);
+    ng_poll();
+  }
+}
