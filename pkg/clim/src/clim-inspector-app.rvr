@@ -2,6 +2,7 @@
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind host (#module clim-host))
 (#bind brand (#module shrine-brand))
 (#bind g (#module clim-geometry))
 (#bind m (#module clim-medium))
@@ -44,7 +45,7 @@
   (define (transition state event)
     (define payload (_5 event))
     (define clicked (And (Eq (_0 event) "Pointer") (Eq (_1 payload) "Down")))
-    (define install (And (Eq (_0 event) "Key") (Eq (_0 payload) 19)))
+    (define install (And (Eq (_0 event) "Key") (And (Eq (_2 payload) "Down") (Eq (host:key-code payload) 19))))
     (define selected (If clicked
       (let* ((point (_2 payload))
              (column (g:div (_0 point) (g:integer 256)))
@@ -56,7 +57,7 @@
       (snoc (_0 selected) (drop (If (Ge (Sz (_1 state)) 16) 1 0) (_1 state))) (_1 state)))
     (define next (If (Or (Sz selected) install)
       (prepare (If install (registry:install (_0 state) extension) (_0 state)) selections) state))
-    [next [] (Or (And (Eq (_0 event) "Key") (Eq (_0 payload) 41))
+    [next [] (Or (And (Eq (_0 event) "Key") (Eq (host:key-code payload) 41))
       (And (Eq (_0 event) "Surface") (Eq (_1 payload) 5))) (Or (Sz selected) install)])
   (define result (runner:run "Shrine semantic inspector" 768 540
     (lambda (surface) (prepare [] [])) transition _3 ticks trace))

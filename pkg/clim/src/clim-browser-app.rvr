@@ -2,6 +2,7 @@
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind host (#module clim-host))
 (#bind g (#module clim-geometry))
 (#bind m (#module clim-medium))
 (#bind n (#module clim-native))
@@ -88,7 +89,7 @@
         (If scroll (g:min (g:integer 2399808)
           (g:max g:zero (g:sub (_1 state) (_1 (_1 payload))))) (_1 state))) state))
     [next [] (Or (And (Eq (_0 event) "Surface") (Eq (_1 payload) 5))
-      (And (Eq (_0 event) "Key") (Eq (_0 payload) 41))) (Or selected scroll)])
+      (And (Eq (_0 event) "Key") (Eq (host:key-code payload) 41))) (Or selected scroll)])
   (define result (runner:run "Shrine namespace and PLAN browser" 768 560
     (lambda (surface) (prepare (browser:state read snapshot) g:zero)) transition _2 ticks trace))
   (DeepSeq (_0 result) 0)

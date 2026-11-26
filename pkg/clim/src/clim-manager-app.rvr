@@ -2,6 +2,7 @@
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind host (#module clim-host))
 (#bind brand (#module shrine-brand))
 (#bind g (#module clim-geometry))
 (#bind m (#module clim-medium))
@@ -53,7 +54,7 @@
     (define session (_1 state))
     (define current (c:top session))
     (define payload (_5 event))
-    (define key (If (And (Eq (_0 event) "Key") (Eq (_2 payload) "Down")) (_0 payload) 0))
+    (define key (If (And (Eq (_0 event) "Key") (Eq (_2 payload) "Down")) (host:key-code payload) 0))
     (define click (And (Eq (_0 event) "Pointer") (Eq (_1 payload) "Down")))
     (define point (_2 payload))
     (define selected (cond
