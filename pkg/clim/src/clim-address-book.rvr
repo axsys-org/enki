@@ -1,0 +1,6 @@
+;; Producer module has no dependency on the composer or translators.
+(#bind std (#module std))
+(#import std)
+(#bind p (#module clim-present))
+(define (person type name email) (p:local [name email] type ["person" name]))
+(#export person)

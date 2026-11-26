@@ -365,3 +365,35 @@ Backspace backtracking and Escape cancellation. M/C/R/I select operations.
 Tests cover invalid selections, defaults/completion, cancellation at each step,
 stale snapshots/references, authorization denial, duplicate resume, nested focus,
 result types, destination conflicts and atomic real namespace transactions.
+
+## Independent presentation translators
+
+`clim-translators.candidates` takes definitions, a source reference, an input
+context and a gesture. Contexts contain expected Shrine type, scope, snapshot
+token, read-only domain snapshot and target validator. Translators declare exact
+source/target patterns, gesture, pure applicability, conversion and documentation.
+Only direct translations are considered; identity is the fallback for an exact
+match. Ranking follows the registry rules and preserves all equally ranked
+choices for explicit disambiguation.
+
+`apply` rechecks the snapshot, scope, exact definition/revision, applicability
+and target type/validator. Revoked or replaced candidates fail explicitly.
+`menu` derives contextual command entries from first-argument types and direct
+Menu translators. Selection only acquires a value; it does not execute commands
+or convey authority. Hover never invokes conversion functions.
+
+The address-book and composer modules have no dependencies on each other or
+on `clim-person-email`, the independently installed translator module.
+
+```sh
+python3 pkg/clim/tools/run.py translators
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --gpu interop-app
+```
+
+Both passed. In the interactive demo, T installs the bridge, clicking Ada fills
+the local draft, right-click shows applicable commands, and R revokes the bridge.
+No message is sent. Tests cover gesture eligibility, competing candidates,
+scoped overrides, invalid targets, revoked definitions, stale snapshots,
+identity, and conversion failures without invoking conversion during hover.

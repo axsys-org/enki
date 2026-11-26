@@ -67,11 +67,11 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app'): p.error('--interactive requires demo, vector or listener-app')
+    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
-    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app'):
+    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
 phases = [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:

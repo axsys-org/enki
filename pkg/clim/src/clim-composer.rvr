@@ -1,0 +1,9 @@
+;; Consumer only knows its expected type and domain validation contract.
+(#bind std (#module std))
+(#import std)
+(#bind p (#module clim-present))
+(define (state email-type) [email-type []])
+(define (accept state value)
+  (If (And (Eq (Hd value) "Local") (Eq (p:type value) (_0 state)))
+    [(_0 state) [(_0 value)]] (error "incompatible-address")))
+(#export state accept)
