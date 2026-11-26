@@ -1,0 +1,24 @@
+- stdlib/runtime/presentation/namespace_console
+
+' Explicit read-only projection of an immutable authorized namespace snapshot.
+' PLAN boundary uses ordinary tuples, UTF-8 cords and opaque actual paths.
++ clim_namespace
+  + page
+    : ok=nat epoch=nat title=nat rows=row[[path nat nat]] next=path more=nat total=nat error=nat
+  + read
+    \ state=namespace pax=path check=nat epoch=nat after=path
+    ^ clim_namespace/page
+    = expected=maybe[nat] (? (eq check 0) .none (./some epoch))
+      cursor=maybe[path] (? (eq after.len 0) .none (./some after))
+    ? (namespace_console/read pax expected cursor .true .false state)
+     > (./err reason)
+      | clim_namespace/page 0 0 0 [] [] 0 0 (iota_show reason)
+     > (./ok snapshot)
+      = children=row[[path nat nat]]
+          | snapshot.children.map
+          \ entry=[path physical_read/node]
+          = [key node] entry
+          [key (str/to_atom (namespace_console/child_text entry)) node.children]
+      | clim_namespace/page 1 snapshot.epoch
+          (str/to_atom (namespace_console/header snapshot)) children
+          snapshot.next.fall([]) (? (maybe/is_some snapshot.next) 1 0) snapshot.total 0

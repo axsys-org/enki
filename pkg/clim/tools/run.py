@@ -30,6 +30,10 @@ for directory in [work / 'src', *(d for d in (work / 'src').rglob('*') if d.is_d
     directory.chmod(0o755)
 for module in (root / 'src').glob('*.rvr'):
     shutil.copy2(module, work / 'src/reaver' / module.name)
+for module in (root / 'foil').rglob('*.foil'):
+    target = work / 'src/foil' / module.relative_to(root / 'foil')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(module, target)
 if a.font:
     shutil.copy2(a.font, work / 'src/font.ttf')
     serif = Path(a.font).with_name('DejaVuSerif.ttf')
@@ -40,12 +44,12 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector', 'listener-app'): p.error('--interactive requires demo, vector or listener-app')
+    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
-    if a.test == 'listener-app':
-        script = '(#bind app (#module clim-listener-app))\n(app:run 0 [])\n'
+    if a.test in ('listener-app', 'browser-app'):
+        script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
 phases = [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:
     phases.append(('shaders', ['snap', 'root', '_'], (root / 'tests/shaders.rvr').read_text()))

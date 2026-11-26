@@ -261,3 +261,27 @@ anchor preservation. Paragraph tests cover combining marks, fallback, mixed
 bidi, RTL end carets, visual movement, selections, empty/trailing-newline text,
 unbreakable narrow text, repeated GPU output and native cleanup. The full M3
 namespace-browser demonstration is tracked separately in the acceptance ledger.
+
+`clim-namespace` compiles the thin `clim/namespace.foil` projection over Shrine's
+actual `namespace_console/read`. It takes an authorized immutable namespace
+snapshot and opaque Shrine paths. Pages retain epochs and continuation cursors;
+stale reads are rejected by the existing namespace reader. The test fixture is
+separate from the production adapter. `clim-browser` keeps expansion and paging
+local, caps expanded pages at 64, and releases collapsed descendant pages.
+`clim-pretty` inspects PLAN numbers, apps, pins and laws without executing them;
+its row budget, child cap and depth limit are explicit.
+
+The graphical browser combines expandable namespace paths, a nested structural
+PLAN table, wrapped mixed-direction prose, code, a graph, and a 100,000-row lazy
+provider. Click paths to expand/collapse; scroll changes the provider viewport.
+The automated native trace realizes at most 13 rows, verifies expansion and
+scroll, limits submissions to dirty frames, and checks native cleanup.
+
+```sh
+python3 pkg/clim/tools/run.py --wisp build/nogfx-release-sljit/bin/wisp \
+  --reaver ../reaver-two/src --timeout 600 namespace
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --timeout 600 --gpu browser-app
+# Add --interactive to keep the browser open.
+```

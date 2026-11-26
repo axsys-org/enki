@@ -52,7 +52,7 @@ Inspected before implementation, 2026-11-26.
 | M0 drawing acceptance | Passed on macOS/Metal: native playground, zoom control, scale 1/2 pinned-font goldens (exact match), immutable repeat rendering, isolated opacity/source-over pixels, nested clips, stroke styles, font clusters, 20 render/cleanup cycles and zero remaining native resources |
 | M1 sheets/input | Passed: input, gestures, vector-model, native ime-host and vector acceptance; physical touch and manual OS composition UI remain untested |
 | M2 retained records | Passed: occurrence/hit/extraction tests, native replay pixel comparisons, actual Shrine REPL evaluation and bounded history, native graphical listener selection/scroll/cleanup |
-| M3 layout/text/index | Passed layout, extents and native paragraph tests; namespace-browser demonstration pending |
+| M3 formatted output | Passed layout, extents, native paragraph, actual namespace snapshot/epoch tests and native browser expansion/scroll/13-row realization/cleanup |
 | M4–M9 | Pending implementation and acceptance runs |
 
 Only mark a milestone passing after its runnable demonstration and every
