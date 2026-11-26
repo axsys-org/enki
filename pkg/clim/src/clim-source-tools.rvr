@@ -24,7 +24,7 @@
    (r:entry "inspect-source" "Command" [] [] ["inspect-source"] 0 1
      "clim-source-tools.rvr" "independent source tools"
      (c:command "inspect-source" "Inspect source" "Inspect selected source expression" [arg] [] 0
-       (lambda (args) ("Inspect" (_0 args)))))
+       (lambda (args domain) ("Inspect" (_0 args)))))
    (r:entry "source-definition" "Translator" [] [source-type] [location-type] 0 1
      "clim-source-tools.rvr" "independent source tools"
      ["Navigate" (lambda (ref domain) (Eq (Sz (_0 ref)) 4))

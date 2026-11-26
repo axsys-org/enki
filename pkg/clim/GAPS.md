@@ -57,8 +57,8 @@ Inspected before implementation, 2026-11-26.
 | M5 typed commands | Passed acquisition/validation/authority tests, actual helm record transactions and native click/keyboard manager acceptance; subtree moves require an explicit bounded plan |
 | M6 translators | Passed direct/identity/scope/ambiguity/revocation tests and native independent-app bridge/context-menu demonstration |
 | M7 | Differential images/hits, stale worker publication, bounded realization/cache and 1,200-frame memory soak passed; 60/120 Hz and CPU timing goals remain unmet/unresolved; see perf/README.md |
-| M8 | Editor/frame/document tests passed; native workbench acceptance in progress |
-| M9 | Preview/activation/trace/recovery tests passed; native workbench acceptance in progress |
+| M8 | Passed editor/frame/document tests, native five-pane workbench, Unicode clipboard round trip, resize, focus regain, active capture/modal closure and repeated frame cleanup |
+| M9 | Passed definition/object/source inspection, independent type/presenter/typed-command/translator contribution, local preview/activation/revert and native failed-preview recovery |
 
 Only mark a milestone passing after its runnable demonstration and every
 applicable acceptance check have been exercised. Hardware-dependent omissions
@@ -79,8 +79,9 @@ run used the Nix-pinned Reaver and DejaVu 2.37: medium, native, render, fonts,
 demo and playground all completed successfully. Native tests used
 `ENKI_TEST_GPU=1`; no hardware test was silently skipped.
 
-Full Nix `checks.aarch64-darwin.tests-debug` passed after 898d1a2. All eight
-native tests also passed with `GC_STRESS=1` (2878 assertions). M1 native IME
+Full Nix `checks.aarch64-darwin.tests-debug` passed again with the final native
+151-operation bridge and TryRecv adapter. All eight native tests also passed
+with `ENKI_TEST_GPU=1 GC_STRESS=1` (2888 assertions). M1 native IME
 validation caught and corrected the distinction between versioned event
 records and unversioned point/range/rectangle tuples.
 
@@ -89,3 +90,29 @@ Reaver pin predates that module; integration commands explicitly select the
 newer checkout. Cold debug compilation timed out at 180 seconds; optimized
 interpreter and JIT runs passed with a 600-second per-phase ceiling. No
 namespace mutation capability is added by the local bootstrap listener.
+
+## Workbench boundaries
+
+The native workbench combines five retained-output providers, actual Shrine
+bootstrap evaluation, revision-checked test namespace documents, local editor
+history and registry overlays. It uses immutable namespace snapshots; live foot
+subscription delivery remains an explicit caller integration. Physical mobile,
+pen/touch and manual OS IME interaction were not exercised. Native accessibility
+bridging is deferred; the semantic tree retains roles, labels, values, actions,
+focus and bounds.
+
+Source translators navigate represented source locations. Cross-module symbol
+to binding lookup is not implemented. Presenter overrides accept independently
+authored definitions through the registry API; the demo exposes a prepared
+alternate and a deliberately failing preview. Source compilation and execution continue through the caller's existing
+evaluator and authority policy.
+
+M7 metrics aggregate rendering, upload, submission and wait/readback. Separate
+CPU allocation and GPU/present-stage timings remain to be instrumented. The
+60/120 Hz budgets are not met. The 1,200-frame differential soak showed a stable
+memory plateau after forcing immutable state between iterations. See the raw
+samples and exact methodology in perf/README.md.
+
+Final regression runs also passed the retained listener, namespace browser, typed manager, vector editor, universal inspector and independent translator demo. Scale 1/2 playground goldens remain exact matches. The editor/session state, native GPU resources and clipboard restoration were checked separately.
+
+The workbench currently prepares a whole editor paragraph. Its 256 KiB buffer limit is a storage limit; rendering is separately bounded to 16,384 primitives / 64 MiB per batch. Large source documents still need paragraph virtualization and worker preparation.

@@ -223,8 +223,7 @@ The pure environment receives constraints and the paragraph payload and returns
 an immutable prepared paragraph. Missing preparations are explicit diagnostics;
 layout never implicitly performs native font calls.
 
-`clim-paragraph.paragraph(fonts, utf8Bar, width, size, lineHeight, rgba,
-languageBar, baseDirection)` performs explicit native preparation. Fonts are
+`clim-paragraph.paragraph(fonts, utf8Bar, width, size, lineHeight, rgba, languageBar, baseDirection)` performs explicit native preparation. Fonts are
 transient `[fontHandle, immutableFontKey, unitsPerEm]` descriptors. Results have
 `[1,source,size,baseline,drawing,lines,carets,unicodeVersion]` and no handles.
 ICU supplies grapheme boundaries, line opportunities, scripts and paragraph
@@ -482,3 +481,56 @@ The runner drains bounded input/mailbox batches and submits only dirty frames.
 The pure redisplay checks, native async publication and 1,200-frame differential
 GPU soak passed. Performance budgets are not met; measurements, raw samples,
 work counters and limitations are in [perf/README.md](perf/README.md).
+
+## Workbench
+
+```sh
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --timeout 600 --gpu --interactive workbench-app
+```
+
+The frame places an actual snapshot namespace browser and sandboxed PLAN
+listener beside a local source editor, documentation and semantic inspector.
+F5 evaluates the source buffer in the existing bootstrap listener. F6 invokes
+the independently registered typed inspect command; F7 uses its direct
+source-location translator. F8 explicitly saves to the test namespace. Native
+IME supplies committed text, composition and selection; raw key presses never
+become text. F2 is an explicit sample-insertion command for acceptance replay.
+Modified Z/Y undo/redo, modified C/V copy/paste, arrows navigate visual carets,
+Shift extends selection, Home/End move to document boundaries, pointer drag
+selects, Tab traverses panes, scrolling moves the focused editor/documentation viewport, and F1 opens the command palette. Escape dismisses
+an acquisition/palette or closes the frame. Resize and safe-area events relayout
+logical panes. Display and caret geometry share paragraph source positions.
+
+F4 opens the selected presenter's source in documentation. F9 previews a scoped
+alternate, F10 activates it, F11 reverts, F3 deliberately previews a failing
+presenter, and F12 enters recovery through a binding independent of the registry.
+The inspector displays the selected semantic object and resolved presenter
+revision; `clim-meta.inspect` exposes the full occurrence and resolution trace.
+Changing the active registry increments its dependency epoch and redraws the
+live frame. Failed preview leaves the last working frame definitions intact.
+
+The independent `clim-source-tools` module contributes Shrine type descriptors,
+presentation, typed command and translator without a frame definition. Its
+source-location translator navigates to the represented source range; semantic
+symbol-to-binding definition lookup across modules is not implemented.
+
+Acceptance includes `workbench`, `workbench-app`, `workbench-lifecycle`, `editor`,
+`frame`, `document`, `meta` and `ime-host`. Run clipboard acceptance through
+`tools/clipboard.py` with the same Wisp/Reaver arguments; its macOS helper saves
+and restores all pasteboard formats, including non-text data. Native accessibility
+bridging, physical multi-touch/mobile verification and manual OS IME interaction
+remain platform tests, not claims made by the normalized-event replay.
+
+The initial workbench uses explicit immutable namespace snapshots, with updates
+through Save. It does not silently create live subscriptions; a live foot supplies
+the existing subscription endpoint and delivers frame teardown actions. Transient
+focus, selection, composition, pointer motion and scroll do not call `helm/commit`.
+
+Additional boundary checks passed: cropped editor pieces no longer retain
+large discarded backing bars, modal focus traversal cannot escape its scope,
+and exceptions from translator target validators become explicit invalid-target
+diagnostics. Native keyboard commands decode USB keyboard-page usages while
+preserving the original physical code in events; IME-consumed keys are ignored,
+except the independent F12 recovery binding.

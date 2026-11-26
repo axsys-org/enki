@@ -2,6 +2,7 @@
 """Run CLIM PLAN tests with an isolated Reaver compiler/session snapshot."""
 import argparse
 import hashlib
+import fcntl
 import json
 from golden import compare
 import os
@@ -51,8 +52,13 @@ for module in [*(root / 'src').glob('*.rvr'), root / 'tests' / (a.test + '.rvr')
     check_delimiters(module)
 work = a.session or Path(tempfile.mkdtemp(prefix='enki-clim-', dir='/tmp'))
 if a.session:
-    assert work.resolve().parent == Path('/private/tmp') and work.name.startswith('enki-clim-'), 'only isolated CLIM sessions may be reused'
+    assert work.resolve().parent == Path('/tmp').resolve() and work.name.startswith('enki-clim-'), 'only isolated CLIM sessions may be reused'
     assert (work / 'snap').is_dir()
+session_lock = (work / '.runner.lock').open('w')
+try:
+    fcntl.flock(session_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(f'CLIM session is already running: {work}')
 print(f'CLIM test {a.test}; logs: {work}', flush=True)
 if not a.session: shutil.copytree(reaver, work / 'src')
 for directory in [work / 'src', *(d for d in (work / 'src').rglob('*') if d.is_dir())]:
@@ -75,11 +81,11 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app'): p.error('--interactive requires demo, vector or listener-app')
+    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
-    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app'):
+    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
 phases = [] if a.session else [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:
