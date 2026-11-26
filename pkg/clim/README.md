@@ -144,3 +144,23 @@ the same transition and capture path as native input, presents the result,
 and checks cleanup. IME acceptance covers mirror/caret/ack/close calls plus
 pure commit/composition/cancellation/duplicate-revision tests. Physical touch
 and platform composition UI have not been manually exercised.
+
+## Retained output records
+
+`clim-records.make(key, matrix, clipOption, drawing, children, layoutBounds, hitOption, annotations)` creates an immutable occurrence. Sibling keys must be
+unique. Sharing the same child beneath different parents preserves different
+full occurrence paths. Layout bounds are supplied by layout; ink bounds are
+computed from drawing, children and clips. Default hit regions use layout
+bounds, not antialiased ink. `[[]]` explicitly disables a record's own hit.
+
+`drawing` reconstructs output in order. `replay(record, viewport)` clips it to
+the viewport. `find(root, fullKeyPath)` returns an optional record; `extract`
+also resets its parent transform, making it independently renderable.
+`traverse` returns path/record/world-transform tuples and `hit` returns
+frontmost child occurrences before their parents. Annotations are data and
+are never invoked during replay or hit testing.
+
+```sh
+python3 pkg/clim/tools/run.py records
+nix develop --command python3 pkg/clim/tools/run.py --gpu records-gpu
+```

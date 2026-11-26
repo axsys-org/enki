@@ -52,7 +52,8 @@ Inspected before implementation, 2026-11-26.
 | M0 geometry/bounds | PLAN assertions pass: empty/transformed bounds, scale-aware raster margins, clips, invalid inputs, immutable command construction |
 | M0 drawing acceptance | Passed on macOS/Metal: native playground, zoom control, scale 1/2 pinned-font goldens (exact match), immutable repeat rendering, isolated opacity/source-over pixels, nested clips, stroke styles, font clusters, 20 render/cleanup cycles and zero remaining native resources |
 | M1 sheets/input | Passed: input, gestures, vector-model, native ime-host and vector acceptance; physical touch and manual OS composition UI remain untested |
-| M2–M9 | Pending implementation and acceptance runs |
+| M2 retained records | Pure identity/hit/extraction tests and native replay/extraction pixel comparisons pass; listener acceptance still pending |
+| M3–M9 | Pending implementation and acceptance runs |
 
 Only mark a milestone passing after its runnable demonstration and every
 applicable acceptance check have been exercised. Hardware-dependent omissions
