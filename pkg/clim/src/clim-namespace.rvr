@@ -13,4 +13,4 @@
   (define module (compile "clim/namespace_fixture"))
   [(foil:source-entry-val ["clim_fixture" "initial"] module)
    (foil:source-entry-val ["clim_fixture" "read"] module)])
-(#export load test-fixture)
+(#export compile load test-fixture)

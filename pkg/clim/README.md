@@ -440,3 +440,11 @@ and text; acknowledging an older edit cannot mark newer edits clean.
 `editor` and `frame` acceptance tests passed, including combining marks,
 Arabic composition/cancellation, stale ranges, undo/redo, bounded history,
 resize/safe insets, keyboard focus, active-modal closure and repeated lifecycle.
+
+`clim-document` compiles its adapter against actual `namespace_console/read`
+and `helm/commit`. Save replaces only the text slot of an existing record,
+preserves other slots, checks the local namespace revision and passes the
+full feet revision into the atomic transaction. Missing records, conflicts and
+protected destinations return diagnostics. The `document` acceptance test
+passed against the isolated namespace fixture: edit/undo/save/readback,
+conflicting stale save and protected system-record rejection.
