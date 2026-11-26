@@ -206,3 +206,58 @@ Native acceptance evaluates real REPL expressions, then replays selection and
 scrolling through the window. It does not manufacture native text revisions:
 IME mirror changes must originate in the host. Protocol tests separately cover
 commit/composition/cancel and duplicate rejection.
+
+## Layout, paragraphs and large collections
+
+`clim-layout.measure(constraints, layout)` is pure. Constraints are
+`[minWidth,maxWidthOption,minHeight,maxHeightOption]`; an empty maximum is
+unbounded. Measurements contain size, optional baseline, ink bounds and record.
+Rows/columns support weighted flex and baseline/cross alignment. Wrap uses
+intrinsic widths. Tables measure intrinsic columns, proportionally shrink them
+when constrained, then remeasure cell heights. Cells can contain arbitrary
+layouts. Graphs support explicit positions and a deterministic square grid.
+Surround adds padding and decoration; viewport records its scroll extent.
+
+`measure-with(textEnvironment, constraints, layout)` adds paragraph layouts.
+The pure environment receives constraints and the paragraph payload and returns
+an immutable prepared paragraph. Missing preparations are explicit diagnostics;
+layout never implicitly performs native font calls.
+
+`clim-paragraph.paragraph(fonts, utf8Bar, width, size, lineHeight, rgba,
+languageBar, baseDirection)` performs explicit native preparation. Fonts are
+transient `[fontHandle, immutableFontKey, unitsPerEm]` descriptors. Results have
+`[1,source,size,baseline,drawing,lines,carets,unicodeVersion]` and no handles.
+ICU supplies grapheme boundaries, line opportunities, scripts and paragraph
+bidi; each line preserves paragraph embedding context and is reshaped with
+HarfBuzz. Fallback chooses a font per whole grapheme, coalescing adjacent runs.
+If no font covers a grapheme, the last font supplies its missing glyph.
+Emergency wrapping splits only at grapheme boundaries. Horizontal plain text
+is supported; rich inline styling and vertical writing remain unsupported.
+
+Carets retain UTF-8 byte offsets, direction, line and visual geometry. `caret`
+returns every affinity for an offset; `hit` selects the nearest caret on a line;
+`move` accepts a full caret token for visual movement; `selection` returns
+separate visual rectangles and rejects endpoints inside a grapheme. Ligature
+carets use the font's table where available, otherwise grapheme positions are
+interpolated. Preparation currently repeats shaping while fitting lines; it is
+a correctness reference, not a performance claim.
+
+`clim-extents` provides a persistent compressed prefix-sum index. Uniform
+100,000-row estimates occupy one node; an update changes a logarithmic path.
+A provider supplies count, stable-key lookup, range lookup and this index.
+`visible` realizes only a requested viewport plus bounded caller overscan;
+`remeasure` adjusts the scroll offset to preserve an anchor after height changes.
+
+Acceptance commands (all passed):
+
+```sh
+python3 pkg/clim/tools/run.py layout
+python3 pkg/clim/tools/run.py extents
+nix develop --command python3 pkg/clim/tools/run.py --gpu paragraph
+```
+
+The extent test realizes 25 rows from 100,000, checks variable-height updates and
+anchor preservation. Paragraph tests cover combining marks, fallback, mixed
+bidi, RTL end carets, visual movement, selections, empty/trailing-newline text,
+unbreakable narrow text, repeated GPU output and native cleanup. The full M3
+namespace-browser demonstration is tracked separately in the acceptance ledger.

@@ -10,9 +10,9 @@
 (define (signed zigzag) (g:scalar (Mod zigzag 2) (Div (Inc zigzag) 2) 1))
 (define (position p) [(signed (_0 p)) (g:negate (signed (_1 p)))])
 (define (translate p) [g:one g:zero g:zero g:one (_0 p) (_1 p)])
-(define (shape font font-key text direction script language)
+(define (shape-range font font-key text range direction script language flags)
   (define run (n:value "FontShape" [font]
-    [[1 text [0 (n:bar-size text)] direction script language [] 3 0] 0]))
+    [[1 text range direction script language [] flags 0] 0]))
   (define glyphs (_1 run))
   (define encoded (n:value "FontEncodeGlyphs" [font] [[1 1 0] (map _1 glyphs) 0]))
   (define accumulated
@@ -31,5 +31,7 @@
        (If (_3 item) (_2 state) (g:union (_2 state) (g:transform-bounds matrix ink)))])
       [[g:zero g:zero] [] []] (gen (Sz glyphs) (lambda (i) i))))
   [[1 text font-key direction glyphs (_1 accumulated) (_0 accumulated)] (_2 accumulated)])
+(define (shape font font-key text direction script language)
+  (shape-range font font-key text [0 (n:bar-size text)] direction script language 3))
 (define (drawing shaped rgba) (m:glyphs (_0 shaped) (_1 shaped) rgba))
-(#export shape drawing signed position)
+(#export shape shape-range drawing signed position)

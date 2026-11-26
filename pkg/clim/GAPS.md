@@ -22,8 +22,7 @@ Inspected before implementation, 2026-11-26.
   host floating-point object model or rounding during layout.
 - The pinned font API provides shaping, glyph clusters, metrics, coverage,
   outlines and compatible shader helpers. It explicitly does not provide a
-  Unicode bidi/segmentation/line-breaking pipeline. M3 needs an existing
-  Unicode library adapter; HarfBuzz direction selection alone is insufficient.
+  Unicode bidi/segmentation/line-breaking pipeline. The TextAnalyze adapter now uses ICU for this pipeline; HarfBuzz alone is insufficient.
 - `reaver-two/src/foil/stdlib/runtime/repl/foot.foil` provides transient actor
   state, bounded subscriber queues and single-shot replies. Its console uses
   the existing evaluator/authority boundary; CLIM must consume that protocol.
@@ -53,7 +52,8 @@ Inspected before implementation, 2026-11-26.
 | M0 drawing acceptance | Passed on macOS/Metal: native playground, zoom control, scale 1/2 pinned-font goldens (exact match), immutable repeat rendering, isolated opacity/source-over pixels, nested clips, stroke styles, font clusters, 20 render/cleanup cycles and zero remaining native resources |
 | M1 sheets/input | Passed: input, gestures, vector-model, native ime-host and vector acceptance; physical touch and manual OS composition UI remain untested |
 | M2 retained records | Passed: occurrence/hit/extraction tests, native replay pixel comparisons, actual Shrine REPL evaluation and bounded history, native graphical listener selection/scroll/cleanup |
-| M3–M9 | Pending implementation and acceptance runs |
+| M3 layout/text/index | Passed layout, extents and native paragraph tests; namespace-browser demonstration pending |
+| M4–M9 | Pending implementation and acceptance runs |
 
 Only mark a milestone passing after its runnable demonstration and every
 applicable acceptance check have been exercised. Hardware-dependent omissions
@@ -67,7 +67,7 @@ affine clips. Device errors propagate without mutating the immutable scene;
 automatic device recreation is not implemented. Offscreen opacity performs a
 readback/re-upload and the reference renderer does not yet cache prepared
 resources. These remain explicit implementation gaps, not passing performance
-or device-recovery claims. Paragraph bidi/fallback remains M3 work.
+or device-recovery claims. Paragraph bidi/fallback is implemented through ICU and HarfBuzz.
 
 Acceptance commands and golden tolerance are in README.md. The last acceptance
 run used the Nix-pinned Reaver and DejaVu 2.37: medium, native, render, fonts,
