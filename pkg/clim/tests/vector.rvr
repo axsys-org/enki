@@ -1,0 +1,13 @@
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind g (#module clim-geometry))
+(#bind app (#module clim-vector-app))
+(define (pointer phase x y) ["Pointer" 0 1 1 0
+  [1 phase [(g:integer x) (g:integer y)] 1 [] []]])
+(define result (app:run 4 [(pointer "Down" 80 100) (pointer "Move" 100 120) (pointer "Up" 100 120)]))
+assert(Equal [0 0 0] (_1 result))
+assert(Equal (g:integer 80) (_1 (_0 (_0 (_0 (_0 result))))))
+assert(Equal 1 (Sz (_4 (_0 (_0 result)))))
+(Print "CLIM vector passed")

@@ -96,3 +96,51 @@ is reported as a native error; automatic device recreation remains pending.
 Native resource caching and performance work belong to the later retained
 renderer. The 64-live-GPU-heap Metal limit includes closed heaps retained by
 ranges or submitted work, and is checked before entering the native library.
+
+## Sheets, routing and the vector editor
+
+`clim-sheets.sheet(id, matrix, clipOption, policy, children, hitRect)` constructs
+an immutable coordinate scope. `[]` means no clip and `[[]]` means an empty
+clip. Policies are `Hit`, `Pass` (children still participate), and `Ignore`
+(skip the subtree). IDs must be unique in a published sheet tree. `hit`
+returns frontmost-first `[id, localPoint, fullPath]` rows. `convert` returns
+`Ok(point)` or `Error(reason)`; singular transforms cannot be hit.
+
+`clim-input.route(state, root, fallbackFocus, event)` returns new transient
+state plus declarative actions. Events are `[kind, monotonicNs, surface, device, modifiers, payload]`. Capture is per pointer; focus is independent.
+Destroyed owners, focus loss and surface loss cancel captures and composition.
+Text is accepted only through revision-checked native text events. Raw key
+bindings never synthesize text. The host adapter opens/closes the native text
+mirror and supplies caret/cluster geometry for IME candidate placement.
+
+`clim-host.normalize` maps the pinned `shrine/input.h` ABI, retaining pointer
+pressure/tilt, physical/logical keys, scroll units, gesture data, UTF-8 ranges
+and text revision/sequence information. Queue capacity is explicit. Only
+adjacent unpressed mouse hover samples coalesce; pen/contact/drag samples and
+discrete events are preserved. Full queues return producer backpressure and
+increment diagnostics; the adapter consumes only the accepted native prefix.
+
+`clim-gestures.recognize` is pure: clicks, drag begin/update/end, incremental
+pan, pinch/native zoom, scroll, cancellation and one-shot long press from
+monotonic `Tick` events. Long press uses 500 ms and drag uses 3 logical units.
+Pinch distance uses a deterministic 16-bit fixed-point square-root boundary.
+
+The vector editor demonstrates selection, movement, corner resize, pan, zoom
+and bounded undo of completed operations. Escape closes; `Z` undoes; `+`/`-`
+zoom; right-button drag pans. Cancelled operations restore their starting
+snapshot and do not create undo entries. All state is session-local.
+
+```sh
+nix develop --command python3 pkg/clim/tools/run.py input
+nix develop --command python3 pkg/clim/tools/run.py gestures
+nix develop --command python3 pkg/clim/tools/run.py vector-model
+nix develop --command python3 pkg/clim/tools/run.py --gpu ime-host
+nix develop --command python3 pkg/clim/tools/run.py --gpu vector
+nix develop --command python3 pkg/clim/tools/run.py --gpu --interactive vector
+```
+
+The native editor acceptance replays normalized select/move/up events through
+the same transition and capture path as native input, presents the result,
+and checks cleanup. IME acceptance covers mirror/caret/ack/close calls plus
+pure commit/composition/cancellation/duplicate-revision tests. Physical touch
+and platform composition UI have not been manually exercised.

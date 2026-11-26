@@ -1,0 +1,43 @@
+;; Native effect boundary shared by demonstrations. Transitions and drawings
+;; contain ordinary PLAN data; all native handles stay within this session.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind g (#module clim-geometry))
+(#bind n (#module clim-native))
+(#bind i (#module clim-input))
+(#bind h (#module clim-host))
+(#bind r (#module clim-render))
+(#bind w (#module clim-window))
+;; transition state event -> [state nativeActions closed? dirty?].
+;; The finite mode accepts an explicit normalized replay trace for smoke tests.
+(define (run title width height initial transition drawing ticks trace)
+  (define shader (ReadFile "medium.metallib"))
+  (define window (w:open title width height shader))
+  (define context (n:resource "FontCreate" [] []))
+  (define pso (r:pipeline (_3 window) shader))
+  (define surface (_2 window))
+  (letrec ((loop (lambda (state tick serial dirty closed queue)
+    (If (Or closed (And ticks (Ge tick ticks))) [state (Dec serial)]
+      (begin
+        (If dirty
+          (w:present window serial width height
+            (r:render (_3 window) pso context width height g:one (drawing state))) 0)
+        (define filled (h:poll (_1 window) queue 16))
+        (define drained (i:drain filled 256))
+        (define events (Weld (_1 drained)
+          (If (Lt tick (Sz trace)) [(Up 2 surface (Ix tick trace))] [])))
+        (define next (foldl (lambda (acc event)
+          (define changed (transition (_0 acc) event))
+          (h:apply-actions (_1 window) surface (_1 changed))
+          [(_0 changed) (Or (_1 acc) (_2 changed)) (Or (_2 acc) (_3 changed))])
+          [state 0 0] events))
+        (loop (_0 next) (Inc tick) (Add serial (Truth dirty)) (_2 next) (_1 next) (_0 drained)))))))
+    (define result (loop (initial surface) 0 1 1 0 (i:queue 256)))
+    (Seq result 0)
+    (n:unit "GfxDestroyPso" [pso] [])
+    (n:unit "FontDestroy" [context] [])
+    (w:close window)
+    [(_0 result) (n:value "GfxResourceStats" [] []) (_1 result)]))
+(#export run)

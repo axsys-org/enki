@@ -39,8 +39,10 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test != 'demo': p.error('--interactive requires demo')
+    if a.test not in ('demo', 'vector'): p.error('--interactive requires demo or vector')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
+    if a.test == 'vector':
+        script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
 phases = [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:
     phases.append(('shaders', ['snap', 'root', '_'], (root / 'tests/shaders.rvr').read_text()))
@@ -61,7 +63,7 @@ for phase, args, source in phases:
                         '-c', str(root / 'shaders/medium.metal'), '-o', str(work / 'medium.air')], check=True, env=metal_env)
         subprocess.run(['/usr/bin/xcrun', 'metallib', str(work / 'medium.air'),
                         '-o', str(work / 'src/medium.metallib')], check=True, env=metal_env)
-    if phase == 'test' and f'CLIM {a.test} passed' not in log:
+    if phase == 'test' and not a.interactive and f'CLIM {a.test} passed' not in log:
         print(log[-5000:])
         raise SystemExit('missing completion marker')
 if a.test == 'playground': compare(root, work)

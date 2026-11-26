@@ -51,7 +51,8 @@ Inspected before implementation, 2026-11-26.
 | Native drawing adapters | Committed 2d0c3fc; 8 hardware tests, 2878 assertions pass; 150-operation catalog checked |
 | M0 geometry/bounds | PLAN assertions pass: empty/transformed bounds, scale-aware raster margins, clips, invalid inputs, immutable command construction |
 | M0 drawing acceptance | Passed on macOS/Metal: native playground, zoom control, scale 1/2 pinned-font goldens (exact match), immutable repeat rendering, isolated opacity/source-over pixels, nested clips, stroke styles, font clusters, 20 render/cleanup cycles and zero remaining native resources |
-| M1–M9 | Pending implementation and acceptance runs |
+| M1 sheets/input | Passed: input, gestures, vector-model, native ime-host and vector acceptance; physical touch and manual OS composition UI remain untested |
+| M2–M9 | Pending implementation and acceptance runs |
 
 Only mark a milestone passing after its runnable demonstration and every
 applicable acceptance check have been exercised. Hardware-dependent omissions
@@ -71,3 +72,8 @@ Acceptance commands and golden tolerance are in README.md. The last acceptance
 run used the Nix-pinned Reaver and DejaVu 2.37: medium, native, render, fonts,
 demo and playground all completed successfully. Native tests used
 `ENKI_TEST_GPU=1`; no hardware test was silently skipped.
+
+Full Nix `checks.aarch64-darwin.tests-debug` passed after 898d1a2. All eight
+native tests also passed with `GC_STRESS=1` (2878 assertions). M1 native IME
+validation caught and corrected the distinction between versioned event
+records and unversioned point/range/rectangle tuples.
