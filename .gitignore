@@ -15,6 +15,7 @@ result-*
 # machine-local files and scratch
 .DS_Store
 tmp/
+.worlds/
 *.json.gz
 .claude/settings.local.json
 

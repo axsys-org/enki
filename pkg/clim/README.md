@@ -743,3 +743,7 @@ restoration and historical directories; `time-machine-model` verifies path
 stability, field diffs, reversal and scaled input; `time-machine-gpu --gpu`
 compares frames at fixed absolute timestamps; `time-machine-app --gpu
 --forbid-readback` replays native navigation and verifies buffer reuse and cleanup.
+
+For a persistent production Shrine namespace with live definitions, commits, MCP
+and subscriptions, use the [live world launcher](WORLD.md). The `run.py` demos
+remain isolated acceptance fixtures.

@@ -86,8 +86,12 @@ and present/capture the same drawing. Synthetic text commits deliberately skip
 OS-owned text acknowledgements/layout revisions; these are covered by the
 existing native input tests. The full replay uses lightweight namespace readers
 so it tests the UI independently of Foil bootstrap; persistence is separately
-run against the real namespace implementation. The normal `workbench-app`
-regression uses the real providers.
+run against the namespace implementation in an isolated fixture. `run.py`
+continues to use those fixture providers. The [live world launcher](WORLD.md)
+now runs the workbench as a foot in a persistent production Eden world: actual
+published artifacts and source, revision-checked commits, independent MCP
+writes, coalesced subscriptions, unsubscribe, and saved namespace overlay
+reactivation are covered by its `--check` fresh/restart acceptance runs.
 
 Direct macOS inspection also observed a clean baseline, selection of Definition B,
 its live explanation, the registry palette, and reserved F12 recovery. Automated
