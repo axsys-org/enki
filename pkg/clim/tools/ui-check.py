@@ -14,7 +14,7 @@ p.add_argument('--reaver', default='../reaver-two/src')
 p.add_argument('--session', type=Path)
 p.add_argument('--timeout', type=int, default=600)
 p.add_argument('--tests', nargs='+', default=['paragraph', 'ui-contracts', 'ui-gestures', 'ui-integration', 'ui-surface',
-    'ui-app', 'ui-workbench', 'ui-gpu', 'ui-authoring', 'ui-performance'])
+    'ui-app', 'ui-workbench', 'window-focus', 'workbench-pointer-boundary', 'ui-gpu', 'ui-authoring', 'ui-performance'])
 a = p.parse_args()
 root = Path(__file__).resolve().parents[3]
 output = Path(tempfile.mkdtemp(prefix='enki-m10-check-', dir='/tmp'))
@@ -25,7 +25,7 @@ for name in a.tests:
                '--reaver', a.reaver, '--timeout', str(a.timeout), '--gpu']
     if session:
         command += ['--session', str(session)]
-    if name in ('ui-app', 'ui-workbench', 'ui-performance'):
+    if name in ('ui-app', 'ui-workbench', 'window-focus', 'workbench-pointer-boundary', 'ui-performance'):
         command += ['--forbid-readback']
     if name == 'ui-performance':
         command += ['--profile', '--measure-memory']

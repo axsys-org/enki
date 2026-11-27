@@ -412,8 +412,13 @@
         [[(_0 state)] (Weld [(_0 state)] (path ["app"]))
          (Weld [(_0 state)] (path ["app" "workbench"])) target
          (Weld [(_0 state)] (path ["app"])) (Weld [(_0 state)] (path ["app"]))]))
-      (define rendered (app:run-with native-services (Add 4 (Sz (_1 replay)))
-        (Weld [["Surface" 0 0 0 0 [1 1 0 (native:f32 (geometry:integer 1400)) (native:f32 (geometry:integer 1000)) (native:f32 geometry:one) 0 0 0 0]]] (Weld (_1 replay) [["Key" 0 0 0 0 [458816 0 "Down" 0 0]]
+      (define rendered (app:run-with native-services (Add 6 (Sz (_1 replay)))
+        (Weld [["Surface" 0 0 0 0 [1 1 0 (native:f32 (geometry:integer 1400)) (native:f32 (geometry:integer 1000)) (native:f32 geometry:one) 0 0 0 0]]] (Weld (_1 replay) [
+         ;; Browser remains focused after the replay. A click in the chrome
+         ;; must not read a nonexistent pane rectangle or mutate the namespace.
+         ["Pointer" 0 0 1 0 [1 "Down" [(geometry:integer 2) (geometry:integer 2)] 1 [] []]]
+         ["Pointer" 0 0 1 0 [1 "Up" [(geometry:integer 2) (geometry:integer 2)] 0 [] []]]
+         ["Key" 0 0 0 0 [458816 0 "Down" 0 0]]
          ["Key" 0 0 0 0 [458811 0 "Down" 0 0]]
          ["Key" 0 0 0 0 [458817 0 "Down" 0 0]]]))))
       assert(Equal [0 0 0] (_1 rendered))

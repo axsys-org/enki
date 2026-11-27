@@ -258,9 +258,12 @@
       (If (And (includes (Eq (Rsh (_0 payload) 16)) [0 7])
         (And (Eq (Mod (_0 payload) 65536) 41) (Sz (ext:invocation state)))) 41 (host:key-code payload)) 0))
     (define key (If (And (includes (Eq raw-key) [6 25 28 29]) (Nil (Or (Mod (Div (_4 event) 2) 2) (Mod (Div (_4 event) 8) 2)))) 0 raw-key))
-    (define click (And (Nil (Sz (_5 (_0 state)))) (And (Eq kind "Pointer") (Eq (_1 payload) "Down"))))
+    (define pointer-down (And (Nil (Sz (_5 (_0 state)))) (And (Eq kind "Pointer") (Eq (_1 payload) "Down"))))
     (define point (_2 payload))
-    (define hit (If click (filter (lambda (placement) (g:contains (_1 placement) point)) (f:placements (_0 state))) []))
+    (define hit (If pointer-down (filter (lambda (placement) (g:contains (_1 placement) point)) (f:placements (_0 state))) []))
+    ;; Chrome, safe insets and captured positions outside the window have no
+    ;; pane rectangle. Keyboard focus must not turn those into pane clicks.
+    (define click (And pointer-down (Sz hit)))
     (define focus (If (Sz hit) (_0 (_0 (_0 hit))) (_4 (_0 state))))
     (define next-frame (cond ((Eq key 43) (f:traverse (_0 state) (Mod (_4 event) 2)))
       ((Eq key 58) (f:modal (_0 state) "palette"))
