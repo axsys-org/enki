@@ -2,6 +2,7 @@
 ;; A draft is inert text. Compilation has no authority to activate or persist it.
 (#bind std (#module std))
 (#import std)
+(#bind budget (#module clim-budget))
 (#bind reef (#module reef))
 (#import reef)
 (#bind author (#module clim-author))
@@ -26,7 +27,7 @@
 (define (compile draft additions)
   (define result (author:compile (author:environment (Weld bindings additions)) (_0 draft) (_3 draft)))
   (If (Hd result) ("Diagnostics" "compile" (_0 draft) (_3 draft) (_0 result))
-    (let ((checked (Try (lambda (unused)
+    (let ((checked (budget:run 2000 (lambda (unused)
       (define rows (_0 (_0 result)))
       (If (Or (Nil (Sz rows)) (Gt (Sz rows) 32)) (error "candidate-set-budget") 0)
       (define definitions (map (lambda (row)
@@ -61,7 +62,7 @@
     ((Or (Lt (Sz objects) 2) (Gt (Sz objects) 16)) [cleared ("Diagnostics" "preview" (_0 draft) "sample-budget")])
     (else
       (define registry (foldl reg:install (_1 state) (_1 candidate)))
-      (define trial (Try (lambda (unused)
+      (define trial (budget:run 2000 (lambda (unused)
         (define outputs (map (render registry) objects))
         ;; A publication includes executable resolution evidence. Force records
         ;; and diagnostics, not closures captured by that evidence.

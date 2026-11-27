@@ -3,6 +3,7 @@
 ;; PLAN constructors, native handles, actor or filesystem capabilities.
 (#bind std (#module std))
 (#import std)
+(#bind budget (#module clim-budget))
 (#bind reef (#module reef))
 (#import reef)
 (#bind wisp (#module wisp))
@@ -29,7 +30,7 @@
       (else (error "restricted-reader-form")))))
 ;; Result is Try's success/failure value; diagnostics retain the source identity.
 (define (compile environment name source)
-  (Try (lambda (unused)
+  (budget:run 2000 (lambda (unused)
     (If (Gt (Bytes source) 32768) (error "source-byte-budget") 0)
     (define forms (wisp:readAll 0 (lexplode source)))
     (If (Ne (llen forms) 1) (error "expected-one-expression") 0)

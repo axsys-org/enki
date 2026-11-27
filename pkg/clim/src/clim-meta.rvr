@@ -45,5 +45,5 @@
   (define found (filter (lambda (row) (Equal path (_0 row))) (_1 publication)))
   (Ifz (Sz found) ("MissingOccurrence" path)
     (let ((row (_0 found)))
-      ("PresentationExplanation" (_0 row) (_1 row) (_2 row) (_3 row) (_5 row)))))
+      ("PresentationExplanation" (_0 row) (_1 row) (_2 row) (_3 row) (_5 row) (_6 row)))))
 (#export state preview activate revert recover resume definitions inspect source explain)

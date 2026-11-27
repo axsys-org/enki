@@ -10,6 +10,7 @@
 
 /* Native law entry must preserve the evaluator's optional enter hook. */
 bool pl_enter_hook_active(void);
+void pl_push_try_timed(pl_thread* t, uint64_t milliseconds, uint32_t argbase);
 
 /*
  * Primop descriptor.  Strictness is data: strict_mask bit i forces

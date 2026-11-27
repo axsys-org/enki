@@ -11,6 +11,22 @@ enforced dependency direction:
 
 ## GC Discipline
 
+`TryTimed milliseconds function argument` is a provisional op-83 evaluator
+primitive. It deeply evaluates `function argument` and returns `(0 value)` or
+`(1 exception)`, like `Try`; expiry returns `(1 "timeout")`. Zero expires before
+entering the function. Deadlines use monotonic wall time and survive evaluator
+suspension. An expired enclosing deadline bypasses inner `Try` barriers, so an
+inner handler cannot suppress it. Timeout unwinding restores lazy blackholes
+and profiler state through the ordinary exception machinery.
+
+Checks occur at interpreter/JIT fuel checkpoints (at most 8192 reductions while
+timed) and on return from the timed barrier. This is cooperative containment:
+it does not interrupt a running native call or wake a blocked mailbox. A blocked
+computation observes expiry after it resumes. Effects are not rolled back, and
+the operation is not a memory quota. Live CLIM extensions use closed pure
+environments as well as `TryTimed`. The timer invalidates surrounding `Memo`
+eligibility because its outcome depends on elapsed time.
+
 The collector runs only inside `pl_gc_reserve`; allocation (`pl_bump` and
 every constructor) never collects and hard-asserts previously reserved
 headroom. Code measures sizes, reserves, re-fetches values from rooted

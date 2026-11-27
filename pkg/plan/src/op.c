@@ -773,6 +773,14 @@ static pl_val op_try(pl_thread* t, size_t ab) {
   return ARG(0);
 }
 
+static pl_val op_try_timed(pl_thread* t, size_t ab) {
+  pl_push_try_timed(t, pl_nat_u64_clamp(pl_nat_coerce(ARG(0))),
+                    (uint32_t)(ab - 1));
+  pl_push_nf(t);
+  pl_push_apply(t, ARG(2));
+  return ARG(1);
+}
+
 /*
  * (Memo f x) ≡ (f x), unconditionally — the identity on application
  * (spec: doc/sigoflaw-memo-spec.md).  When both args are canonical
@@ -1311,6 +1319,7 @@ const pl_opdesc pl_ops[] = {
      * for UI actors which also pump native input. The response has exactly
      * Recv's [message,caps] shape, or the empty row when no mail is queued. */
     OP83C("TryRecv", 1, 0b1, 0, pl_op82_recv),
+    OP83_LOCAL("TryTimed", 3, 0b001, op_try_timed),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
@@ -1358,10 +1367,11 @@ static const uint16_t pl_op82_argc3[] = {120, 123};
 static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,
                                          136, 142, 144, 147, 148, 149,
                                          150, 151, 157, 158, 159, 160,
-                                         sizeof(pl_ops) / sizeof(pl_ops[0]) - 1};
+                                         sizeof(pl_ops) / sizeof(pl_ops[0]) - 2};
 static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140,
                                          143, 152, 154, 163, 164};
-static const uint16_t pl_op83_argc3[] = {138, 161, 162};
+static const uint16_t pl_op83_argc3[] = {138, 161, 162,
+                                         sizeof(pl_ops) / sizeof(pl_ops[0]) - 1};
 static const uint16_t pl_op83_argc4[] = {131, 153, 155, 156};
 
 static pl_opbucket pl_op_lookup_bucket(uint64_t opset, uint32_t argc) {
@@ -1477,8 +1487,8 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
       return (int)i;
   }
   if (opset == 83 && argc == 2) {
-    for (size_t i = pl_nops - 1 - PL_MESA_OP_COUNT - PL_NOGFX_OP_COUNT;
-         i < pl_nops - 1;
+    for (size_t i = pl_nops - 2 - PL_MESA_OP_COUNT - PL_NOGFX_OP_COUNT;
+         i < pl_nops - 2;
          i++)
       if (nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;

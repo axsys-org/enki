@@ -72,6 +72,7 @@ typedef enum {
   PL_F_OPHOST,     /* host arguments, including capability rows */
   PL_F_CAPS,       /* force the capability row spine */
   PL_F_CAPITEM,    /* a: copied row, k: host-evaluated element */
+  PL_F_TRY_TIMED,  /* a: monotonic deadline (us), b: previous timed fsp */
   PL_F_KIND_COUNT, /* sentinel: sizes pl_run's RETURN dispatch table    */
 } pl_frame_kind;
 
@@ -197,6 +198,8 @@ struct pl_thread {
    * stack, and these slots.  All pl_val fields here are root slots.
    */
   uint64_t fuel;         /* reductions remaining this quantum */
+  size_t timed_top;      /* 1-based frame index; no timed evaluation when 0 */
+  size_t timed_expired;  /* target barrier; bypass inner exception handlers */
   uint32_t centry_depth; /* >0: native frames below us — suspension deferred */
   bool suspendable;      /* true only while pl_thread_run drives this thread */
   bool pending_yield;    /* fuel hit 0 inside a C-entry region */

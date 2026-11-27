@@ -1,6 +1,7 @@
 ;; Immutable scoped definitions. No installation-order tie breaking.
 (#bind std (#module std))
 (#import std)
+(#bind budget (#module clim-budget))
 (#bind reef (#module reef))
 (#import reef)
 (#bind brand (#module shrine-brand))
@@ -51,7 +52,7 @@
       ((Nil (prefix (_2 entry) scope)) "scope")
       ((And (Sz (_3 entry)) (Nil (Equal (_3 entry) [type]))) "type")
       ((And (Sz (_4 entry)) (Nil (Equal (_4 entry) [view]))) "view")
-      (else (let ((answer (Try applicable entry)))
+      (else (let ((answer (budget:run 100 applicable entry)))
         (cond ((Hd answer) "applicability-failed")
           ((Nil (_0 answer)) "inapplicable") (else "eligible"))))))
     [entry reason]) registry))

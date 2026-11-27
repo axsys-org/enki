@@ -39,6 +39,7 @@ static const char* const pl_cache_frame_names[PL_CACHE_FRAME_CAP] = {
     [PL_F_OPHOST] = "OPHOST",   [PL_F_CAPS] = "CAPS",
     [PL_F_CAPITEM] = "CAPITEM", [PL_F_UPD] = "UPD",
     [PL_F_TRY] = "TRY",         [PL_F_JUDGE] = "JUDGE",
+    [PL_F_TRY_TIMED] = "TRY_TIMED",
     [PL_F_NIL] = "NIL",         [PL_F_PROF] = "PROF",
     [PL_F_APPLYN] = "APPLYN",   [PL_F_MEMO] = "MEMO",
 };

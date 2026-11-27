@@ -1,6 +1,7 @@
 ;; Trusted semantic index is built separately from arbitrary output annotations.
 (#bind std (#module std))
 (#import std)
+(#bind budget (#module clim-budget))
 (#bind reef (#module reef))
 (#import reef)
 (#bind brand (#module shrine-brand))
@@ -47,10 +48,12 @@
         (cycle ("Diagnostic" "cycle"))
         ((Or (Ge depth 8) (Nil budget)) ("Diagnostic" "presentation-budget"))
         ((Eq (Hd resolution) "Ambiguous") ("Diagnostic" "ambiguous-presenter"))
-        (selected (let ((answer (Try (lambda (unused)
+        (selected (let ((answer (budget:run 100 (lambda (unused)
           (define output ((Ix 9 definition) ref view))
           (DeepSeq output output)) 0)))
-          (If (Hd answer) ("Diagnostic" "presenter-failed") ("Output" (_0 answer)))))
+          (If (Hd answer) ("Diagnostic"
+            (If (Equal (_0 answer) "timeout") "presenter-timeout" "presenter-failed")
+            [(_0 definition) (_6 definition) (_7 definition) (_0 answer)]) ("Output" (_0 answer)))))
         (else ("Output" (generic ref view)))))
     (define diagnostic (Eq (Hd result) "Diagnostic"))
     (define content (If diagnostic [(_0 result) []] (_0 result)))
@@ -67,7 +70,8 @@
       (g:rect g:zero g:zero (_2 (_5 own)) (_4 children)) []
       (snoc ["presentation" here] (_8 own))))
     [record (Weld [[here ref view (If selected [(_0 definition) (_6 definition)] []) resolution
-      [(_1 evidence) id scope [key path] [(_0 status) (_1 status)]]]] (_1 children))
+      [(_1 evidence) id scope [key path] [(_0 status) (_1 status)] (_2 status)]
+      (If diagnostic [(_0 result) (_1 result)] [])]] (_1 children))
       (Weld (If diagnostic [[here (_0 result)]] []) (_2 children)) (_3 children)])))
     (walk ref view key [] [] 0 256)))
 (define (at published point)

@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <string.h>
+#include <time.h>
 
 #include "axsys/assume.h"
 #include "axsys/allocator.h"
@@ -22,6 +23,50 @@
 static void pl_profile_pause_all(pl_thread* t);
 static void pl_profile_resume_all(pl_thread* t);
 static void pl_profile_drop_since_paused(pl_thread* t, uint64_t mark);
+
+/* Reuse fuel safepoints, including native JIT backward edges, to poll a
+ * monotonic deadline. No clock reads on the ordinary untimed fast path. */
+#define PL_TIMED_QUANTUM UINT64_C(8192)
+static uint64_t pl_timed_now(void) {
+  struct timespec ts;
+  ax_assume(clock_gettime(CLOCK_MONOTONIC, &ts) == 0, "monotonic clock");
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)ts.tv_nsec / 1000;
+}
+
+static void pl_timed_check(pl_thread* t) {
+  if (t->timed_top == 0)
+    return;
+  uint64_t now = pl_timed_now(), earliest = UINT64_MAX;
+  size_t expired = 0;
+  for (size_t i = t->timed_top; i; i = (size_t)t->fstack[i - 1].b) {
+    pl_frame* fr = &t->fstack[i - 1];
+    if (fr->a <= now && fr->a <= earliest) {
+      earliest = fr->a;
+      expired = i;
+    }
+  }
+  if (expired) {
+    t->timed_expired = expired;
+    pl_raise(t, ax_s7('t', 'i', 'm', 'e', 'o', 'u', 't'));
+  }
+}
+
+void pl_push_try_timed(pl_thread* t, uint64_t milliseconds, uint32_t argbase) {
+  uint64_t now = pl_timed_now();
+  uint64_t room = PL_NAT63_MAX - now;
+  uint64_t duration = milliseconds > room / 1000 ? room : milliseconds * 1000;
+  pl_frame* fr = pl_fpush(t);
+  fr->kind = PL_F_TRY_TIMED;
+  fr->argbase = argbase;
+  fr->profile_mark = t->profile_next_generation;
+  fr->a = now + duration;
+  fr->b = t->timed_top;
+  t->timed_top = t->fsp;
+  t->effect_epoch++; /* elapsed time must not be hidden by Memo */
+  if (t->fuel > PL_TIMED_QUANTUM)
+    t->fuel = PL_TIMED_QUANTUM;
+  pl_timed_check(t); /* zero never enters the supplied function */
+}
 
 /* pl_run dispatches with computed gotos (labels-as-values), a GNU
  * extension.  Clang suppresses the diagnostic with the targeted
@@ -78,6 +123,10 @@ static void pl_unwind_frames(pl_thread* t, size_t base) {
   ax_assume(base <= t->fsp, "frame unwind below live stack");
   for (size_t i = t->fsp; i > base; i--) {
     pl_frame* fr = &t->fstack[i - 1];
+    if (fr->kind == PL_F_TRY_TIMED) {
+      t->timed_top = (size_t)fr->b;
+      continue;
+    }
     if (fr->kind == PL_F_UPDATE) {
       pl_cell* p = pl_ptr(fr->a);
       ax_assume(pl_hdr_kind(p[0]) == PL_K_BH,
@@ -621,6 +670,7 @@ static void pl_exec_reify_env(pl_thread* t, pl_frame* fr) {
 }
 
 static bool pl_yield_now(pl_thread* t) {
+  pl_timed_check(t);
   if (t->suspendable && t->centry_depth == 0) {
     t->pending_yield = false;
     return true;
@@ -629,7 +679,7 @@ static bool pl_yield_now(pl_thread* t) {
     t->pending_yield = true;
     t->fuel = 1;
   } else {
-    t->fuel = UINT64_MAX;
+    t->fuel = t->timed_top ? PL_TIMED_QUANTUM : UINT64_MAX;
   }
   return false;
 }
@@ -756,6 +806,7 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
       [PL_F_NF] = &&ret_nf,         [PL_F_NFOBJ] = &&ret_nfobj,
       [PL_F_EXEC] = &&ret_exec,     [PL_F_EXECV] = &&ret_exec,
       [PL_F_UPD] = &&ret_upd,       [PL_F_TRY] = &&ret_try,
+      [PL_F_TRY_TIMED] = &&ret_try,
       [PL_F_JUDGE] = &&ret_judge,   [PL_F_NIL] = &&ret_nil,
       [PL_F_PROF] = &&ret_prof,     [PL_F_APPLYN] = &&ret_applyn,
       [PL_F_MEMO] = &&ret_memo,     [PL_F_HOST] = &&ret_host,
@@ -2051,6 +2102,10 @@ ret_exec:
 ret_try: {
   /* force (f x) succeeded under the barrier: the reference planTry's
    * Right, wrapped as (0 v).  The Left path lives in pl_run_caught. */
+  if (fr->kind == PL_F_TRY_TIMED) {
+    pl_timed_check(t);
+    t->timed_top = (size_t)fr->b;
+  }
   t->fsp--;
   pl_vpush(t, v);
   pl_gc_reserve(t, PL_APP_CELLS(1));
@@ -2456,12 +2511,18 @@ static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
     t->centry_depth = c.centry;
     if (t->exn_msg == NULL) { /* runtime errors are not catchable */
       size_t i = t->fsp;
-      while (i > base && t->fstack[i - 1].kind != PL_F_TRY)
-        i--;
+      if (t->timed_expired) {
+        i = t->timed_expired > base ? t->timed_expired : base;
+      } else {
+        while (i > base && t->fstack[i - 1].kind != PL_F_TRY &&
+               t->fstack[i - 1].kind != PL_F_TRY_TIMED)
+          i--;
+      }
       if (i > base) {
         /* unwind to the barrier and deliver (1 exn) */
         uint64_t profile_mark = t->fstack[i - 1].profile_mark;
         uint32_t argbase = t->fstack[i - 1].argbase;
+        t->timed_expired = 0;
         pl_profile_pause_all(t);
         pl_unwind_frames(t, i - 1);
         t->vsp = argbase;
@@ -2570,7 +2631,7 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
   /* the per-step check pre-decrements, so fuel 1 would yield before the
    * first step and the thread could never progress */
   ax_assume(fuel >= 2, "pl_thread_run: fuel quantum must be >= 2");
-  t->fuel = fuel;
+  t->fuel = t->timed_top && fuel > PL_TIMED_QUANTUM ? PL_TIMED_QUANTUM : fuel;
   t->pending_yield = false;
   t->suspendable = true;
   uint64_t previous_profile_lane = pl_profile_active_lane;

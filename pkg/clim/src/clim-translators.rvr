@@ -2,6 +2,7 @@
 ;; and pure applicability against the captured immutable snapshot.
 (#bind std (#module std))
 (#import std)
+(#bind budget (#module clim-budget))
 (#bind reef (#module reef))
 (#import reef)
 (#bind registry (#module clim-registry))
@@ -12,7 +13,7 @@
   (define (applicable entry)
     (define implementation (Ix 9 entry))
     (And (Eq (_0 implementation) gesture)
-      (let ((result (Try (lambda (unused) ((_1 implementation) source (_3 context))) 0)))
+      (let ((result (budget:run 100 (lambda (unused) ((_1 implementation) source (_3 context))) 0)))
         (And (Eq (Hd result) 0) (Eq (_0 result) 1)))))
   (define eligible (filter (lambda (entry)
     (And (registry:eligible entry "Translator" (p:type source) (_0 context) (_1 context))
@@ -39,13 +40,13 @@
     (else
       (define eligible (candidates definitions (_3 candidate) context (_5 candidate)))
       (If (Nil (includes (Equal candidate) eligible)) ("Error" "translation-no-longer-applicable")
-        (let ((result (Try (lambda (unused)
+        (let ((result (budget:run 100 (lambda (unused)
           (If (Sz entry) ((_2 (Ix 9 (_0 entry))) (_3 candidate) (_3 context)) (_3 candidate))) 0)))
           (If (Hd result) ("Error" "translation-failed")
             (let ((value (_0 result)))
               (If (And (includes (Eq (Hd value)) ["Local" "Namespace"])
                     (And (Eq (p:type value) (_0 context))
-                      (let ((checked (Try (_4 context) value)))
+                      (let ((checked (budget:run 100 (_4 context) value)))
                         (And (Eq (Hd checked) 0) (Eq (_0 checked) 1)))))
                 ("Value" value) ("Error" "invalid-translation-target")))))))))
 ;; Universal contextual menu: each command with an acquirable first argument
