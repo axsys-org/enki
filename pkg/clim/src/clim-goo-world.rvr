@@ -14,7 +14,7 @@
 (#bind e (#module clim-editor))
 (define (link perc)
   (define functions [["shuin_views" "render"] ["shuin_presentation" "describe"]
-    ["feet" "revision_of"] ["command_hand" "card"] ["command_hand" "result_at"]])
+    ["feet" "revision_of"] ["command_hand" "card"] ["command_hand" "result_at"] ["namespace_console" "read"] ["namespace_console" "slot"]])
   (define constructors [["goo_runtime" "request"] ["feet" "request"] ["feet" "query" "commit"]
     ["feet" "reply"] ["task" "vine"] ["writ" "make"]])
   [(map (lambda (key) [key (driver:get-perc key perc)]) functions)
@@ -37,16 +37,27 @@
     (If (Eq ch 46) [0 (snoc (_0 out) (_1 out))]
       (begin assert(And (Ge ch 48) (Le ch 57)) [(Add (Mul 10 (_0 out)) (Sub ch 48)) (_1 out)]))) [0 []] (gen (Bytes text) (lambda (i) i))))
   (snoc (_0 parts) (_1 parts)))
+(define (view-title bridge target state)
+  (define snap ((tool bridge ["namespace_console" "read"]) target (_3 bridge) (_3 bridge) 0 0 state))
+  (define title (If (Equal (Hd snap) (_4 bridge))
+    ((tool bridge ["namespace_console" "slot"]) (_0 snap) (quip:parse-path "/sys/lede")) 0))
+  (If (Equal (Hd title) (_4 bridge)) (_0 (Unpin (_0 title))) (quip:print-path target)))
+(define (unavailable name title cause)
+  ;; A failed recipe is an inert diagnostic, never an actionable partial form.
+  [name ("wire/json/obj" [["version" ("wire/json/num" 0 1)]
+    ["error" ("wire/json/str" cause)]
+    ["nodes" ("wire/json/arr" [("wire/json/obj" [["id" ("wire/json/str" "unavailable")]
+      ["kind" ("wire/json/str" "text")] ["text" ("wire/json/str" (strcat ["View unavailable: " cause]))]])])]]) title])
 (define (read bridge target state)
   (define description (j:normalize (Ix 5 bridge) ((tool bridge ["shuin_presentation" "describe"]) target state)))
   (define recipes (goo:array "views" description))
-  assert(Le (Sz recipes) 16)
   (map (lambda (recipe)
     (define name (j:jstr recipe))
+    (define title (view-title bridge (path bridge name) state))
     (define result ((tool bridge ["shuin_views" "render"]) target (path bridge name) state))
-    (If (Ne (Hd result) (_4 bridge)) (error (_0 result))
-      (let ((view [name (j:normalize (Ix 5 bridge) (_0 result))]))
-        (If (goo:validate view) view (error "This Goo view requires a capability outside clim-nogfx-v1"))))) recipes))
+    (If (Ne (Hd result) (_4 bridge)) (unavailable name title (_0 result))
+      (let ((view [name (j:normalize (Ix 5 bridge) (_0 result)) title]))
+        (If (goo:validate view) view (unavailable name title "This Goo view requires a capability outside clim-nogfx-v1"))))) recipes))
 (define (epoch bridge model) (_0 ((tool bridge ["feet" "revision_of"]) (_2 model))))
 (define (queue bridge worker model)
   (define held (goo:session (goo:sync model)))
