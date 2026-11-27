@@ -51,7 +51,7 @@ def check_delimiters(path):
             stack.pop()
     assert not quoted and not stack, f'{path}: unterminated syntax {stack[-1:]}'
 
-for module in [*(root / 'src').glob('*.rvr'), root / 'tests' / (a.test + '.rvr')]:
+for module in [*(root / 'src').glob('*.rvr'), *(root / 'extensions').glob('*.rvr'), root / 'tests' / (a.test + '.rvr')]:
     check_delimiters(module)
 work = a.session or Path(tempfile.mkdtemp(prefix='enki-clim-', dir='/tmp'))
 if a.session:
@@ -83,6 +83,10 @@ for module in (root / 'foil').rglob('*.foil'):
     target = work / 'src/foil' / module.relative_to(root / 'foil')
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(module, target)
+for source in (root / 'extensions').glob('*.rvr'):
+    target = work / 'src/clim-extensions' / source.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
 if a.font:
     (work / 'src/font.ttf').unlink(missing_ok=True)
     (work / 'src/serif.ttf').unlink(missing_ok=True)

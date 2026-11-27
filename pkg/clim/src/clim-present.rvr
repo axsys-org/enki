@@ -36,7 +36,7 @@
   (letrec ((walk (lambda (ref view key path seen depth budget)
     (define here (snoc key path))
     (define id (identity ref))
-    (define cycle (includes (Equal id) seen))
+    (define cycle (includes (Equal [id view]) seen))
     (define status (snapshot ref))
     (define evidence (registry:resolve-with-trace definitions "Presenter" (type ref) view scope (lambda (entry) 1)))
     (define resolution (_0 evidence))
@@ -57,7 +57,7 @@
     (define own (strip (If (IsNat (_0 content)) (label key (_0 content)) (_0 content))))
     (define children (foldl (lambda (acc request)
       (Ifz (_3 acc) acc
-        (let* ((child (walk (_0 request) (_1 request) (_2 request) here (snoc id seen) (Inc depth) (_3 acc)))
+        (let* ((child (walk (_0 request) (_1 request) (_2 request) here (snoc [id view] seen) (Inc depth) (_3 acc)))
                (record (_0 child))
                (placed (Up 1 [g:one g:zero g:zero g:one (g:integer 12) (_4 acc)] record)))
           [(snoc placed (_0 acc)) (Weld (_1 acc) (_1 child)) (Weld (_2 acc) (_2 child))

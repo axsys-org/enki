@@ -1,0 +1,44 @@
+;; Live source uses the same reader/compiler as ordinary Reaver modules.
+;; The environment is deliberately closed: no module loading, macro definition,
+;; PLAN constructors, native handles, actor or filesystem capabilities.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind wisp (#module wisp))
+(#bind compiler (#module reaver-compiler))
+(define pure-names ["lambda" "let" "let*" "letrec" "define" "cond" "and" "or"
+  "#brak" "#juxt" "If" "Ifz" "And" "Or" "Nil" "Eq" "Ne" "Equal" "Cmp"
+  "Lt" "Le" "Gt" "Ge" "Add" "Sub" "Mul" "Div" "Mod" "Inc" "Dec"
+  "Sz" "Ix" "Up" "Hd" "_0" "_1" "_2" "_3" "_4" "_5" "_6" "_7"
+  "IsNat" "IsApp" "Weld" "Rep" "map" "filter" "foldl" "foldr" "gen"
+  "take" "drop" "snoc" "rev" "sort" "sort-nat" "includes" "all" "any"
+  "min" "max" "strcat" "showNat" "Bytes" "Load8" "error"])
+(define globals (wisp:gexport pure-names (#env)))
+;; Trusted host additions must be pure. They are capabilities, not source text.
+(define (environment additions)
+  (foldl (lambda (env pair)
+    (wisp:ginsert (Pin [(_0 pair) (_1 pair) "value" 0 0]) env)) globals additions))
+(define (check tree depth)
+  (If (Gt depth 96) (error "source-nesting-budget")
+    (cond ((IsNat tree)
+      (If (And (Eq (Load8 0 tree) 35) (Nil (includes (Eq tree) ["#brak" "#juxt"])))
+        (error ["restricted-syntax" tree]) 0))
+      ((Eq (Hd tree) 1) 0)
+      ((Nil (Hd tree)) (DeepSeq (map (lambda (child) (check child (Inc depth))) tree) 0))
+      (else (error "restricted-reader-form")))))
+;; Result is Try's success/failure value; diagnostics retain the source identity.
+(define (compile environment name source)
+  (Try (lambda (unused)
+    (If (Gt (Bytes source) 32768) (error "source-byte-budget") 0)
+    (define forms (wisp:readAll 0 (lexplode source)))
+    (If (Ne (llen forms) 1) (error "expected-one-expression") 0)
+    (define located (_0 forms))
+    (define tree (_2 located))
+    (Seq (check tree 0) 0)
+    (define expression (compiler:compile-form environment [name (_0 located) (_1 located)] tree))
+    (define value (wisp:eval-expr expression))
+    ;; Recursive closures may contain knots. Force their outer value only;
+    ;; preview forces produced output inside the presentation fault boundary.
+    (Seq value [value source name])) 0))
+(#export environment compile)

@@ -1,0 +1,41 @@
+;; Interface definitions and resolution evidence use the ordinary semantic
+;; protocol. The base view is deliberately a leaf, so self-inspection is finite.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind brand (#module shrine-brand))
+(#bind p (#module clim-present))
+(#bind reg (#module clim-registry))
+(#bind meta (#module clim-meta))
+(#bind c (#module clim-commands))
+(define definition-type (brand:encode [["x" 1] ["ts" "clim"] ["ts" "interface-definition"]] 1))
+(define explanation-type (brand:encode [["x" 1] ["ts" "clim"] ["ts" "presentation-explanation"]] 1))
+(define (definition entry)
+  (p:local entry definition-type [(_0 entry) (_2 entry) (_6 entry)]))
+(define (explanation publication path)
+  (p:local (meta:explain publication path) explanation-type []))
+(define (definition-output ref view)
+  (define entry (_0 ref))
+  [(strcat [(_1 entry) " " (_0 entry) " @ " (showNat (_6 entry))]) []])
+(define (explanation-output ref view)
+  (define explained (_0 ref))
+  (If (Ne (Hd explained) "PresentationExplanation") ["Occurrence no longer available" []]
+    (let ((trace (_0 (_4 explained))))
+      [(strcat ["View " (_2 explained) " / " (_2 trace)])
+       (If (Eq view "Base") []
+         (map (lambda (candidate)
+           [(definition (_0 candidate)) "Base" [(_0 (_0 candidate)) (_2 (_0 candidate)) (_1 candidate)]])
+           (_3 trace)))])))
+(define (contribute unused)
+  [(reg:entry "interface-definition" "Presenter" [] [definition-type] [] 0 1
+     "clim-reflect.rvr:definition-output" "baseline" definition-output)
+   (reg:entry "presentation-explanation" "Presenter" [] [explanation-type] [] 0 1
+     "clim-reflect.rvr:explanation-output" "baseline" explanation-output)
+   (reg:entry "edit-definition" "Command" [] [] ["edit-definition"] 0 1
+     "clim-reflect.rvr" "baseline"
+     (c:command "edit-definition" "Edit definition" "Open the source of an interface definition"
+       [(c:argument "definition" definition-type 0 [] (lambda (ref) (Eq 10 (Sz (_0 ref))))
+         (lambda (text) (error "select-definition")) (lambda (text) []))] [] 0
+       (lambda (args domain) ("EditDefinition" (_0 (_0 args))))))])
+(#export definition-type explanation-type definition explanation definition-output explanation-output contribute)

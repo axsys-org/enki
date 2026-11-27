@@ -1,0 +1,4 @@
+[["compact-definition" "Presenter" [definition-type] ["Summary"] 1
+  (lambda (ref view)
+    [(strcat ["EDITED " (_0 (_0 ref)) " revision " (showNat (_6 (_0 ref)))])
+     [[ref "Base" "identity"]]])]]

@@ -1,0 +1,82 @@
+;; Source drafts and candidate sets use clim-registry's entries and resolver.
+;; A draft is inert text. Compilation has no authority to activate or persist it.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind author (#module clim-author))
+(#bind reg (#module clim-registry))
+(#bind meta (#module clim-meta))
+(#bind p (#module clim-present))
+(#bind c (#module clim-commands))
+(#bind brand (#module shrine-brand))
+(#bind wisp (#module wisp))
+;; [name scope expectedRegistryRevision source]
+(define (draft name scope revision source)
+  (If (And (Sz scope) (And (IsNat source) (IsNat revision)))
+    [name scope revision source] (error "invalid-draft")))
+(define (fork state definition name scope expected)
+  (If (Or (Ne expected (_2 state)) (Nil (includes (Equal definition) (_1 state)))) ("Conflict" (_2 state))
+    ("Draft" (draft name scope expected (_7 definition)))))
+(define bindings [["local" p:local] ["identity" p:identity] ["type" p:type]
+  ["argument" c:argument] ["command" c:command] ["with-result" c:with-result]
+  ["brand" brand:encode]])
+;; Source returns descriptors=[id kind typeOption viewOption priority impl].
+;; Scope, source and revision are assigned here, never trusted from that source.
+(define (compile draft additions)
+  (define result (author:compile (author:environment (Weld bindings additions)) (_0 draft) (_3 draft)))
+  (If (Hd result) ("Diagnostics" "compile" (_0 draft) (_3 draft) (_0 result))
+    (let ((checked (Try (lambda (unused)
+      (define rows (_0 (_0 result)))
+      (If (Or (Nil (Sz rows)) (Gt (Sz rows) 32)) (error "candidate-set-budget") 0)
+      (define definitions (map (lambda (row)
+        (If (Or (Ne (Sz row) 6) (Nil (includes (Eq (_1 row)) ["Presenter" "Command" "Translator"])))
+          (error "invalid-candidate") 0)
+        (define impl (_5 row))
+        (define shape (cond
+          ((Eq (_1 row) "Presenter") (Eq 2 (wisp:planArity impl)))
+          ((Eq (_1 row) "Translator") (And (Eq 4 (Sz impl))
+            (And (Eq 2 (wisp:planArity (_1 impl))) (Eq 2 (wisp:planArity (_2 impl))))))
+          (else (And (Eq 8 (Sz impl)) (And (Eq (_0 row) (_0 impl))
+            (And (Eq 2 (wisp:planArity (_6 impl)))
+              (all (lambda (arg) (And (Eq 7 (Sz arg)) (brand:brand? (_1 arg)))) (_3 impl))))))))
+        (Ifz shape (error "invalid-implementation-shape") 0)
+        (reg:entry (_0 row) (_1 row) (_1 draft) (_2 row) (_3 row) (_4 row)
+          (Inc (_2 draft)) (_3 draft) ["overlay-source" (_0 draft)] (_5 row))) rows))
+      (define ids (map _0 definitions))
+      (If (any (lambda (id) (Ne 1 (Sz (filter (Eq id) ids)))) ids) (error "duplicate-definition") 0)
+      ;; Force metadata without recursively traversing executable closures.
+      (DeepSeq (map (take 9) definitions) definitions)) 0)))
+      (If (Hd checked) ("Diagnostics" "validate" (_0 draft) (_3 draft) (_0 checked))
+        ("Candidates" draft (_0 checked))))))
+;; render(registry, object) returns the ordinary publication. No stored image.
+;; Grants are supplied by the effect boundary; compile cannot create them.
+(define (preview state candidate objects render grants)
+  (define draft (_0 candidate))
+  (define denied (Nil (includes (Equal (_1 draft)) grants)))
+  (define cleared (Up 3 [] state))
+  (cond ((Ne (Hd candidate) "Candidates") [cleared candidate])
+    (denied [cleared ("Diagnostics" "authorization" (_0 draft) "overlay-edit-denied")])
+    ((Ne (_2 state) (_2 draft)) [cleared ("Conflict" (_2 state))])
+    ((Or (Lt (Sz objects) 2) (Gt (Sz objects) 16)) [cleared ("Diagnostics" "preview" (_0 draft) "sample-budget")])
+    (else
+      (define registry (foldl reg:install (_1 state) (_1 candidate)))
+      (define trial (Try (lambda (unused)
+        (define outputs (map (render registry) objects))
+        ;; A publication includes executable resolution evidence. Force records
+        ;; and diagnostics, not closures captured by that evidence.
+        (DeepSeq (map (lambda (out) [(_0 out) (_2 out)]) outputs) 0)
+        (define errors (foldl Weld [] (map _2 outputs)))
+        (If (Sz errors) (error ["preview-failed" errors]) outputs)) 0))
+      (If (Hd trial) [cleared ("Diagnostics" "preview" (_0 draft) (_3 draft) (_0 trial))]
+        [(Up 4 "source preview ready; activate explicitly"
+          (Up 3 [[(_2 state) [registry (_0 trial)] (_1 draft)]] state))
+         ("Preview" (_0 trial))]))))
+(define (activate state expected grants)
+  (cond ((Ne expected (_2 state)) [state ("Conflict" (_2 state))])
+    ((Nil (Sz (_3 state))) [state ("Diagnostics" "activation" "no-preview")])
+    ((Ne expected (_0 (_0 (_3 state)))) [state ("Conflict" (_2 state))])
+    ((Nil (includes (Equal (_2 (_0 (_3 state)))) grants))
+      [(Up 3 [] state) ("Diagnostics" "authorization" "overlay-edit-denied")])
+    (else [(meta:activate state) ("Activated" (Inc expected))])))
+(#export draft fork compile preview activate bindings)

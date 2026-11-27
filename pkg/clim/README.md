@@ -573,6 +573,14 @@ revision; `clim-meta.inspect` exposes the full occurrence and resolution trace.
 Changing the active registry increments its dependency epoch and redraws the
 live frame. Failed preview leaves the last working frame definitions intact.
 
+The replacement M9 capstone is **not complete**. The F9 path above still uses
+the precompiled alternate. Runtime source compilation, atomic candidate sets,
+exact resolution evidence and semantic self-inspection now have backend tests;
+they are not yet connected to the native operator flow. See
+[`M9_STATUS.md`](M9_STATUS.md) for observed results, the evaluation-containment
+blocker, and the unfulfilled gates. The runtime compiler adapter requires Reaver
+commit `c9f99f28` or later and a fresh compiler session.
+
 The independent `clim-source-tools` module contributes Shrine type descriptors,
 presentation, typed command and translator without a frame definition. Its
 source-location translator navigates to the represented source range; semantic
