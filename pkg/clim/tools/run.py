@@ -95,14 +95,14 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app'): p.error('--interactive requires demo, vector or listener-app')
+    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
-    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app'):
+    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
 studio = None
-if a.test in ('studio-app', 'studio-gpu', 'explode-app', 'explode-gpu'):
+if a.test in ('studio-app', 'studio-gpu', 'explode-app', 'explode-gpu', 'time-machine-app', 'time-machine-gpu'):
     from studio import StudioCompiler
     studio = StudioCompiler(root, work)
     studio.prepare()

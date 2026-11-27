@@ -171,7 +171,47 @@ float3 workbench_scene(float2 pixel, constant Studio& u) {
     float3 color=tex.rgb+backing*(1-tex.a);
     return mix(color,tint,amount*(1-smoothstep(.6,1.4,edge)));
 }
+// Historical pages are retained GPU buffers. Only absolute time and the
+// timeline target change during travel; perspective is evaluated in Metal.
+float4 history_texel(const device uint* data, uint2 p) {
+    uint rgba=data[p.y*1560+p.x];
+    return float4(rgba&255,(rgba>>8)&255,(rgba>>16)&255,rgba>>24)/255.0;
+}
+float4 history_sample(const device uint* data, float2 uv) {
+    float2 q=clamp(uv*float2(1560,800)-.5,float2(0),float2(1559,799));
+    uint2 p=uint2(q), next=min(p+1,uint2(1559,799));
+    float2 f=fract(q);
+    return mix(mix(history_texel(data,p),history_texel(data,uint2(next.x,p.y)),f.x),
+               mix(history_texel(data,uint2(p.x,next.y)),history_texel(data,next),f.x),f.y);
+}
+float3 history_scene(float2 pixel, constant Studio& u) {
+    float2 p=pixel/u.viewport.xy*float2(1200,760);
+    float glow=exp(-dot((p-float2(470,280))/float2(500,350),(p-float2(470,280))/float2(500,350)));
+    float3 bg=float3(.008,.015,.027)+glow*float3(.006,.025,.036);
+    if(p.x<24 || p.x>876 || p.y<108 || p.y>648) return bg;
+    float t=clamp((u.viewport.z-u.pointer.x)/.75,0.0,1.0);
+    float position=mix(u.pointer.y,u.pointer.z,t*t*(3-2*t));
+    float3 color=bg;
+    for(int i=0;i<int(u.explode.w);i++) {
+        float depth=position-float(i);
+        if(depth<=-1.0) continue;
+        float z=max(0.0,depth);
+        float scale=1.0/(1.0+.14*z);
+        float2 size=float2(780,400)*scale;
+        float2 center=float2(438+18*z,418-38*z+max(0.0,-depth)*520);
+        float2 uv=(p-center)/size+.5;
+        if(any(uv<0) || any(uv>=1)) continue;
+        float4 tex=history_sample(u.layers[i],uv);
+        float dim=1.0/(1.0+.18*z);
+        float3 pane=tex.rgb*dim;
+        float edge=min(min(uv.x,1-uv.x)*size.x,min(uv.y,1-uv.y)*size.y);
+        pane=mix(float3(.18,.43,.51)*dim,pane,smoothstep(.4,1.2,edge));
+        color=mix(color,pane,clamp(1.0+depth,0.0,1.0));
+    }
+    return color;
+}
 fragment float4 studio_fragment(StudioVertex in [[stage_in]], constant Studio& u [[buffer(0)]]) {
+    if(int(u.viewport.w)==4) return float4(history_scene(in.position.xy,u),1);
     if(int(u.viewport.w)==3) return float4(workbench_scene(in.position.xy,u),1);
     float2 p=in.position.xy/u.viewport.xy*float2(1200,760);
     float4 rect=int(u.viewport.w)==1 ? float4(24,104,540,532) : float4(24,104,816,532);

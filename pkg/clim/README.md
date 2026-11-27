@@ -691,3 +691,43 @@ intermediate, exploded and reassembled pixels, including shifted absolute
 clocks. `explode-app` replays explosion/reassembly, evaluates in the restored
 workbench, captures it again, and checks cleanup while still exploded. Run the
 latter with `--gpu --forbid-readback`.
+
+## Namespace Time Machine
+
+`time-machine-app` presents six actual namespace revisions as a perspective
+stack. The isolated demo workspace is created through revision-checked
+`helm/commit` calls: create, edit, add a nested shader, change a palette, delete,
+and restore. Browsing reads the retained assertion histories at each epoch;
+it does not replay writes or change the current namespace. The data adapter
+compiles all its services together, once, rather than compiling separate readers.
+It still incurs the cold Foil compilation described above.
+
+```sh
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --timeout 600 --gpu --forbid-readback --interactive time-machine-app
+```
+
+- Click a timeline entry, use the arrow keys, or scroll to travel through time.
+  Home selects the first revision; End or Escape returns to the present.
+- Click a child to inspect it; Backspace or **< UP** returns to its parent.
+  Tab selects a child and Enter opens it. PgUp/PgDn page through child rows.
+- The selected path survives revision changes. Future and deleted paths remain
+  listed so their absence can be inspected. Field markers show added (`+`),
+  removed (`-`), changed (`~`), and unchanged (`=`) values against the preceding
+  revision. Change detection compares pinned values, even when previews clip.
+
+This is a read-only browser of an isolated demo history, not a connection to a
+running Shrine world. It is bounded to six revisions, 40 direct children per
+path, and previews of the first three of up to 20 record slots. Native logical
+resize events are decoded before hit testing. The six 2x-resolution page buffers
+are rebuilt only when the path or child page/selection changes. Timeline motion
+uses absolute-time shader uniforms and bilinear GPU sampling, with no readback.
+`run-with` accepts a history provider `[versions readPage root ...]` for another
+history; the bundled provider confines reads to its demo subtree.
+
+Acceptance tests: `time-machine-data` verifies actual epoch reads, tombstones,
+restoration and historical directories; `time-machine-model` verifies path
+stability, field diffs, reversal and scaled input; `time-machine-gpu --gpu`
+compares frames at fixed absolute timestamps; `time-machine-app --gpu
+--forbid-readback` replays native navigation and verifies buffer reuse and cleanup.
