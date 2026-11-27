@@ -4,7 +4,7 @@ from pathlib import Path
 import re, sys
 root=Path(__file__).resolve().parents[1]
 inc=Path(sys.argv[1])
-ops=re.findall(r'NG_OP\("(\w+)"', (root/'include/ops.def').read_text())
+ops=re.findall(r'NG_OP\("(\w+)"', (root/'include/ops.def').read_text() + (root/'include/buffer_ops.def').read_text())
 assert len(ops)==len(set(ops))
 assert ops==re.findall(r'^\| `(\w+)` \|',(root/'TARGET_SPEC.md').read_text(),re.M)
 impl=(root/'src/bridge.cpp').read_text()+(root/'src/dispatch.inc').read_text()

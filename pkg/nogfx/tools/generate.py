@@ -68,8 +68,11 @@ ops=re.findall(r'^\| `(\w+)` \|',spec,re.M)
 assert len(ops)==len(set(ops))
 local=lambda n:n.startswith(('GfxDefault','Font')) or n in ('GfxGetBackend','GfxGetTextureFormatInfo','InputNoRange','TextAnalyze')
 oldops=re.findall(r'NG_OP\("(\w+)"', (root/'include/ops.def').read_text()) if (root/'include/ops.def').exists() else []
-assert ops[:len(oldops)]==oldops, 'opcode order is append-only'
-(root/'include/ops.def').write_text('/* Append-only: opcode indices are bytecode ABI. */\n'+''.join(f'NG_OP("{n}", {str(not local(n)).lower()})\n' for n in ops))
+lateops=re.findall(r'NG_OP\("(\w+)"', (root/'include/buffer_ops.def').read_text())
+assert ops[:len(oldops)+len(lateops)]==oldops+lateops, 'opcode order is append-only'
+# Original graphics entries precede TryRecv/TryTimed in the runtime ABI.
+# New entries belong in the later block, never before those existing primops.
+(root/'include/buffer_ops.def').write_text(''.join(f'NG_OP("{n}", {str(not local(n)).lower()})\n' for n in ops[len(oldops):]))
 print(len(structs),'structs;',len(ops),'operations')
 
 # Plain Wisp/PLAN wrappers need no Reaver macro prelude.

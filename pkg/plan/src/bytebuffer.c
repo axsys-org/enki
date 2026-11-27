@@ -1,0 +1,594 @@
+#include "internal.h"
+#include "plan/bytebuffer.h"
+#include "plan/nat.h"
+#include "plan/store.h"
+#include <gmp.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define BB_BAR_LIMIT ((size_t)16 << 20)
+static const char buffer_type;
+/* Lock order: buffer mutex, then graphics mutex. Graphics never calls back
+ * into buffers. No PLAN allocation occurs while this mutex is held. */
+static pthread_mutex_t buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
+typedef struct buffer buffer;
+typedef struct {
+  size_t limit, budget, used, refs;
+  buffer* first;
+} session;
+struct buffer {
+  session* owner;
+  buffer *next, *prev;
+  uint8_t* bytes;
+  size_t length, capacity;
+  bool closed;
+};
+
+static session* get_session(pl_thread* t) {
+  if (!t->buffer_session) {
+    session* s = calloc(1, sizeof(*s));
+    if (!s)
+      return NULL;
+    s->limit = (size_t)64 << 20;
+    s->budget = (size_t)256 << 20;
+    s->refs = 1;
+    t->buffer_session = s;
+  }
+  return t->buffer_session;
+}
+static void close_buffer(buffer* b) {
+  b->owner->used -= b->capacity;
+  free(b->bytes);
+  b->bytes = NULL;
+  b->length = b->capacity = 0;
+  b->closed = true;
+}
+static void drop_buffer(void* ptr) {
+  buffer* b = ptr;
+  pthread_mutex_lock(&buffer_mutex);
+  session* s = b->owner;
+  close_buffer(b);
+  if (b->prev)
+    b->prev->next = b->next;
+  else
+    s->first = b->next;
+  if (b->next)
+    b->next->prev = b->prev;
+  free(b);
+  if (!--s->refs)
+    free(s);
+  pthread_mutex_unlock(&buffer_mutex);
+}
+void pl_buffer_shutdown(pl_thread* t) {
+  pthread_mutex_lock(&buffer_mutex);
+  session* s = t->buffer_session;
+  if (s) {
+    for (buffer* b = s->first; b; b = b->next)
+      close_buffer(b);
+    if (!--s->refs)
+      free(s);
+    t->buffer_session = NULL;
+  }
+  pthread_mutex_unlock(&buffer_mutex);
+}
+bool pl_buffer_set_limits(pl_thread* t, size_t per_buffer, size_t per_session) {
+  pthread_mutex_lock(&buffer_mutex);
+  session* s = get_session(t);
+  bool ok = s && !s->first && per_buffer <= per_session;
+  if (ok) {
+    s->limit = per_buffer;
+    s->budget = per_session;
+  }
+  pthread_mutex_unlock(&buffer_mutex);
+  return ok;
+}
+static buffer* unwrap(pl_val v) {
+  v = pl_resolve(v);
+  void* p = pl_wormhole_data(v, &buffer_type);
+  buffer* b = NULL;
+  if (p && pl_wormhole_size(v) == sizeof(b))
+    memcpy(&b, p, sizeof(b));
+  return b;
+}
+static const char* check(pl_thread* t, buffer* b, bool closing) {
+  if (!b)
+    return "argument";
+  if (b->owner != t->buffer_session)
+    return "owner";
+  if (b->closed && !closing)
+    return "closed";
+  return NULL;
+}
+static bool range(size_t length, size_t off, size_t n) {
+  return off <= length && n <= length - off;
+}
+const char* pl_buffer_borrow(pl_thread* t, pl_val v, size_t off, size_t n,
+                             const uint8_t** bytes) {
+  pthread_mutex_lock(&buffer_mutex);
+  buffer* b = unwrap(v);
+  const char* err = t->rplan_no_resources ? "unavailable" : check(t, b, false);
+  if (!err && !range(b->length, off, n))
+    err = "bounds";
+  if (err)
+    pthread_mutex_unlock(&buffer_mutex);
+  else
+    *bytes = b->bytes ? b->bytes + off : NULL;
+  return err;
+}
+void pl_buffer_release(void) {
+  pthread_mutex_unlock(&buffer_mutex);
+}
+
+static bool row_size(pl_val v, size_t* n) {
+  v = pl_resolve(v);
+  if (v == 0) {
+    *n = 0;
+    return true;
+  }
+  if (pl_tag(v) != PL_TAG_APP || pl_app_head(pl_ptr(v)) != 0)
+    return false;
+  *n = pl_app_n(pl_ptr(v));
+  return true;
+}
+static bool record(pl_val v, size_t n) {
+  size_t k;
+  return row_size(v, &k) && k == n;
+}
+static pl_val at(pl_val v, size_t i) {
+  return pl_resolve(pl_app_args(pl_ptr(pl_resolve(v)))[i]);
+}
+static bool uint_value(pl_val v, uint64_t* out) {
+  v = pl_resolve(v);
+  if (!pl_is_nat(v) || pl_nat_bit_len(v) > 64)
+    return false;
+  *out = pl_nat_u64_clamp(v);
+  return true;
+}
+static bool size_value(pl_val v, size_t* out) {
+  uint64_t n;
+  if (!uint_value(v, &n) || n > SIZE_MAX)
+    return false;
+  *out = (size_t)n;
+  return true;
+}
+static bool named(pl_val v, const char* name) {
+  if (!pl_is_nat(v) || pl_nat_byte_len(v) != strlen(name))
+    return false;
+  for (size_t i = 0; name[i]; i++)
+    if (pl_nat_byte_at(v, i) != (uint8_t)name[i])
+      return false;
+  return true;
+}
+static bool bar_size(pl_val v, size_t* n) {
+  if (!pl_is_nat(v))
+    return false;
+  size_t k = pl_nat_byte_len(v);
+  if (!k || pl_nat_byte_at(v, k - 1) != 1)
+    return false;
+  *n = k - 1;
+  return true;
+}
+static void copy_bar(uint8_t* dst, pl_val v, size_t off, size_t n) {
+  /* Copy the natural's payload directly; no intermediate bar or wire vector. */
+  for (size_t i = 0; i < n; i++)
+    dst[i] = pl_nat_byte_at(v, off + i);
+}
+static const char* reserve(buffer* b, size_t n) {
+  session* s = b->owner;
+  if (n <= b->capacity)
+    return NULL;
+  if (n > s->limit || n - b->capacity > s->budget - s->used)
+    return "limit";
+  size_t cap = b->capacity ? b->capacity : 64;
+  while (cap < n && cap <= SIZE_MAX / 2)
+    cap *= 2;
+  if (cap < n || cap > s->limit || cap - b->capacity > s->budget - s->used)
+    cap = n;
+  uint8_t* p = realloc(b->bytes, cap);
+  if (!p)
+    return "allocation";
+  s->used += cap - b->capacity;
+  b->bytes = p;
+  b->capacity = cap;
+  return NULL;
+}
+static void put_uint(uint8_t* p, uint64_t value, size_t width) {
+  for (size_t i = 0; i < width; i++)
+    p[i] = (uint8_t)(value >> (8 * i));
+}
+
+/* Exact binary32 conversion using virtual shifts for comparisons, then one
+ * mpn division for the 24-bit significand. No host double / double rounding. */
+static uint64_t shifted_limb(pl_val v, size_t shift, size_t i) {
+  size_t word = shift / 64, bits = shift % 64;
+  if (i < word)
+    return 0;
+  uint64_t x = pl_nat_limb_at(v, i - word) << bits;
+  if (bits && i > word)
+    x |= pl_nat_limb_at(v, i - word - 1) >> (64 - bits);
+  return x;
+}
+static int shifted_cmp(pl_val a, size_t sa, pl_val b, size_t sb) {
+  size_t na = pl_nat_bit_len(a) + sa, nb = pl_nat_bit_len(b) + sb;
+  if (na != nb)
+    return na > nb ? 1 : -1;
+  for (size_t i = (na + 63) / 64; i--;) {
+    uint64_t x = shifted_limb(a, sa, i), y = shifted_limb(b, sb, i);
+    if (x != y)
+      return x > y ? 1 : -1;
+  }
+  return 0;
+}
+static const char* float_bits(session* s, pl_val value, uint32_t* out) {
+  if (!record(value, 3))
+    return "argument";
+  uint64_t sign;
+  pl_val a = at(value, 1), b = at(value, 2);
+  if (!uint_value(at(value, 0), &sign) || sign > 1 || !pl_is_nat(a) ||
+      !pl_is_nat(b) || pl_nat_is_zero(b))
+    return "argument";
+  if (pl_nat_is_zero(a)) {
+    *out = 0;
+    return NULL;
+  }
+  size_t na = pl_nat_bit_len(a), nb = pl_nat_bit_len(b);
+  if (na > nb && na - nb > 128)
+    return "float-overflow";
+  *out = (uint32_t)sign << 31;
+  if (nb > na && nb - na > 150)
+    return NULL;
+  int e = na >= nb ? (int)(na - nb) : -(int)(nb - na);
+  if (shifted_cmp(a, e < 0 ? (size_t)-e : 0, b, e > 0 ? (size_t)e : 0) < 0)
+    --e;
+  if (e > 127)
+    return "float-overflow";
+  if (e < -150)
+    return NULL;
+  int shift = e < -126 ? 149 : 23 - e;
+  size_t sa = shift > 0 ? (size_t)shift : 0,
+         sb = shift < 0 ? (size_t)-shift : 0;
+  size_t an = (na + sa + 63) / 64, bn = (nb + sb + 63) / 64;
+  /* Reserve four arrays with room for normalization and twice-remainder. */
+  size_t limbs = an > bn ? an + 2 : bn + 2;
+  if (limbs > BB_BAR_LIMIT / (4 * sizeof(mp_limb_t)))
+    return "limit";
+  size_t bytes = limbs * 4 * sizeof(mp_limb_t);
+  if (bytes > s->budget - s->used)
+    return "limit";
+  mp_limb_t* mem = calloc(1, bytes);
+  if (!mem)
+    return "allocation";
+  mp_limb_t *ap = mem, *bp = mem + limbs, *q = mem + 2 * limbs,
+            *r = mem + 3 * limbs;
+  for (size_t i = 0; i < an; i++)
+    ap[i] = (mp_limb_t)shifted_limb(a, sa, i);
+  for (size_t i = 0; i < bn; i++)
+    bp[i] = (mp_limb_t)shifted_limb(b, sb, i);
+  if (an >= bn)
+    mpn_tdiv_qr(q, r, 0, ap, (mp_size_t)an, bp, (mp_size_t)bn);
+  else
+    memcpy(r, ap, an * sizeof(*r));
+  mp_limb_t carry = mpn_lshift(r, r, (mp_size_t)bn, 1);
+  int cmp = carry ? 1 : mpn_cmp(r, bp, (mp_size_t)bn);
+  uint32_t m = (uint32_t)q[0] + (uint32_t)(cmp > 0 || (cmp == 0 && (q[0] & 1)));
+  free(mem);
+  if (e < -126)
+    *out |= m;
+  else {
+    if (m == (1u << 24)) {
+      m >>= 1;
+      ++e;
+    }
+    if (e > 127)
+      return "float-overflow";
+    *out |= ((uint32_t)(e + 127) << 23) | (m - (1u << 23));
+  }
+  return NULL;
+}
+
+static const char* pack(buffer* b, pl_val d) {
+  size_t off, stride, nf, nr;
+  if (!record(d, 4) || !size_value(at(d, 0), &off) ||
+      !size_value(at(d, 1), &stride) || !stride || !row_size(at(d, 2), &nf) ||
+      !nf || !row_size(at(d, 3), &nr))
+    return "argument";
+  if (nf > 64 || nr > 65536)
+    return "limit";
+  if (off > b->length || nr > (b->length - off) / stride)
+    return "bounds";
+  size_t offsets[64], widths[64], record_bytes = 0;
+  bool floats[64];
+  for (size_t j = 0; j < nf; j++) {
+    pl_val f = at(at(d, 2), j);
+    if (!record(f, 2) || !size_value(at(f, 0), &offsets[j]))
+      return "argument";
+    pl_val type = at(f, 1);
+    floats[j] = named(type, "f32le");
+    widths[j] = named(type, "u8")                   ? 1
+                : named(type, "u16le")              ? 2
+                : named(type, "u32le") || floats[j] ? 4
+                : named(type, "u64le")              ? 8
+                                                    : 0;
+    if (!widths[j])
+      return "argument";
+    if (!range(stride, offsets[j], widths[j]))
+      return "bounds";
+    for (size_t k = 0; k < j; k++)
+      if (offsets[j] < offsets[k] + widths[k] &&
+          offsets[k] < offsets[j] + widths[j])
+        return "argument";
+    record_bytes += widths[j];
+  }
+  size_t bytes = nr * record_bytes;
+  session* s = b->owner;
+  if (bytes > BB_BAR_LIMIT || bytes > s->budget - s->used)
+    return "limit";
+  uint8_t* scratch = bytes ? malloc(bytes) : NULL;
+  if (bytes && !scratch)
+    return "allocation";
+  s->used += bytes;
+  const char* err = NULL;
+  size_t cursor = 0;
+  for (size_t i = 0; i < nr && !err; i++) {
+    pl_val values = at(at(d, 3), i);
+    if (!record(values, nf)) {
+      err = "argument";
+      break;
+    }
+    for (size_t j = 0; j < nf; j++) {
+      uint64_t v = 0;
+      if (floats[j]) {
+        uint32_t f = 0;
+        err = float_bits(s, at(values, j), &f);
+        v = f;
+      } else if (!uint_value(at(values, j), &v) ||
+                 (widths[j] < 8 && v >= (UINT64_C(1) << (widths[j] * 8))))
+        err = "argument";
+      if (err)
+        break;
+      put_uint(scratch + cursor, v, widths[j]);
+      cursor += widths[j];
+    }
+  }
+  if (!err) {
+    cursor = 0;
+    for (size_t i = 0; i < nr; i++)
+      for (size_t j = 0; j < nf; j++) {
+        memcpy(b->bytes + off + i * stride + offsets[j], scratch + cursor,
+               widths[j]);
+        cursor += widths[j];
+      }
+  }
+  s->used -= bytes;
+  free(scratch);
+  return err;
+}
+
+/* Reply construction is outside the native lock and roots each allocation. */
+static pl_val row_from(pl_thread* t, size_t base) {
+  size_t n = t->vsp - base;
+  pl_gc_reserve(t, PL_APP_CELLS(n));
+  pl_val v = pl_mk_app_from(t, 0, (uint32_t)n, t->vstack + base);
+  t->vsp = base;
+  return v;
+}
+static pl_val cord(pl_thread* t, const char* s) {
+  return pl_nat_from_bytes(t, (const uint8_t*)s, strlen(s));
+}
+pl_val pl_buffer_failure(pl_thread* t, const char* code) {
+  size_t base = t->vsp;
+  pl_vpush(t, 1);
+  pl_vpush(t, cord(t, "buffer"));
+  pl_vpush(t, cord(t, code));
+  uint8_t msg[80];
+  size_t n = strlen(code);
+  memcpy(msg, code, n);
+  msg[n] = 1;
+  pl_vpush(t, pl_nat_from_bytes(t, msg, n + 1));
+  pl_vpush(t, row_from(t, base + 1));
+  pl_vpush(t, 0);
+  return row_from(t, base);
+}
+
+pl_val pl_buffer_call(pl_thread* t, const char* name, pl_val h, pl_val d) {
+  size_t base = t->vsp;
+  pl_vpush(t, h);
+  pl_vpush(t, d);
+  buffer *b = NULL, *created = NULL;
+  uint8_t* snapshot = NULL;
+  size_t snap_len = 0, numbers_n = 0;
+  uint64_t numbers[2] = {0};
+  const char* err = NULL;
+  pthread_mutex_lock(&buffer_mutex);
+  size_t nh = 0, off = 0, count = 0, width = 0, source = 0;
+  uint64_t value = 0;
+  bool create = !strcmp(name, "BufferCreate"),
+       from = !strcmp(name, "BufferFromBar");
+#define REQUIRE(cond, code)                                                    \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      err = code;                                                              \
+      goto done;                                                               \
+    }                                                                          \
+  } while (0)
+  REQUIRE(!t->rplan_no_resources, "unavailable");
+  REQUIRE(row_size(h, &nh), "argument");
+  if (create || from) {
+    REQUIRE(nh == 0 && record(d, 1), "argument");
+    REQUIRE(from ? bar_size(at(d, 0), &count) : size_value(at(d, 0), &count),
+            "argument");
+    REQUIRE(!from || count <= BB_BAR_LIMIT, "limit");
+    session* s = get_session(t);
+    REQUIRE(s, "allocation");
+    created = calloc(1, sizeof(*created));
+    REQUIRE(created, "allocation");
+    created->owner = s;
+    err = reserve(created, count);
+    if (err) {
+      free(created);
+      created = NULL;
+      goto done;
+    }
+    created->length = count;
+    if (count) {
+      if (from)
+        copy_bar(created->bytes, at(d, 0), 0, count);
+      else
+        memset(created->bytes, 0, count);
+    }
+    created->next = s->first;
+    if (s->first)
+      s->first->prev = created;
+    s->first = created;
+    ++s->refs;
+    goto done;
+  }
+  REQUIRE(nh == (!strcmp(name, "BufferCopy") ? 2u : 1u), "argument");
+  b = unwrap(at(h, 0));
+  err = check(t, b, !strcmp(name, "BufferClose"));
+  if (err)
+    goto done;
+  if (!strcmp(name, "BufferInfo")) {
+    REQUIRE(record(d, 0), "argument");
+    numbers[0] = b->length;
+    numbers[1] = b->capacity;
+    numbers_n = 2;
+  } else if (!strcmp(name, "BufferClose") || !strcmp(name, "BufferClear")) {
+    REQUIRE(record(d, 0), "argument");
+    if (!strcmp(name, "BufferClose"))
+      close_buffer(b);
+    else
+      b->length = 0;
+  } else if (!strcmp(name, "BufferResize") || !strcmp(name, "BufferReserve")) {
+    REQUIRE(record(d, 1) && size_value(at(d, 0), &count), "argument");
+    err = reserve(b, count);
+    if (!err && !strcmp(name, "BufferResize")) {
+      if (count > b->length)
+        memset(b->bytes + b->length, 0, count - b->length);
+      b->length = count;
+    }
+  } else if (!strcmp(name, "BufferPack"))
+    err = pack(b, d);
+  else if (!strcmp(name, "BufferFill")) {
+    REQUIRE(record(d, 3) && size_value(at(d, 0), &off) &&
+                size_value(at(d, 1), &count) && uint_value(at(d, 2), &value) &&
+                value <= 255,
+            "argument");
+    REQUIRE(range(b->length, off, count), "bounds");
+    if (count)
+      memset(b->bytes + off, (int)value, count);
+  } else if (!strcmp(name, "BufferWriteBar")) {
+    size_t len;
+    REQUIRE(record(d, 4) && size_value(at(d, 0), &off) &&
+                bar_size(at(d, 1), &len) && size_value(at(d, 2), &source) &&
+                size_value(at(d, 3), &count),
+            "argument");
+    REQUIRE(len <= BB_BAR_LIMIT, "limit");
+    REQUIRE(range(b->length, off, count) && range(len, source, count),
+            "bounds");
+    if (count)
+      copy_bar(b->bytes + off, at(d, 1), source, count);
+  } else if (!strcmp(name, "BufferCopy")) {
+    buffer* dst = unwrap(at(h, 1));
+    err = check(t, dst, false);
+    if (err)
+      goto done;
+    REQUIRE(record(d, 3) && size_value(at(d, 0), &source) &&
+                size_value(at(d, 1), &off) && size_value(at(d, 2), &count),
+            "argument");
+    REQUIRE(range(b->length, source, count) && range(dst->length, off, count),
+            "bounds");
+    if (count)
+      memmove(dst->bytes + off, b->bytes + source, count);
+  } else if (!strcmp(name, "BufferReadBar")) {
+    REQUIRE(record(d, 2) && size_value(at(d, 0), &off) &&
+                size_value(at(d, 1), &count),
+            "argument");
+    REQUIRE(range(b->length, off, count), "bounds");
+    REQUIRE(count <= BB_BAR_LIMIT &&
+                count + 1 <= b->owner->budget - b->owner->used,
+            "limit");
+    snapshot = malloc(count + 1);
+    REQUIRE(snapshot, "allocation");
+    if (count)
+      memcpy(snapshot, b->bytes + off, count);
+    snapshot[count] = 1;
+    snap_len = count + 1;
+    b->owner->used += snap_len;
+  } else if (!strcmp(name, "BufferReadUint") ||
+             !strcmp(name, "BufferWriteUint")) {
+    bool write = !strcmp(name, "BufferWriteUint");
+    REQUIRE(record(d, write ? 3 : 2) && size_value(at(d, 0), &off) &&
+                size_value(at(d, 1), &width) &&
+                (width == 1 || width == 2 || width == 4 || width == 8),
+            "argument");
+    REQUIRE(range(b->length, off, width), "bounds");
+    if (write) {
+      REQUIRE(uint_value(at(d, 2), &value) &&
+                  (width == 8 || value < (UINT64_C(1) << (width * 8))),
+              "argument");
+      put_uint(b->bytes + off, value, width);
+    } else {
+      for (size_t i = 0; i < width; i++)
+        numbers[0] |= (uint64_t)b->bytes[off + i] << (8 * i);
+      numbers_n = 1;
+    }
+  } else
+    err = "argument";
+done:
+  /* Only the live input resource is charged here, never an unrooted alias. */
+  if (b && b->owner == t->buffer_session)
+    pl_store_gc_charge(pl_heap_store(t->heap), at(h, 0), b->capacity);
+  pthread_mutex_unlock(&buffer_mutex);
+  if (err) {
+    t->vsp = base;
+    return pl_buffer_failure(t, err);
+  }
+  pl_vpush(t, 0);
+  if (snapshot) {
+    pl_vpush(t, pl_nat_from_bytes(t, snapshot, snap_len));
+    free(snapshot);
+    pthread_mutex_lock(&buffer_mutex);
+    b->owner->used -= snap_len;
+    pthread_mutex_unlock(&buffer_mutex);
+  } else if (numbers_n) {
+    for (size_t i = 0; i < numbers_n; i++) {
+      uint8_t raw[8];
+      put_uint(raw, numbers[i], 8);
+      pl_vpush(t, pl_nat_from_bytes(t, raw, 8));
+    }
+    if (numbers_n == 2)
+      pl_vpush(t, row_from(t, base + 3));
+  } else
+    pl_vpush(t, 0);
+  if (created) {
+    pl_val resource = pl_mk_resource(t, &buffer_type, &created, sizeof(created),
+                                     drop_buffer, created);
+    pl_vpush(t, resource);
+    pl_store_gc_charge(pl_heap_store(t->heap), resource, created->capacity);
+    pl_vpush(t, row_from(t, base + 4));
+  } else
+    pl_vpush(t, 0);
+  pl_val result = row_from(t, base + 2);
+  t->vsp = base;
+  return result;
+#undef REQUIRE
+}
+
+pl_val pl_op83_buffer(pl_thread* t, size_t ab) {
+  pl_val v = t->vstack[ab - 1];
+  const char* name = NULL;
+  if (pl_is_nat63(v) && v < pl_nops && pl_ops[v].body == pl_op83_buffer)
+    name = pl_ops[v].name_c;
+  else {
+#define BB_OP(n)                                                               \
+  if (named(v, n))                                                             \
+    name = n;
+#include "plan/bytebuffer_ops.def"
+#undef BB_OP
+  }
+  if (!name)
+    return pl_buffer_failure(t, "argument");
+  return pl_buffer_call(t, name, t->vstack[ab], t->vstack[ab + 1]);
+}

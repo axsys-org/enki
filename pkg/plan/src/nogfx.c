@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "plan/nogfx.h"
+#include "plan/bytebuffer.h"
 #include "plan/nat.h"
 #include "plan/rplan.h"
 #include "plan/store.h"
@@ -139,7 +140,33 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
     return true;
   }
   ng_handle* native[256];
+  bool buffer_upload = strcmp(name, "GfxUploadBuffer") == 0 ||
+                       strcmp(name, "GfxUploadBufferRelocated") == 0;
+  size_t source_offset = 0, source_count = 0;
+  if (buffer_upload) {
+    pl_val d = pl_resolve(data);
+    size_t fields = strcmp(name, "GfxUploadBufferRelocated") == 0 ? 4 : 3;
+    if (n < 2 || pl_tag(d) != PL_TAG_APP || pl_app_head(pl_ptr(d)) != 0 ||
+        pl_app_n(pl_ptr(d)) != fields) {
+      *result = pl_buffer_failure(t, "argument");
+      return true;
+    }
+    pl_val off = pl_resolve(pl_app_args(pl_ptr(d))[1]);
+    pl_val len = pl_resolve(pl_app_args(pl_ptr(d))[2]);
+    if (!pl_is_nat(off) || !pl_is_nat(len) ||
+        pl_nat_bit_len(off) > sizeof(size_t) * 8 ||
+        pl_nat_bit_len(len) > sizeof(size_t) * 8) {
+      *result = pl_buffer_failure(t, "argument");
+      return true;
+    }
+    source_offset = (size_t)pl_nat_u64_clamp(off);
+    source_count = (size_t)pl_nat_u64_clamp(len);
+  }
   for (size_t i = 0; i < n; i++) {
+    if (buffer_upload && i == 1) {
+      native[i] = NULL;
+      continue;
+    }
     pl_val v = pl_resolve(pl_app_args(p)[i]);
     if (!pl_is_nogfx_handle(v)) {
       *result = failure(t, "expected Nogfx wormhole");
@@ -167,8 +194,24 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
   static atomic_uint_fast64_t next_session = 1;
   if (!t->nogfx_session)
     t->nogfx_session = atomic_fetch_add(&next_session, 1);
-  ng_reply* reply = ng_call(name, native, n, bytes.data, bytes.n,
-                            (uintptr_t)t->nogfx_session);
+  ng_reply* reply;
+  if (buffer_upload) {
+    const uint8_t* source;
+    const char* error =
+        pl_buffer_borrow(t, pl_app_args(pl_ptr(t->vstack[base]))[1],
+                         source_offset, source_count, &source);
+    if (error) {
+      free(bytes.data);
+      t->vsp = base;
+      *result = pl_buffer_failure(t, error);
+      return true;
+    }
+    reply = ng_call_buffer(name, native, n, bytes.data, bytes.n,
+                           (uintptr_t)t->nogfx_session, source, source_count);
+    pl_buffer_release();
+  } else
+    reply = ng_call(name, native, n, bytes.data, bytes.n,
+                    (uintptr_t)t->nogfx_session);
   free(bytes.data);
   if (ng_reply_pending(reply)) {
     ng_reply_free(reply);
@@ -176,6 +219,8 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
     return false;
   }
   for (size_t i = 0; i < n; i++) {
+    if (buffer_upload && i == 1)
+      continue;
     pl_val v = pl_resolve(pl_app_args(pl_ptr(t->vstack[base]))[i]);
     pl_store_gc_charge(pl_heap_store(t->heap), v, ng_handle_charge(native[i]));
   }
@@ -220,6 +265,7 @@ bool pl_nogfx_name(pl_val name, char out[80]) {
   if (strcmp(out, n) == 0)                                                     \
     return true;
 #include "../../nogfx/include/ops.def"
+#include "../../nogfx/include/buffer_ops.def"
 #undef NG_OP
   return false;
 }

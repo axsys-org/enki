@@ -1,0 +1,2 @@
+NG_OP("GfxUploadBuffer", true)
+NG_OP("GfxUploadBufferRelocated", true)

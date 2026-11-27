@@ -275,6 +275,9 @@ struct Ctx {
   size_t allocated = 0;
   V result;
   bool pending = false;
+  bool buffer_upload = false;
+  const uint8_t* buffer_bytes = nullptr;
+  size_t buffer_size = 0;
   bool releasing = false;
   uintptr_t session;
   P handle(size_t i, const char* kind = nullptr) {
@@ -921,6 +924,55 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     c.args(d, 0, 1);
     auto p = range(c, 0);
     c.result = row({num(p->offset), num(p->size), num(p->memory)});
+  } else if (op == "GfxUploadBuffer" || op == "GfxUploadBufferRelocated") {
+    bool reloc = op == "GfxUploadBufferRelocated";
+    record(d, reloc ? 4 : 3, 0);
+    require(c.buffer_upload && c.h.size() >= 2 && (reloc || c.h.size() == 2),
+            "buffer upload handles");
+    auto p = c.handle(0, "CpuGpuRange"), heap = heap_of(p);
+    require(!recorded(heap),
+            "CPU access conflicts with recorded or in-flight GPU work");
+    size_t off = get<size_t>(c, at(d, 0)), n = get<size_t>(c, at(d, 2));
+    require(n == c.buffer_size && off <= p->size && n <= p->size - off,
+            "CPU range bounds");
+    struct Patch {
+      size_t offset;
+      void* address;
+    };
+    std::vector<Patch> patches;
+    std::vector<P> refs;
+    if (reloc) {
+      length(at(d, 3));
+      for (auto& r : at(d, 3).a) {
+        record(r, 2, 0);
+        size_t pos = get<size_t>(c, at(r, 0));
+        auto q = c.handle(get<size_t>(c, at(r, 1)), "GpuRange");
+        same_device(p, q);
+        require(pos % alignof(void*) == 0 && pos <= n &&
+                    sizeof(void*) <= n - pos &&
+                    (p->offset + off + pos) % alignof(void*) == 0,
+                "relocation bounds/alignment");
+        patches.push_back({pos, gpurange(q).gpu});
+        if (heap_of(q) != heap) {
+          require(!uses(q, heap), "cyclic cross-heap relocation");
+          refs.push_back(q);
+        }
+      }
+    }
+    std::sort(patches.begin(), patches.end(),
+              [](auto& a, auto& b) { return a.offset < b.offset; });
+    for (size_t i = 1; i < patches.size(); i++)
+      require(patches[i].offset - patches[i - 1].offset >= sizeof(void*),
+              "overlapping relocations");
+    // All validation and fallible bookkeeping allocations precede mutation.
+    heap->deps.reserve(heap->deps.size() + refs.size());
+    auto dest = heap->gpu.range.cpu + p->offset + off;
+    if (n)
+      memcpy(dest, c.buffer_bytes, n);
+    for (auto& patch : patches)
+      memcpy(dest + patch.offset, &patch.address, sizeof(void*));
+    for (auto& q : refs)
+      depend(heap, q);
   } else if (op == "GfxUpload" || op == "GfxUploadRelocated" ||
              op == "GfxReadback") {
     bool reloc = op == "GfxUploadRelocated", read = op == "GfxReadback";
@@ -1159,15 +1211,22 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
   return c.result;
 }
 } // namespace
-extern "C" ng_reply* ng_call(const char* name, ng_handle* const* handles,
-                             size_t count, const uint8_t* data, size_t size,
-                             uintptr_t session) {
+static ng_reply* call_impl(const char* name, ng_handle* const* handles,
+                           size_t count, const uint8_t* data, size_t size,
+                           uintptr_t session, bool buffer_upload,
+                           const uint8_t* buffer_bytes, size_t buffer_size) {
   auto reply = new ng_reply;
   std::lock_guard lock(mutex);
   try {
     require(count <= 256 && size <= limit, "request limit");
     Ctx c;
     c.session = session;
+    c.buffer_upload = buffer_upload;
+    c.buffer_bytes = buffer_bytes;
+    c.buffer_size = buffer_size;
+    require(!buffer_upload || !strcmp(name, "GfxUploadBuffer") ||
+                !strcmp(name, "GfxUploadBufferRelocated"),
+            "invalid buffer operation");
     c.releasing = strstr(name, "Destroy") || strstr(name, "Close") ||
                   strstr(name, "Release");
     calling_session = session;
@@ -1177,12 +1236,17 @@ extern "C" ng_reply* ng_call(const char* name, ng_handle* const* handles,
     bool local = false;
 #define NG_OP(op, ui) if (strcmp(name, op) == 0) local = !(ui);
 #include "../include/ops.def"
+#include "../include/buffer_ops.def"
 #undef NG_OP
     if (!local) {
       require(main_thread(), "graphics/input must run on the UI owner");
       retire();
     }
     for (size_t i = 0; i < count; i++) {
+      if (buffer_upload && i == 1) {
+        c.h.push_back({});
+        continue;
+      }
       require(handles[i] && handles[i]->h && handles[i]->h->p,
               "closed resource");
       c.h.push_back(handles[i]->h->p);
@@ -1195,7 +1259,7 @@ extern "C" ng_reply* ng_call(const char* name, ng_handle* const* handles,
     V result = dispatch(c, name, d);
     nogfx_set_error_callback(nullptr);
     for (size_t i = 0; i < count; i++)
-      if (handles[i]->h->p && handles[i]->h->p->closed) {
+      if (handles[i] && handles[i]->h->p && handles[i]->h->p->closed) {
         garbage.push_back(handles[i]->h->p);
         handles[i]->h->p.reset();
       }
@@ -1219,6 +1283,19 @@ extern "C" ng_reply* ng_call(const char* name, ng_handle* const* handles,
   }
   nogfx_set_error_callback(nullptr);
   return reply;
+}
+extern "C" ng_reply* ng_call(const char* name, ng_handle* const* handles,
+                             size_t count, const uint8_t* data, size_t size,
+                             uintptr_t session) {
+  return call_impl(name, handles, count, data, size, session, false, nullptr,
+                   0);
+}
+extern "C" ng_reply* ng_call_buffer(const char* name, ng_handle* const* handles,
+                                    size_t count, const uint8_t* data,
+                                    size_t size, uintptr_t session,
+                                    const uint8_t* bytes, size_t byte_count) {
+  return call_impl(name, handles, count, data, size, session, true, bytes,
+                   byte_count);
 }
 extern "C" void ng_reply_free(ng_reply* r) {
   delete r;

@@ -1,3 +1,4 @@
+#include "plan/bytebuffer.h"
 #include "plan/heap.h"
 
 #include <inttypes.h>
@@ -742,6 +743,7 @@ void pl_thread_free(pl_thread* t) {
   if (t == NULL)
     return;
   pl_nogfx_shutdown(t);
+  pl_buffer_shutdown(t);
   pl_profile_thread_free(t);
 #ifdef PL_CACHE_STATS
   pl_cache_stats_merge(&t->cache_stats);

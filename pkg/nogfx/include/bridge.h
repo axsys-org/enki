@@ -11,6 +11,12 @@ typedef struct ng_reply ng_reply;
 /* Nat/row wire format shared with the PLAN adapter. No PLAN pointers cross. */
 ng_reply* ng_call(const char* name, ng_handle* const* handles, size_t count,
                   const uint8_t* data, size_t size, uintptr_t session);
+/* Upload-only entry point. Handle slot 1 is NULL, reserved for the separately
+ * validated ByteBuffer. The caller retains/locks bytes until this returns. */
+ng_reply* ng_call_buffer(const char* name, ng_handle* const* handles,
+                         size_t count, const uint8_t* data, size_t size,
+                         uintptr_t session, const uint8_t* bytes,
+                         size_t byte_count);
 void ng_reply_free(ng_reply* reply);
 bool ng_reply_pending(const ng_reply* reply);
 unsigned ng_reply_status(const ng_reply* reply);

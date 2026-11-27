@@ -1320,6 +1320,14 @@ const pl_opdesc pl_ops[] = {
      * Recv's [message,caps] shape, or the empty row when no mail is queued. */
     OP83C("TryRecv", 1, 0b1, 0, pl_op82_recv),
     OP83_LOCAL("TryTimed", 3, 0b001, op_try_timed),
+#define BB_OP(name)                                                            \
+  {83, 0, name, 2, 0, 0b10, 0, 0b1, true, false, pl_op83_buffer},
+#include "plan/bytebuffer_ops.def"
+#undef BB_OP
+#define NG_OP(name, coord)                                                     \
+  {83, 0, name, 2, 0, 0b10, 0, 0b1, true, coord, pl_op83_nogfx},
+#include "../../nogfx/include/buffer_ops.def"
+#undef NG_OP
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
@@ -1366,12 +1374,10 @@ static const uint16_t pl_op82_argc3[] = {120, 123};
 
 static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,
                                          136, 142, 144, 147, 148, 149,
-                                         150, 151, 157, 158, 159, 160,
-                                         sizeof(pl_ops) / sizeof(pl_ops[0]) - 2};
+                                         150, 151, 157, 158, 159, 160};
 static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140,
                                          143, 152, 154, 163, 164};
-static const uint16_t pl_op83_argc3[] = {138, 161, 162,
-                                         sizeof(pl_ops) / sizeof(pl_ops[0]) - 1};
+static const uint16_t pl_op83_argc3[] = {138, 161, 162};
 static const uint16_t pl_op83_argc4[] = {131, 153, 155, 156};
 
 static pl_opbucket pl_op_lookup_bucket(uint64_t opset, uint32_t argc) {
@@ -1463,18 +1469,6 @@ static bool nat_name_eq(pl_val v, const char* s) {
   return true;
 }
 
-enum {
-  PL_NOGFX_OP_COUNT = 0
-#define NG_OP(name, coord) +1
-#include "../../nogfx/include/ops.def"
-#undef NG_OP
-  ,
-  PL_MESA_OP_COUNT = 0
-#define MESA_OP(name) +1
-#include "../../mesa/include/ops.def"
-#undef MESA_OP
-};
-
 int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
   pl_opbucket b = pl_op_lookup_bucket(opset, argc);
   for (size_t j = 0; j < b.n; j++) {
@@ -1486,11 +1480,11 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
                           : (pl_is_nat63(name) && d->name == name))
       return (int)i;
   }
-  if (opset == 83 && argc == 2) {
-    for (size_t i = pl_nops - 2 - PL_MESA_OP_COUNT - PL_NOGFX_OP_COUNT;
-         i < pl_nops - 2;
-         i++)
-      if (nat_name_eq(name, pl_ops[i].name_c))
+  /* Appended families start at the stable end of the original core table.
+   * Match arity as well as name; appending must not move TryRecv/TryTimed. */
+  if (opset == 83) {
+    for (size_t i = 159; i < pl_nops; i++)
+      if (pl_ops[i].argc == argc && nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;
   }
   return -1;

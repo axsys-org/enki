@@ -155,3 +155,5 @@
 (#bind InputNow (#pin (#law "InputNow" (InputNow handles data) (NogfxOps ("InputNow" handles data)))))
 (#bind InputWait (#pin (#law "InputWait" (InputWait handles data) (NogfxOps ("InputWait" handles data)))))
 (#bind TextAnalyze (#pin (#law "TextAnalyze" (TextAnalyze handles data) (NogfxOps ("TextAnalyze" handles data)))))
+(#bind GfxUploadBuffer (#pin (#law "GfxUploadBuffer" (GfxUploadBuffer handles data) (NogfxOps ("GfxUploadBuffer" handles data)))))
+(#bind GfxUploadBufferRelocated (#pin (#law "GfxUploadBufferRelocated" (GfxUploadBufferRelocated handles data) (NogfxOps ("GfxUploadBufferRelocated" handles data)))))

@@ -1,6 +1,7 @@
 #include "test.h"
 #include "test_plan.h"
 #include "plan/nogfx.h"
+#include "plan/bytebuffer.h"
 #include "enki/actor.h"
 #include "../../pkg/plan/src/internal.h"
 #include <stdarg.h>
@@ -39,7 +40,10 @@ static size_t call_impl(test_rt* rt, const char* name, pl_val h, pl_val d) {
   size_t base = t->vsp;
   pl_vpush(t, h);
   pl_vpush(t, d);
-  pl_val result = pl_nogfx_call(t, name, t->vstack[base], t->vstack[base + 1]);
+  pl_val result =
+      strncmp(name, "Buffer", 6) == 0
+          ? pl_buffer_call(t, name, t->vstack[base], t->vstack[base + 1])
+          : pl_nogfx_call(t, name, t->vstack[base], t->vstack[base + 1]);
   t->vsp = base;
   pl_vpush(t, result);
   return base;
@@ -101,6 +105,7 @@ TEST(nogfx, catalog_lookup_preserves_mesa) {
     t->vsp = 0;                                                                \
   }
 #include "../../pkg/nogfx/include/ops.def"
+#include "../../pkg/nogfx/include/buffer_ops.def"
 #undef NG_OP
 #define MESA_OP(name)                                                          \
   {                                                                            \
@@ -295,6 +300,71 @@ TEST(nogfx, shape_and_export_font_result) {
   ASSERT_EQ(field(t->vstack[invalid], 0), 1);
   cleanup(&rt);
 }
+#define BR(t, ...)                                                             \
+  test_app(t, 0, sizeof((pl_val[]){__VA_ARGS__}) / sizeof(pl_val),             \
+           (pl_val[]){__VA_ARGS__})
+TEST(nogfx, buffer_uploads_relocations_and_atomic_failure) {
+  if (!getenv("ENKI_TEST_GPU"))
+    SKIP_TEST("set ENKI_TEST_GPU=1");
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  size_t opt = t->vsp;
+  pl_vpush(t, BR(t, 0));
+  size_t dev = call(&rt, "GfxCreateDevice", 0, BR(t, t->vstack[opt]));
+  size_t heap =
+      call(&rt, "GfxCreateGpuHeap", BR(t, handle(&rt, dev)), BR(t, 4096, 0));
+  size_t cpu = call(&rt, "GfxGpuHeapCpuRange", BR(t, handle(&rt, heap)), 0);
+  size_t gpu = call(&rt, "GfxGpuHeapRange", BR(t, handle(&rt, heap)), 0);
+  size_t b = call(&rt, "BufferCreate", 0, BR(t, 64));
+  ok(&rt, call(&rt, "BufferFill", BR(t, handle(&rt, b)), BR(t, 0, 64, 85)));
+  ok(&rt, call(&rt, "GfxUploadBuffer", BR(t, handle(&rt, cpu), handle(&rt, b)),
+               BR(t, 0, 8, 32)));
+  size_t plain =
+      call(&rt, "GfxReadback", BR(t, handle(&rt, cpu)), BR(t, 0, 32));
+  ok(&rt, plain);
+  for (size_t i = 0; i < 32; i++)
+    ASSERT_EQ(pl_nat_byte_at(out(&rt, plain), i), 85);
+  size_t patch = t->vsp;
+  pl_vpush(t, BR(t, 0, 2));
+  size_t patches = t->vsp;
+  pl_vpush(t, BR(t, t->vstack[patch]));
+  ok(&rt, call(&rt, "GfxUploadBufferRelocated",
+               BR(t, handle(&rt, cpu), handle(&rt, b), handle(&rt, gpu)),
+               BR(t, 0, 8, 32, t->vstack[patches])));
+  size_t relocated =
+      call(&rt, "GfxReadback", BR(t, handle(&rt, cpu)), BR(t, 0, 32));
+  ok(&rt, relocated);
+  ASSERT_FALSE(pl_nat_eq(out(&rt, plain), out(&rt, relocated)));
+  size_t source =
+      call(&rt, "BufferReadBar", BR(t, handle(&rt, b)), BR(t, 8, 32));
+  ASSERT(pl_nat_eq(out(&rt, source), out(&rt, plain)));
+  size_t bad = t->vsp;
+  pl_vpush(t, BR(t, 32, 2));
+  size_t bads = t->vsp;
+  pl_vpush(t, BR(t, t->vstack[patch], t->vstack[bad]));
+  size_t failed =
+      call(&rt, "GfxUploadBufferRelocated",
+           BR(t, handle(&rt, cpu), handle(&rt, b), handle(&rt, gpu)),
+           BR(t, 0, 8, 32, t->vstack[bads]));
+  ASSERT_EQ(field(t->vstack[failed], 0), 1);
+  size_t unchanged =
+      call(&rt, "GfxReadback", BR(t, handle(&rt, cpu)), BR(t, 0, 32));
+  ASSERT(pl_nat_eq(out(&rt, unchanged), out(&rt, relocated)));
+  size_t duplicate = t->vsp;
+  pl_vpush(t, BR(t, t->vstack[patch], t->vstack[patch]));
+  failed = call(&rt, "GfxUploadBufferRelocated",
+                BR(t, handle(&rt, cpu), handle(&rt, b), handle(&rt, gpu)),
+                BR(t, 0, 8, 32, t->vstack[duplicate]));
+  ASSERT_EQ(field(t->vstack[failed], 0), 1);
+  failed = call(&rt, "GfxUploadBuffer",
+                BR(t, handle(&rt, cpu), handle(&rt, gpu)), BR(t, 0, 0, 32));
+  ASSERT_EQ(field(t->vstack[failed], 0), 1);
+  ok(&rt, call(&rt, "BufferClose", BR(t, handle(&rt, b)), 0));
+  unchanged = call(&rt, "GfxReadback", BR(t, handle(&rt, cpu)), BR(t, 0, 32));
+  ASSERT(pl_nat_eq(out(&rt, unchanged), out(&rt, relocated)));
+  cleanup(&rt);
+}
+#undef BR
 TEST(nogfx, gpu_copy_submission_and_lifetime) {
   if (!getenv("ENKI_TEST_GPU"))
     SKIP_TEST("set ENKI_TEST_GPU=1 for hardware integration");

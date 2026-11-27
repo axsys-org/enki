@@ -7,6 +7,9 @@ rationale. The flake pins `axsys-org/no-gfx` at
 `cfec2c1d69ce5383c7fbaf76c7aff1b22a536f54` and builds its three native libraries
 on aarch64-darwin and x86_64-linux. ARM Linux has registered unavailable stubs.
 
+[Mutable byte buffers](../plan/BYTEBUFFER_SPEC.md) supply independent CPU
+primops and direct buffer uploads; the upload operations are cataloged below.
+
 ## Surface and calling convention
 
 Use op-set 83, following the existing [Mesa bridge](../mesa/README.md).
@@ -620,3 +623,20 @@ graphemes. A line-break entry is [byte_offset,mandatory]. A visual bidi run is
 [start,end,direction,embedding_level]; script runs are [start,end,HB_script_tag].
 All offsets refer to the original UTF-8 bytes, never UTF-16 indices. Invalid
 UTF-8 is rejected. Text is limited to 262144 bytes per call; locale to 128.
+
+### Direct mutable-buffer uploads
+
+These entries are registered after TryRecv, TryTimed and the CPU buffer family
+in `include/buffer_ops.def`, preserving all existing operation indices.
+
+| Primop | Handles | Data | Result |
+| --- | --- | --- | --- |
+| `GfxUploadBuffer` | [CpuGpuRange, ByteBuffer] | [destination_offset, source_offset, count] | unit |
+| `GfxUploadBufferRelocated` | [CpuGpuRange, ByteBuffer, refs...] | [destination_offset, source_offset, count, relocations] | unit |
+
+Source bytes are borrowed until completion of the call, copied directly to the
+CPU-visible GPU allocation, and never encoded through the bar bridge protocol.
+Relocations are [byte_offset_in_uploaded_slice, handle_index]; references start
+at index 2. Patches affect only the destination. Validate every patch before
+copying; overlapping patches, cross-device references and GPU hazards fail.
+The source can be reused after the reply, independently of GPU completion.

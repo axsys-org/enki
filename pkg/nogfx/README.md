@@ -1,7 +1,7 @@
 # Graphics, input and fonts from PLAN
 
-The bridge implements the 151 op-set-83 operations in [TARGET_SPEC.md](TARGET_SPEC.md).
-`include/ops.def` is the append-only registration list. `primops.plan` contains
+The bridge implements the op-set-83 operations in [TARGET_SPEC.md](TARGET_SPEC.md).
+`include/ops.def` and `include/buffer_ops.def` preserve registration order. `primops.plan` contains
 ordinary PLAN wrappers for every operation; it has no Reaver macro dependency.
 
 ```sh
@@ -90,3 +90,9 @@ claims that every shader or backend feature has a hardware integration test.
 and PLAN wrappers from the pinned headers and catalog. It rejects reordering
 existing opcodes. Run the formatter afterward. Update the manifest and native
 handlers explicitly when bumping the dependency.
+
+CPU byte buffers are available independently of graphics, with Reaver wrappers
+in `reaver/bytebuffer.rvr`. `GfxUploadBuffer` and
+`GfxUploadBufferRelocated` accept these opaque resources directly and avoid
+frame-sized bar serialization. See [the buffer API](../plan/BYTEBUFFER_SPEC.md)
+for bounds, lifetime, typed packing and ownership rules.
