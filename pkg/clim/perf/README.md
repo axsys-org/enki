@@ -174,3 +174,58 @@ scope-only changes do not re-encode paths. Native object counts return to zero.
 The no-readback replay, focus/resize/reopen lifecycle test and full workbench
 editing/saving/inspection/registry acceptance also passed. The 1× and 2×
 playground golden captures have zero differing channel values.
+
+
+## Mutable byte-buffer uploads
+
+Measured on 2026-11-27 with the same release SLJIT/Metal workbench interaction
+replay described above. `bytebuffer-before.csv` is the current pre-buffer
+baseline; `bytebuffer-after-initial.csv` and `bytebuffer-after.csv` are two
+successful buffer runs. Each presented 39 frames. The table excludes the first
+frame from each phase (38 warm samples), using nearest-rank percentiles.
+The confirming run adds work counters in `bytebuffer-counters.csv`.
+
+| Phase | before p50 ms | after p50 ms | before p95 ms | after p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| drawing preparation | 1.938 | 1.193 | 26.164 | 11.488 |
+| packing, GPU allocation and upload | 5.121 | 1.543 | 9.445 | 3.366 |
+| complete rendered/presented frame | 9.232 | 4.851 | 33.687 | 18.409 |
+| submission and fence | 1.199 | 1.331 | 3.518 | 2.626 |
+
+Median packing/upload fell about 70%; median frame time fell about 47%.
+The first buffer run independently measured 1.542 ms warm median pack/upload
+and 4.661 ms warm median frame time. Allocation tails varied between runs;
+these desktop measurements do not establish a hard frame-time guarantee.
+The confirming warm p95 remains above a 16.7 ms frame budget.
+
+New subphase timings separate native frame assembly (0.700 ms median), GPU
+heap allocation (0.133 ms), and direct buffer upload (0.161 ms). These nested
+samples include evaluator/owner dispatch and scheduling, so their medians do
+not sum to the parent median. Exact rational-to-f32 conversion now runs inside
+native BufferPack while preparing immutable cached records; it remains part
+of drawing preparation rather than a separately sampled scalar-conversion
+phase. Layout/source compilation, GPU submission and input queue latency are
+not accelerated by CPU buffers. The replay measures software frame completion,
+not physical input-to-display latency.
+
+The confirming 39-frame trace uploaded 34,498,688 bytes and copied 34,372,928
+cached payload bytes into the CPU buffer. Frame assembly made 16,567 buffer
+calls (388–791 per frame, excluding profiling queries and cache preparation).
+CPU frame storage grew only twice, including its initial allocation; there was
+one later growth for the larger source view. The renderer still allocated one
+GPU heap per frame (39 total). Thus this change removes the frame-sized PLAN
+bar, bridge payload serialization and decoded upload vector, but retains the
+cached-bar-to-CPU-buffer copy and one CPU-buffer-to-GPU-allocation copy. It is
+not zero-copy rendering or a persistent GPU arena.
+
+Cold application initialization stayed approximately 64 seconds in both runs.
+First rendered frames were 96.308 ms before and 58.983 ms in the confirming
+run; startup/compiler latency is outside the warm-frame improvement.
+
+Validation: CPU buffers passed release and UBSan/GC-stress tests with graphics
+disabled; hardware tests cover direct uploads, source immutability and failed
+relocation atomicity. `bytebuffer` compares native packing against the existing
+PLAN float encoder and checks read-after-write through Memo. `render` and
+`direct-render` cover clipping, opacity, cache reuse and Retina rendering.
+`playground` matched the checked-in 1× and 2× goldens exactly (zero channel
+error). `workbench-perf` passed with GPU readback forbidden.

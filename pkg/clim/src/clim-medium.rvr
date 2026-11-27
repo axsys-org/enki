@@ -42,6 +42,13 @@
 (define (image key destination sampling)
   (If (And (g:valid-rect? destination) (includes (Eq sampling) ["Nearest" "Linear"]))
     ("Image" key destination sampling) (error "invalid-sampling")))
+ ;; Material rectangles have exact authoritative bounds; shader outsets are zero.
+;; Parameters are 16 exact scalars in the version-1 UI material ABI.
+(define (hairline bounds rgba)
+  (If (g:valid-rect? bounds) ("Hairline" bounds (paint rgba)) (error "invalid-hairline")))
+(define (surface bounds rgba parameters)
+  (If (And (g:valid-rect? bounds) (And (Eq 16 (Sz parameters)) (all g:valid-scalar? parameters)))
+    ("SurfacePaint" bounds (paint rgba) parameters []) (error "invalid-material-surface")))
 (define (group children) ("Group" children))
 (define (transform matrix drawing)
   (If (And (Eq 6 (Sz matrix)) (all g:valid-scalar? matrix))
@@ -66,6 +73,7 @@
         (g:max (g:integer 2) (_3 (_2 d))))))
     ((Eq (Hd d) "Glyphs") (_1 d))
     ((Eq (Hd d) "Image") (_1 d))
+    ((includes (Eq (Hd d)) ["SurfacePaint" "Hairline"]) (_0 d))
     ((Eq (Hd d) "Group") (foldl g:union [] (map geometric-bounds (_0 d))))
     ((Eq (Hd d) "Transform") (g:transform-bounds (_0 d) (geometric-bounds (_1 d))))
     ((Eq (Hd d) "Clip") (g:intersection (_0 d) (geometric-bounds (_1 d))))
@@ -127,11 +135,11 @@
                     ((Eq expected "Clip") (clip (_1 top) drawing))
                     (else (opacity (_1 top) drawing)))))
             (append wrapped (drop 1 stack)))))
-      ((includes (Eq op) ["Empty" "Group" "Transform" "Clip" "Opacity" "Fill" "Stroke" "Glyphs" "Image"])
+      ((includes (Eq op) ["Empty" "Group" "Transform" "Clip" "Opacity" "Fill" "Stroke" "Glyphs" "Image" "SurfacePaint" "Hairline"])
         (append command stack))
       (else (error "unknown-drawing-command")))) [["Root" 0 []]] stream))
   (If (Ne (Sz frames) 1) (error "unbalanced-drawing-command")
     (let ((children (_2 (_0 frames))))
       (If (Eq (Sz children) 1) (_0 children) (group children)))))
-(#export empty point? path color paint fill pen stroke glyphs image group transform
+(#export empty point? path color paint fill pen stroke glyphs image surface hairline group transform
          clip opacity path-bounds geometric-bounds bounds bounds-at-scale commands push-transform pop-transform from-commands)

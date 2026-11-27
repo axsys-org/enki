@@ -103,11 +103,11 @@ if a.test == 'playground':
 (work / 'src/startup-overlay.rvr').write_bytes(a.overlay.read_bytes() if a.overlay else b'')
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app'): p.error('--interactive requires demo, vector or listener-app')
+    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app', 'ui-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
-    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app'):
+    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app', 'ui-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
 if a.interactive and a.test == 'workbench-app' and a.generated_definitions:
     if not 8 <= a.generated_definitions <= 32: p.error('--generated-definitions must be 8..32')
@@ -121,6 +121,13 @@ if a.test in ('studio-app', 'studio-gpu', 'explode-app', 'explode-gpu', 'time-ma
     studio.prepare()
     studio.start()
     atexit.register(studio.close)
+ui_compiler = None
+if a.gpu:
+    from ui import UiCompiler
+    ui_compiler = UiCompiler(root, work)
+    ui_compiler.prepare()
+    ui_compiler.start()
+    atexit.register(ui_compiler.close)
 phases = [] if a.session else [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:
     phases.append(('shaders', ['snap', 'root', '_'], (root / 'tests/shaders.rvr').read_text()))
@@ -154,6 +161,8 @@ for phase, args, source in phases:
     if a.profile and phase == 'test':
         samples = re.findall(r'CLIM_PROFILE,([^,\n]+),(\d+)', log)
         (work / 'profile.csv').write_text('phase,nanoseconds\n' + ''.join(f'{name},{ns}\n' for name, ns in samples))
+        counters = re.findall(r'CLIM_COUNTER,([^,\n]+),(\d+)', log)
+        (work / 'counters.csv').write_text('counter,count\n' + ''.join(f'{name},{count}\n' for name, count in counters))
     if r.returncode or re.search(r'\("ERROR"|wisp:|Read error:|ScannerError', log):
         print(log[-5000:])
         raise SystemExit(f'{phase} failed ({r.returncode}); see {work}')

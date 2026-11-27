@@ -35,7 +35,7 @@ def compile_shader(template: Path, source: bytes, output: Path, cancel=None):
         env.pop(key, None)
     try:
         for command in [
-            ['/usr/bin/xcrun', 'metal', '-std=metal3.1', '-c', str(metal), '-o', str(air)],
+            ['/usr/bin/xcrun', 'metal', '-std=metal3.1', '-I', str(output.parent), '-c', str(metal), '-o', str(air)],
             ['/usr/bin/xcrun', 'metallib', str(air), '-o', str(output.with_suffix('.pending'))],
         ]:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

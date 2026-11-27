@@ -167,9 +167,13 @@
     (define line (Ix i lines))
     (define y (g:mul line-height (g:integer i)))
     (define mapped (map (lambda (c) [(_0 c) (_1 c) y line-height (_2 c) i]) (_2 (_2 line))))
-    (If (includes (lambda (c) (Eq (_0 c) (_1 line))) mapped) mapped
-      (snoc [(_1 line) (If (Sz mapped) (_1 (Ix (Dec (Sz mapped)) mapped)) g:zero)
-        y line-height (If (Sz mapped) (_4 (Ix (Dec (Sz mapped)) mapped)) 1) i] mapped))))))
+    ;; Empty hard-break lines have no glyph clusters, but both sides of the
+    ;; line break are legal caret positions (including byte zero).
+    (define anchored (If (includes (lambda (c) (Eq (_0 c) (_0 line))) mapped) mapped
+      (cons [(_0 line) g:zero y line-height 1 i] mapped)))
+    (If (includes (lambda (c) (Eq (_0 c) (_1 line))) anchored) anchored
+      (snoc [(_1 line) (If (Sz anchored) (_1 (Ix (Dec (Sz anchored)) anchored)) g:zero)
+        y line-height (If (Sz anchored) (_4 (Ix (Dec (Sz anchored)) anchored)) 1) i] anchored))))))
   [1 bytes [width (g:mul line-height (g:integer (Sz lines)))] ascent
     (m:group drawings) lines carets (_5 analysis)])
 (define (caret paragraph offset)

@@ -60,8 +60,8 @@
       (define view (_0 (_2 acquired)))
       (define extent (_0 data))
       (draw-studio (_3 session) commands pso view state (_0 extent) (_1 extent) layers layer-info)
-      (define next (r:record-cached-load (_3 session) commands (_4 session) (_7 session) context view
-        (_0 extent) (_1 extent) (w:pixel-matrix 1200 760 extent) drawing cache 0))
+      (define next (r:record-cached-buffer-load (_3 session) commands (_4 session) (_7 session) context view
+        (_0 extent) (_1 extent) (w:pixel-matrix 1200 760 extent) drawing cache 0 (Ix 8 session)))
       (DeepSeq next 0)
       (n:unit "GfxEndCommands" [commands] [])
       (n:unit "GfxSubmitAndPresent" [(_3 session) commands (_6 session)] [[1 [[1 1]] [] [1 [1 2] serial]]])

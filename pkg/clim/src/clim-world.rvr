@@ -20,13 +20,44 @@
 (#bind present (#module clim-present))
 (#bind native (#module clim-native))
 (#bind frame (#module clim-frame))
+(#bind geometry (#module clim-geometry))
 (#bind jobs (#module clim-jobs))
+(#bind ui-prefs (#module clim-ui-preferences))
+(#bind ui-paint (#module clim-ui-material))
+(#bind ui-workbench (#module clim-ui-workbench))
+(#bind render (#module clim-render))
+(#bind medium (#module clim-medium))
+(#bind ui-state (#module clim-ui-controls))
+(#bind ui-metrics (#module clim-ui-metrics))
 (define (path names) (map (lambda (name) ("ts" name)) names))
-(define (tool core names) (driver:get-perc names core))
-(define (constructor core names) (abi:constructor core names))
-(define (some core value) ((abi:option core "some") value))
-(define (none core) (abi:option core "none"))
-(define (ok? core value) (Equal (Hd value) (abi:result core "ok")))
+;; Resolve compiler/ABI entry points once per running world. Repeating ABI
+;; member elaboration inside every read makes even a shallow folder click slow.
+(define (link perc)
+  (define tools [["feet" "revision_of"] ["feet" "request" "admitted"]
+    ["namespace_console" "read"] ["namespace_console" "header"]
+    ["namespace_console" "child_text"] ["namespace_console" "record"]
+    ["namespace_console" "slot"] ["namespace_console" "path_text"]
+    ["namespace_console" "preview_value"] ["myth" "sing"]
+    ["compiler_services" "get"] ["compiler_services" "artifact"] ["namespace" "case"]])
+  (define constructors [["feet" "request"] ["feet" "reply"]
+    ["feet" "query" "snapshot"] ["feet" "query" "commit"]
+    ["feet" "query" "subscribe"] ["feet" "result" "subscribed"]
+    ["feet" "changed"] ["pails" "t"] ["task" "vine"]
+    ["writ" "poke"] ["writ" "make"] ["care" "z"] ["helm" "startup" "register"]])
+  [perc (abi:option perc "some") (abi:option perc "none") (abi:result perc "ok")
+    (map (lambda (names) [names (driver:get-perc names perc)]) tools)
+    (map (lambda (names) [names (abi:constructor perc names)]) constructors)])
+(define (linked table names)
+  (define found (filter (lambda (entry) (Equal names (_0 entry))) table))
+  (If (Sz found) (_1 (_0 found)) (error ["unlinked-workbench-entry" names])))
+(define (tool core names) (linked (_4 core) names))
+(define (constructor core names) (linked (_5 core) names))
+(define (some core value) ((_1 core) value))
+(define (none core) (_2 core))
+;; Equal normalizes payloads. Inspect the nominal option tag, never an entire
+;; compiler capability/artifact merely to decide whether it is present.
+(define (some? core value) (Equal (Hd value) (_1 core)))
+(define (ok? core value) (Equal (Hd value) (_3 core)))
 (define (revision core state) ((tool core ["feet" "revision_of"]) state))
 (define (request core parent wire body)
   (define card ((constructor core ["feet" "request"]) wire body))
@@ -87,23 +118,25 @@
         [latest 0 "commit_denied_or_conflict" (_0 (_1 reply)) text]))))
 ;; Resolve a published definition through its actual artifact and assigned key.
 ;; The executable is lowered from that artifact, never from an example module.
-(define (definition core state target)
+(define (artifact-at core state target)
   (define found (record-at core state target))
-  (define services ((tool core ["compiler_services" "get"]) state))
-  (If (Or (Nil (ok? core found)) (Equal services (none core))) []
-    (let* ((card (Unpin (_0 found)))
-           (artifact ((tool core ["compiler_services" "artifact"]) (_0 (_0 services)) card)))
-      (If (Equal artifact (none core)) []
-        (let* ((image (_0 artifact)) (perc (driver:require-perc (Unpin image)))
-               (sut (driver:perc-subject perc)) (unit (subject:sut-context sut))
-               (canonical (map (lambda (part) [(Hd part) (_0 part)]) target))
-               (moment (ca:getax canonical (_1 unit))))
-          (If (Nil moment) []
-            (let* ((local (need (context:local-definition unit [canonical (_0 moment)])))
-                   (key (subject:root-path sut local))
-                   (value (driver:source-entry-val local sut))
-                   (source (inspect:entry-source ["" 0] perc (driver:perc-entry-span key perc))))
-              [[((tool core ["namespace_console" "path_text"]) target) value source target image (_0 moment)]])))))))
+  (If (Nil (ok? core found)) (none core)
+    (let ((services ((tool core ["compiler_services" "get"]) state)))
+      (If (Nil (some? core services)) (none core)
+        ((tool core ["compiler_services" "artifact"]) (_0 (_0 services)) (Unpin (_0 found)))))))
+(define (definition core state target)
+  (define artifact (artifact-at core state target))
+  (If (Nil (some? core artifact)) []
+    (let* ((image (_0 artifact)) (perc (driver:require-perc (Unpin image)))
+           (sut (driver:perc-subject perc)) (unit (subject:sut-context sut))
+           (canonical (map (lambda (part) [(Hd part) (_0 part)]) target))
+           (moment (ca:getax canonical (_1 unit))))
+      (If (Nil moment) []
+        (let* ((local (need (context:local-definition unit [canonical (_0 moment)])))
+               (key (subject:root-path sut local))
+               (value (driver:source-entry-val local sut))
+               (source (inspect:entry-source ["" 0] perc (driver:perc-entry-span key perc))))
+          [[((tool core ["namespace_console" "path_text"]) target) value source target image (_0 moment)]])))))
 ;; Bounded, paged discovery of real published bindings beneath the chosen path.
 ;; Queue entries carry continuation cursors; no whole-world subtree is scanned.
 (define (definitions core state root)
@@ -148,6 +181,29 @@
     (define row (filter (lambda (entry) (Equal target (_0 entry))) (browser:rows st)))
     (If (Sz row) (browser:toggle (read-page core) latest st (_0 row)) st)) fresh (drop 1 (_0 (_3 state)))))
   (ext:status (ext:put (Up 3 expanded updated) (Up 11 (_0 (revision core latest)) (ext:control updated))) (If changed "Published definitions updated; acquisition cancelled" "Live namespace updated")))
+(define (choose-path core current selected)
+  (define state (_2 current))
+  (define loaded (document core state selected))
+  (cond
+    ((_1 loaded)
+      (If (_5 (_1 current)) (ext:status current "Save the current draft before opening another document")
+        (Up 16 0 (Up 15 selected (Up 1 (editor:state (native:bar (_4 loaded)) (_3 loaded)) current)))))
+    ;; Expanding /sys, /0x11 or /app is a page read, not a recursive compiler
+    ;; inspection. Only records carrying a published artifact select a graph.
+    ((Nil (some? core (artifact-at core state selected))) current)
+    (else
+      (define old (_7 (ext:control current)))
+      (define inspected (If (And (Equal selected (_1 (_0 old)))
+        (Equal (_1 old) (definition-version core state selected))) (0 old)
+        (TryTimed 250 (lambda (unused) (definition-model core state selected)) 0)))
+      (If (Hd inspected)
+        (ext:status current (If (Equal (_0 inspected) "timeout")
+          "Definition inspection exceeded its budget; namespace navigation is still available"
+          "Definition inspection failed; namespace navigation is still available"))
+        (let ((graph (_0 inspected)))
+          (Ifz (Sz (_2 graph)) current
+            (ext:put (Up 5 (model:node graph 0) current)
+              (Up 4 [] (Up 7 graph (ext:control current))))))))))
 ;; The service's fixed gateway owns its namespace authority. The UI holds no
 ;; bootstrap helm capability, and edits are literal data commands only.
 (define (services core initial)
@@ -162,7 +218,7 @@
   (Seq ready 0)
   (subscribe core parent 1 (_0 (revision core ready)))
   (define graph-root (Weld (map (lambda (part) ((_0 part) (_1 part)))
-    (_0 (subject:sut-context (driver:perc-subject core)))) (path ["namespace_console"])))
+    (_0 (subject:sut-context (driver:perc-subject (_0 core))))) (path ["namespace_console"])))
   (define graph (definition-model core ready graph-root))
   (define overlay-root (Weld [(_0 ready)] (path ["app" "overlays"])))
   (define overlay-page (read-page core ready overlay-root 0 0 []))
@@ -176,17 +232,9 @@
     (If (And (Equal (Hd value) (constructor core ["feet" "changed"]))
       (Gt (_0 (_0 value)) (_0 (revision core (_2 current)))))
       (refresh core parent current) current))
-  (define (choose current selected)
-    (define graph (definition-model core (_2 current) selected))
-    (Ifz (Sz (_2 graph))
-      (let ((loaded (document core (_2 current) selected)))
-        (If (And (_1 loaded) (Nil (_5 (_1 current))))
-          (Up 16 0 (Up 15 selected (Up 1 (editor:state (native:bar (_4 loaded)) (_3 loaded)) current))) current))
-      (ext:put (Up 5 (model:node graph 0) current)
-        (Up 4 [] (Up 7 graph (ext:control current))))))
   (define (evaluate environment text)
     (define capabilities ((tool core ["compiler_services" "get"]) environment))
-    (If (Equal capabilities (none core)) (error "compiler-services-unavailable")
+    (If (Nil (some? core capabilities)) (error "compiler-services-unavailable")
       (let ((answer ((_2 (_0 capabilities)) (none core) text)))
         (If (ok? core answer) [[] (_0 ((tool core ["namespace_console" "preview_value"]) (_0 answer)))] (error (_0 answer))))))
   (define (source current)
@@ -197,7 +245,7 @@
           (Up 1 (editor:state (native:bar (_3 (model:entry ref))) (_0 (revision core (_2 current))))
             (Up 0 (frame:focus (_0 current) "editor")
               (ext:status current "Published source (read only); select the workbench document to edit"))))))))
-  [api (read-page core) evaluate graph [message choose parent source]])
+  [api (read-page core) evaluate graph [message (choose-path core) parent source]])
 (define (run core initial self)
   (define result (app:run-with (services core initial) 0 []))
   (Seq result 0)
@@ -218,6 +266,11 @@
   (Print "LIVE-CHECK definitions")
   assert(Gt (Sz (_2 graph)) 7)
   assert(Gt (Bytes (_3 (_0 (_2 graph)))) 8)
+  (define (unforced x) (unforced (Inc x)))
+  (define tag-check (TryTimed 1000 (lambda (unused)
+    (some? core (some core (unforced 0)))) 0))
+  (Trace ["LIVE-CHECK option tag" tag-check] 0)
+  assert(Equal (0 1) tag-check)
   (define loaded (document core state target))
   (define resumed (Equal (_4 loaded) "MCP subscription change"))
   (If resumed
@@ -227,6 +280,7 @@
       (define rendered (app:run-with supplied 3 []))
       assert(Equal [0 0 0] (_1 rendered))
       assert(Gt (ext:revision (_0 (_0 rendered))) 0)
+      assert(Equal 2 (_2 (Ix 14 (_0 rendered))))
       assert(WriteFile "world-check.done" (native:bar "Live world restart passed")))
     (begin
       (Print "LIVE-CHECK commits")
@@ -244,12 +298,61 @@
         (snoc ("ts" "dependencies") (Ix 5 api)) overlay))
       assert(_1 exported)
       assert(Equal overlay (_4 (document core (_0 exported) (snoc ("ts" "dependencies") (Ix 5 api)))))
+      (define theme-path (Weld [(_0 state)] (path ["app" "appearance" "theme"])))
+      (define saved-theme (ui-prefs:encode (_2 ui-paint:themes)
+        "float3 ui_material(UiMaterial p) { return p.base.rgb; }"))
+      (define theme-commit (save core parent (_0 exported) (_3 exported) theme-path saved-theme))
+      assert(_1 theme-commit)
+      assert(Equal saved-theme (_4 (document core (_0 theme-commit) theme-path)))
+      assert(Equal 2 (_2 (_0 (_0 (ui-prefs:decode saved-theme)))))
       (Print "LIVE-CHECK subscription")
       (define current (services core initial))
       (define prepared (app:snapshot current))
       (DeepSeq prepared 0)
       (define before (_0 prepared))
-      (define dirty (Up 1 (editor:state (native:bar "Uncommitted editor draft") (_0 (revision core (_2 before)))) before))
+      (define device (native:resource "GfxCreateDevice" [] [[0]]))
+      (define pipeline (render:pipeline device (ReadFile "medium.metallib")))
+      (define context (native:resource "FontCreate" [] []))
+      (foldl (lambda (unused index)
+        assert(WriteFile (strcat ["m10-world-" (showNat index) ".rgba"])
+          (render:render device pipeline context 1400 1000 geometry:one
+            (medium:group [(ui-workbench:repaint (_1 prepared) (Ix index ui-paint:themes))
+              (ui-paint:paint (Ix index ui-paint:themes) ui-state:initial
+                (ui-workbench:chrome prepared (lambda (source size width)
+                  [(Mul 7 (Bytes source)) 13 (ui-metrics:get (Ix 10 prepared) source medium:empty)])) geometry:one geometry:zero)])))
+        0) 0 [0 1 2])
+      (native:unit "FontDestroy" [context] [])
+      (native:unit "GfxDestroyPso" [pipeline] [])
+      (native:unit "GfxDestroyDevice" [device] [])
+      (Print "LIVE-CHECK browser navigation")
+      (define browsed (foldl (lambda (current selected)
+        (define started (native:value "InputNow" [] []))
+        (Seq started 0)
+        (define attempt (TryTimed 1000 (lambda (unused)
+          (define rows (browser:rows (_3 current)))
+          (define row (_0 (filter (lambda (row) (Equal selected (_0 row))) rows)))
+          (define expanded (Up 3 (browser:toggle (read-page core) (_2 current) (_3 current) row) current))
+          (choose-path core expanded selected)) 0))
+        (DeepSeq attempt 0)
+        (Trace ["LIVE-BROWSER-NANOSECONDS" selected
+          (Sub (native:value "InputNow" [] []) started)] 0)
+        (If (Hd attempt) (Trace ["LIVE-BROWSER-FAILURE" selected (_0 attempt)] 0) 0)
+        assert(Equal 0 (Hd attempt))
+        (define next (_0 attempt))
+        assert(Gt (Sz (browser:page (_3 next) selected)) 0)
+        assert(Equal (_7 (ext:control before)) (_7 (ext:control next)))
+        next) before
+        [[(_0 state)] (Weld [(_0 state)] (path ["app"]))
+         (Weld [(_0 state)] (path ["app" "workbench"])) target]))
+      assert(Equal target (Ix 15 browsed))
+      assert(Equal "Native workbench commit" (native:unbar (Ix 8 (_1 browsed))))
+      (define published-path (snoc ("ts" "path_text") (_1 (_0 graph))))
+      (define published (choose-path core before published-path))
+      assert(Equal published-path (_1 (_0 (_7 (ext:control published)))))
+      (define opened ((_3 (_4 current)) published))
+      assert(Ix 16 opened)
+      assert(Gt (native:bar-size (Ix 8 (_1 opened))) 0)
+      (define dirty (Up 1 (editor:state (native:bar "Uncommitted editor draft") (_0 (revision core (_2 before)))) browsed))
       (subscribe core parent 1 (_0 (revision core (_2 before))))
       assert(WriteFile "world-await-mcp" (native:bar "ready"))
       ;; Hold consumption until three independent external commits complete.
@@ -267,6 +370,7 @@
       assert(Gt (_0 (revision core (_2 refreshed))) (_0 (revision core (_2 before))))
       assert(Equal "MCP subscription change" (_4 (document core (_2 refreshed) target)))
       assert(Equal (_1 dirty) (_1 refreshed))
+      assert(Gt (Sz (browser:page (_3 refreshed) (Weld [(_0 state)] (path ["app"])))) 0)
       assert(Equal (_7 (ext:control before)) (_7 (ext:control refreshed)))
       (define after-read (_1 (capture core parent)))
       assert(Equal (revision core (_2 refreshed)) (revision core after-read))
@@ -283,11 +387,37 @@
         (Equal (Hd (_0 message)) (constructor core ["feet" "changed"]))) messages)))
       (DeepSeq (map (lambda (message) (map CloseHandle (_1 message))) messages) 0)
       (Print "LIVE-CHECK native")
-      (define rendered (app:run-with (services core initial) 3
-        [["Key" 0 0 0 0 [458816 0 "Down" 0 0]]
+      ;; Replay real pointer-down/up events through the native controller too.
+      (define native-services (services core initial))
+      (define native-before (app:initial native-services))
+      (define replay (foldl (lambda (acc selected)
+        (define current (_0 acc))
+        (define rows (browser:rows (_3 current)))
+        (define index (_0 (filter (lambda (i) (Equal selected (_0 (Ix i rows))))
+          (gen (Sz rows) (lambda (i) i)))))
+        (define rect (_1 (_0 (filter (lambda (entry) (Equal "browser" (_0 (_0 entry))))
+          (frame:placements (_0 current))))))
+        (define offset (geometry:max geometry:zero (geometry:sub (geometry:integer (Mul 24 index))
+          (geometry:div (geometry:sub (_3 rect) (_1 rect)) (geometry:integer 3)))))
+        (define old-offset (_2 (_3 current)))
+        (define scrolled (Up 3 (Up 2 offset (_3 current)) current))
+        (define point [(geometry:add (_0 rect) (geometry:integer 12))
+          (geometry:sub (geometry:add (_1 rect) (geometry:integer (Add 40 (Mul 24 index)))) offset)])
+        [(Up 3 (browser:toggle (read-page core) (_2 scrolled) (_3 scrolled) (Ix index rows)) scrolled)
+          (Weld (_1 acc) (Weld (If (Equal offset old-offset) []
+            [["Scroll" 0 0 0 0 [[geometry:zero geometry:zero]
+              [geometry:zero (geometry:sub old-offset offset)] 1 5 0]]])
+            [["Pointer" 0 0 1 0 [1 "Down" point 1 [] []]]
+                         ["Pointer" 0 0 1 0 [1 "Up" point 0 [] []]]]))]) [native-before []]
+        [[(_0 state)] (Weld [(_0 state)] (path ["app"]))
+         (Weld [(_0 state)] (path ["app" "workbench"])) target
+         (Weld [(_0 state)] (path ["app"])) (Weld [(_0 state)] (path ["app"]))]))
+      (define rendered (app:run-with native-services (Add 4 (Sz (_1 replay)))
+        (Weld [["Surface" 0 0 0 0 [1 1 0 (native:f32 (geometry:integer 1400)) (native:f32 (geometry:integer 1000)) (native:f32 geometry:one) 0 0 0 0]]] (Weld (_1 replay) [["Key" 0 0 0 0 [458816 0 "Down" 0 0]]
          ["Key" 0 0 0 0 [458811 0 "Down" 0 0]]
-         ["Key" 0 0 0 0 [458817 0 "Down" 0 0]]]))
+         ["Key" 0 0 0 0 [458817 0 "Down" 0 0]]]))))
       assert(Equal [0 0 0] (_1 rendered))
+      assert(Gt (Sz (browser:page (_3 (_0 (_0 rendered))) (Weld [(_0 state)] (path ["app"])))) 0)
       assert(Gt (ext:revision (_0 (_0 rendered))) 0)
       assert(Ix 16 (_0 (_0 rendered)))
       assert(Equal (_3 (model:entry (_5 (_0 (_0 rendered)))))
@@ -306,6 +436,6 @@
   ;; Keep the UI-owner scheduler available. Blocking stdin on the root actor
   ;; prevents it from servicing graphics requests from the workbench foot.
   (letrec ((wait (lambda (unused) (Seq (Recv 0) (wait 0))))) (wait 0)))
-(#export path tool constructor some none ok? revision capture commit subscribe read-page
+(#export link path tool constructor some none some? ok? revision capture commit subscribe read-page
   snapshot-at record-at slot-at document text-command save definition definitions
-  definition-model refresh services run start)
+  definition-model choose-path refresh services run start)

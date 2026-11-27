@@ -16,7 +16,7 @@
   (define core (eden:module (_3 built) "stdlib/runtime"))
   (define (tool names) (driver:get-perc names core))
   (define startup (_4 built))
-  (define service ((abi:constructor core ["eden" "service"]) "clim" (world:start core node)))
+  (define service ((abi:constructor core ["eden" "service"]) "clim" (world:start (world:link core) node)))
   (define next-startup ((abi:constructor core ["eden" "startup"]) (snoc service (_0 startup)) (_1 startup)))
   (DeepSeq next-startup 0)
   (define hosts (snoc ["clim" [mode]] (map (lambda (spec) [(_0 spec) (Ix 8 spec)]) specs)))

@@ -94,6 +94,11 @@ with contextlib.ExitStack() as cleanup:
             str(ROOT / 'shaders/medium.metal'), '-o', str(a.world / 'medium.air')], check=True, env=metal_env)
         subprocess.run(['/usr/bin/xcrun', 'metallib', str(a.world / 'medium.air'), '-o',
             str(a.world / 'src/medium.metallib')], check=True, env=metal_env)
+    from ui import UiCompiler
+    ui_compiler = UiCompiler(ROOT, a.world)
+    ui_compiler.prepare()
+    ui_compiler.start()
+    cleanup.callback(ui_compiler.close)
     command = [str(a.wisp), '--file-root', str(a.world / 'src'), 'snap', 'root', '_']
     mode = 'check' if a.check else 'interactive'
     if resuming:

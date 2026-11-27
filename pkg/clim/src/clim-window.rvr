@@ -6,6 +6,7 @@
 (#bind g (#module clim-geometry))
 (#bind n (#module clim-native))
 (#bind r (#module clim-render))
+(#bind b (#module bytebuffer))
 (#bind profile (#module clim-profile))
 (define (open title width height shader)
   (define window (n:resource "InputOpenWindow" [] [(n:bar title) width height 8224]))
@@ -22,8 +23,13 @@
   (define pool (n:resource "GfxCreateCommandPool" [device] [0]))
   (define timeline (n:resource "GfxCreateTimelineSemaphore" [device] [0]))
   (define layer-pso (r:pipeline device shader))
-  [window host surface device pso pool timeline layer-pso])
+  (define buffer (b:create 0))
+  [window host surface device pso pool timeline layer-pso buffer])
 (define (close session)
+  (If (And (Gt (Sz session) 10) (Ix 10 session)) (begin
+    (n:unit "GfxDestroyPso" [(Ix 11 session)] [])
+    (n:unit "GfxDestroyPso" [(Ix 12 session)] [])) 0)
+  (b:close (Ix 8 session))
   (n:unit "GfxWaitIdle" [(_3 session)] [])
   (n:unit "GfxDestroyCommandPool" [(_5 session)] [])
   (n:unit "GfxDestroyTimelineSemaphore" [(_6 session)] [])
@@ -54,8 +60,17 @@
           (define extent (_0 data))
           ;; Acquire supplies physical pixels, while the scene and hit testing
           ;; use logical points. Recompute even after a display-scale change.
-          (define next-cache (r:record-cached (_3 session) commands (_4 session) (_7 session) context view
-            (_0 extent) (_1 extent) (pixel-matrix width height extent) drawing cache))
+          (define frame-time (If (Eq (Hd drawing) "FramePaint") (_0 drawing) g:zero))
+          (define frame-drawing (If (Eq (Hd drawing) "FramePaint") (_1 drawing) drawing))
+          (define preview (Eq (Hd frame-drawing) "PaintPreview"))
+          (define prior (If (And (Sz cache) (Eq (Hd cache) "PaintPreview")) (_0 cache) cache))
+          (define base-cache (r:record-cached-buffer-at (_3 session) commands (_4 session) (_7 session) context view
+            (_0 extent) (_1 extent) (pixel-matrix width height extent) (If preview (_0 frame-drawing) frame-drawing) prior 1 (Ix 8 session) frame-time))
+          (define next-cache (If (And preview (And (Gt (Sz session) 10) (Ix 10 session)))
+            (let ((overlay (r:record-cached-buffer-at (_3 session) commands (Ix 11 session) (Ix 12 session) context view
+              (_0 extent) (_1 extent) (pixel-matrix width height extent) (_1 frame-drawing)
+              (If (Eq (Hd cache) "PaintPreview") (_1 cache) []) 2 (Ix 8 session) frame-time)))
+              ("PaintPreview" base-cache overlay)) base-cache))
           (DeepSeq next-cache 0)
           (n:unit "GfxEndCommands" [commands] [])
           (define submit-start (profile:now 0))

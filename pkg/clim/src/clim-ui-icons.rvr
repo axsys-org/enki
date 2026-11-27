@@ -1,0 +1,22 @@
+;; Original vector icon vocabulary. No font-symbol or bitmap dependencies.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind g (#module clim-geometry))
+(#bind m (#module clim-medium))
+(#bind u (#module clim-ui-metrics))
+(define (p x y) [(g:integer x) (g:integer y)])
+(define (icon name bounds ink)
+  (define segments (cond
+    ((Eq name "check") [("Move" (p 2 8)) ("Line" (p 6 12)) ("Line" (p 14 3))])
+    ((Eq name "close") [("Move" (p 4 4)) ("Line" (p 12 12)) ("Move" (p 12 4)) ("Line" (p 4 12))])
+    ((Eq name "new") [("Move" (p 8 3)) ("Line" (p 8 13)) ("Move" (p 3 8)) ("Line" (p 13 8))])
+    ((Eq name "resize") [("Move" (p 3 13)) ("Line" (p 13 3)) ("Move" (p 7 13)) ("Line" (p 13 7)) ("Move" (p 11 13)) ("Line" (p 13 11))])
+    ((Eq name "radio") [("Move" (p 8 2)) ("Cubic" (p 16 2) (p 16 14) (p 8 14)) ("Cubic" (p 0 14) (p 0 2) (p 8 2)) ("Close")])
+    ((Eq name "up") [("Move" (p 4 10)) ("Line" (p 8 5)) ("Line" (p 12 10))])
+    (else [("Move" (p 4 6)) ("Line" (p 8 11)) ("Line" (p 12 6))])))
+  (m:transform [(g:div (u:width bounds) (g:integer 16)) g:zero g:zero
+    (g:div (u:height bounds) (g:integer 16)) (_0 bounds) (_1 bounds)]
+    (m:stroke segments ink (m:pen (g:scalar 0 3 2) "Round" "Round" (g:integer 2)))))
+(#export icon)

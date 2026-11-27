@@ -1,0 +1,159 @@
+{
+  "machine": "Apple M5 Pro, 48 GiB RAM, macOS 26.3 (25D2125), Metal, release SLJIT",
+  "gpu_timestamps": "not exposed by no-gfx",
+  "input_to_display": "not measured",
+  "host_phases": {
+    "ui.prepare": {
+      "samples": 91,
+      "median_ms": 12.635,
+      "p95_ms": 39.372
+    },
+    "initialize": {
+      "samples": 1,
+      "median_ms": 223.85,
+      "p95_ms": 223.85
+    },
+    "gpu.prepare": {
+      "samples": 91,
+      "median_ms": 0.838,
+      "p95_ms": 15.69
+    },
+    "gpu.buffer-pack": {
+      "samples": 91,
+      "median_ms": 1.618,
+      "p95_ms": 1.742
+    },
+    "gpu.allocate": {
+      "samples": 91,
+      "median_ms": 0.176,
+      "p95_ms": 14.026
+    },
+    "gpu.buffer-upload": {
+      "samples": 91,
+      "median_ms": 0.321,
+      "p95_ms": 0.356
+    },
+    "gpu.pack-upload": {
+      "samples": 91,
+      "median_ms": 3.491,
+      "p95_ms": 19.077
+    },
+    "gpu.submit-wait": {
+      "samples": 91,
+      "median_ms": 5.129,
+      "p95_ms": 7.674
+    },
+    "frame": {
+      "samples": 91,
+      "median_ms": 12.874,
+      "p95_ms": 31.949
+    },
+    "event.Surface": {
+      "samples": 1,
+      "median_ms": 0.767,
+      "p95_ms": 0.767
+    },
+    "event.Key.59": {
+      "samples": 30,
+      "median_ms": 25.794,
+      "p95_ms": 41.34
+    },
+    "event.Tick": {
+      "samples": 94,
+      "median_ms": 0.189,
+      "p95_ms": 0.211
+    },
+    "event.Pointer": {
+      "samples": 60,
+      "median_ms": 13.271,
+      "p95_ms": 28.383
+    }
+  },
+  "counters": {
+    "ui.layout": {
+      "sum": 64,
+      "maximum": 64,
+      "after_first_values": [
+        0
+      ]
+    },
+    "ui.shaping": {
+      "sum": 64,
+      "maximum": 64,
+      "after_first_values": [
+        0
+      ]
+    },
+    "ui.records": {
+      "sum": 5824,
+      "maximum": 64,
+      "after_first_values": [
+        64
+      ]
+    },
+    "ui.parts": {
+      "sum": 13377,
+      "maximum": 147,
+      "after_first_values": [
+        147
+      ]
+    },
+    "gpu.upload-bytes": {
+      "sum": 143985296,
+      "maximum": 1582256,
+      "after_first_values": [
+        1582256
+      ]
+    },
+    "gpu.cached-copy-bytes": {
+      "sum": 143392704,
+      "maximum": 1575744,
+      "after_first_values": [
+        1575744
+      ]
+    },
+    "gpu.buffer-pack-calls": {
+      "sum": 93548,
+      "maximum": 1028,
+      "after_first_values": [
+        1028
+      ]
+    },
+    "gpu.buffer-growths": {
+      "sum": 1,
+      "maximum": 1,
+      "after_first_values": [
+        0
+      ]
+    },
+    "gpu.heap-allocations": {
+      "sum": 91,
+      "maximum": 1,
+      "after_first_values": [
+        1
+      ]
+    },
+    "gpu.pipeline-builds": {
+      "sum": 2,
+      "maximum": 1,
+      "after_first_values": [
+        1
+      ]
+    },
+    "gpu.draw-calls": {
+      "sum": 91,
+      "maximum": 1,
+      "after_first_values": [
+        1
+      ]
+    },
+    "gpu.instances": {
+      "sum": 73528,
+      "maximum": 808,
+      "after_first_values": [
+        808
+      ]
+    }
+  },
+  "peak_process_mib": 1225.28
+}

@@ -534,8 +534,9 @@ The runner drains bounded input/mailbox batches and submits only dirty frames.
 
 The live workbench reuses unchanged paragraphs, labels and presenter output.
 The renderer caches immutable pane preparation and packed primitives from the
-preceding frame, culls text outside pane clips, and flattens byte-tree uploads
-without repeatedly copying a growing buffer. Native opacity handles stay out
+preceding frame and culls text outside pane clips. Native byte buffers pack
+changed records and assemble each frame in reusable CPU storage, then upload
+directly without a frame-sized PLAN bar or bridge payload serialization. Native opacity handles stay out
 of the caches. `--profile workbench-perf` records separate interaction, layout,
 preparation, packing and submission timings; see `perf/README.md` for the replay
 and measurement limits.
@@ -747,3 +748,12 @@ compares frames at fixed absolute timestamps; `time-machine-app --gpu
 For a persistent production Shrine namespace with live definitions, commits, MCP
 and subscriptions, use the [live world launcher](WORLD.md). The `run.py` demos
 remain isolated acceptance fixtures.
+
+## M10 material desktop
+
+The shared component specimen and real Shrine workbench now use separated
+component geometry, interaction state and programmable material paint. See
+[M10_OPERATOR.md](M10_OPERATOR.md) for launch and shader authoring,
+[M10_API.md](M10_API.md) for component contracts,
+[M10_MATERIAL_ABI.md](M10_MATERIAL_ABI.md) for the actual Metal ABI, and
+[M10_STATUS.md](M10_STATUS.md) for acceptance evidence and limitations.

@@ -73,6 +73,37 @@ float4 image_pixel(const device short4* atlas, int2 p, uint width, uint height) 
   uint rgba = reinterpret_cast<const device uint*>(atlas)[p.y*width+p.x];
   return float4(rgba&255,(rgba>>8)&255,(rgba>>16)&255,(rgba>>24)&255)/255.0;
 }
+// UI material ABI v1. Geometry and clipping remain authoritative on the CPU.
+// Linear straight input colors; return straight RGB, caller applies alpha.
+struct UiMaterial {
+  float2 uv, local, size;
+  float4 base;
+  float scale, theme, flags, edge, grain, time, age, seed, custom;
+};
+// __MATERIAL_BEGIN__
+float3 ui_material(UiMaterial p) {
+  uint state = uint(p.flags);
+  float3 color = p.base.rgb;
+  bool pressed = (state & 2u) != 0;
+  float band = min(min(p.local.x, p.local.y), min(p.size.x-p.local.x,p.size.y-p.local.y));
+  if (p.theme >= 1.0f) {
+    float edge = band < 2.0f / max(p.scale, 1.0f) ? 1.0f : 0.0f;
+    float light = (p.local.x < 2.0f || p.local.y < 2.0f) ? 1.0f : -1.0f;
+    color += edge * light * (pressed ? -.17f : .17f) * p.edge;
+  }
+  if (p.theme >= 2.0f) {
+    float noise = fract(sin(dot(floor(p.local * p.grain), float2(12.9898,78.233)) + p.seed) * 43758.5453);
+    color += (noise - .5f) * .045f;
+    color *= .97f + .03f * cos(p.uv.y * 3.14159f);
+    if ((state & 1024u) != 0) color += .045f * sin(p.local.x * .05f - p.time * 2.0f);
+  }
+  float transition = p.theme < 1.0f ? 1.0f : smoothstep(0.0f, .12f, p.age);
+  if (pressed) color *= 1.0f - .12f * transition;
+  else if ((state & 8u) != 0) color += .035f * transition;
+  if ((state & 1u) != 0) color = mix(color, float3(.58f), .25f);
+  return clamp(color, 0.0f, 1.0f);
+}
+// __MATERIAL_END__
 fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[buffer(0)]]) {
   const device uchar* base = root.base + in.primitive_offset;
   uint2 info = *reinterpret_cast<const device uint2*>(base + 8);
@@ -99,6 +130,23 @@ fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[
   const device short4* atlas = item.mode == 3
       ? *reinterpret_cast<const device short4* const device*>(base + 16)
       : reinterpret_cast<const device short4*>(base + atlas_offset);
+  if (item.mode == 5) {
+    float2 px = max(fwidth(in.uv), float2(.00001f));
+    float2 distance = min(in.uv-item.bounds.xy,item.bounds.zw-in.uv) / px;
+    float coverage = 1.0f - smoothstep(.65f, 1.15f, min(distance.x,distance.y));
+    return float4(item.color.rgb * item.color.a * coverage, item.color.a * coverage);
+  }
+  if (item.mode == 4) {
+    const device float4* params = reinterpret_cast<const device float4*>(base + atlas_offset);
+    float2 size = max(item.bounds.zw - item.bounds.xy, float2(.0001f));
+    UiMaterial p;
+    p.uv = (in.uv-item.bounds.xy)/size; p.local = in.uv-item.bounds.xy;
+    p.size = size; p.base = item.color;
+    p.theme = params[0].x; p.flags = params[0].y; p.edge = params[0].z; p.grain = params[0].w;
+    p.time = params[1].x + as_type<float>(root.reserved.z); p.age = params[1].y < 0.0f ? 1.0f : max(0.0f, p.time - params[1].y); p.seed = params[1].z;
+    p.scale = params[1].w; p.custom = params[2].x;
+    return float4(ui_material(p) * item.color.a, item.color.a);
+  }
   if (item.mode == 0) {
     float alpha = item.color.a * hb_gpu_draw(in.uv, item.location, reinterpret_cast<const device short4*>(base + atlas_offset));
     return float4(item.color.rgb * alpha, alpha);
