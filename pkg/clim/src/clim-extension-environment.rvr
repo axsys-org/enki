@@ -5,6 +5,7 @@
 (#bind model (#module clim-definition-model))
 (#bind reflect (#module clim-reflect))
 (#bind graph (#module clim-graph-layout))
+(#bind pretty (#module clim-pretty))
 (define bindings
   [["definition-type" model:definition-type] ["reference-type" model:reference-type]
    ["path-type" model:path-type] ["interface-type" reflect:definition-type]
@@ -13,6 +14,6 @@
    ["node-index" model:node-index] ["node-name" model:name]
    ["dependencies" model:dependencies] ["edge" model:edge] ["reference-target" model:target]
    ["dependency-path" model:path] ["interface-definition" reflect:definition]
-   ["graph-layout" graph:layout]
+   ["graph-layout" graph:layout] ["graph-layout-with" graph:layout-with] ["describe" pretty:describe]
    ["present" (lambda (ref view key) [ref view key])]])
 (#export bindings)

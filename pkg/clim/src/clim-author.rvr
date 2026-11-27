@@ -30,6 +30,11 @@
       (else (error "restricted-reader-form")))))
 ;; Result is Try's success/failure value; diagnostics retain the source identity.
 (define (compile environment name source)
+  ;; Force trusted host inputs before opening the authored-code deadline.
+  ;; Otherwise a lazy namespace/bootstrap provider can consume the whole budget.
+  (Seq environment 0)
+  (Seq name 0)
+  (Seq source 0)
   (budget:run 2000 (lambda (unused)
     (If (Gt (Bytes source) 32768) (error "source-byte-budget") 0)
     (define forms (wisp:readAll 0 (lexplode source)))

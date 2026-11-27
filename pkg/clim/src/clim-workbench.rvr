@@ -20,7 +20,7 @@
   (f:split "Y" (g:scalar 0 1 2)
     (f:pane "browser" "namespace" "Tree" "Namespace browser")
     (f:pane "listener" "repl" "Log" "PLAN listener"))
-  (f:split "X" (g:scalar 0 2 3)
+  (f:split "X" (g:scalar 0 1 2)
     (f:pane "editor" "source" "TextEditor" "Source editor")
     (f:split "Y" (g:scalar 0 1 2)
       (f:pane "docs" "documentation" "Document" "Documentation")

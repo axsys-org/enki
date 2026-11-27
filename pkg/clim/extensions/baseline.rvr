@@ -21,7 +21,7 @@
              (present (local [(strcat [(_1 candidate) " : " (_0 (_0 candidate))]) (interface-definition (_0 candidate))] candidate-type [])
                "Summary" [(_0 (_0 candidate)) (_2 (_0 candidate)) (_1 candidate)])) (_3 trace)))])))]
  ["explanation-field" "Presenter" [field-type] ["Summary"] 0
-   (lambda (ref view) [(_0 (_0 ref)) []])]
+   (lambda (ref view) [(strcat [(_0 (_0 ref)) ": " (describe (_1 (_0 ref)))]) []])]
  ["resolution-candidate" "Presenter" [candidate-type] ["Summary"] 0
    (lambda (ref view) [(_0 (_0 ref)) [(present (_1 (_0 ref)) "Base" "definition")]])]
  ["inspect-definition" "Command" [] ["inspect-definition"] 0

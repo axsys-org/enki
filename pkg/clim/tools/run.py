@@ -24,6 +24,9 @@ p.add_argument('--interactive', action='store_true', help='keep the native playg
 p.add_argument('--gpu', action='store_true', help='compile the matching Metal shader before the test')
 p.add_argument('--forbid-readback', action='store_true', help='fail if the test requests GPU pixels on the CPU')
 p.add_argument('--profile', action='store_true', help='record workbench and renderer phase timings in profile.csv')
+p.add_argument('--overlay', type=Path, help='load a saved source overlay through normal compile/preview/activate')
+p.add_argument('--overlay-store', type=Path, help='copy committed overlay source exports here when the session exits')
+p.add_argument('--generated-definitions', type=int, help='use a newly generated executable module in the generic workbench')
 p.add_argument('--session', type=Path, help='reuse an isolated /tmp/enki-clim-* compiler snapshot')
 p.add_argument('--measure-memory', action='store_true', help='sample test-process resident KiB every 250 ms')
 p.add_argument('test', nargs='?', default='medium')
@@ -97,6 +100,7 @@ if a.test == 'playground':
     manifest = json.loads((root / 'golden/manifest.json').read_text())
     for name, expected in manifest['font_sha256'].items():
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
+(work / 'src/startup-overlay.rvr').write_bytes(a.overlay.read_bytes() if a.overlay else b'')
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
     if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app'): p.error('--interactive requires demo, vector or listener-app')
@@ -105,6 +109,11 @@ if a.interactive:
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
     if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app', 'explode-app', 'time-machine-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
+if a.interactive and a.test == 'workbench-app' and a.generated_definitions:
+    if not 8 <= a.generated_definitions <= 32: p.error('--generated-definitions must be 8..32')
+    script = ('(#bind app (#module clim-workbench-app))\n(#bind model (#module clim-definition-model))\n'
+              '(#bind std (#module std))\n(#import std)\n'
+              f'(app:run-with (snoc (model:generate {a.generated_definitions}) (app:services 0)) 0 [])\n')
 studio = None
 if a.test in ('studio-app', 'studio-gpu', 'explode-app', 'explode-gpu', 'time-machine-app', 'time-machine-gpu'):
     from studio import StudioCompiler
@@ -159,5 +168,11 @@ for phase, args, source in phases:
         print(log[-5000:])
         raise SystemExit('missing completion marker')
 if a.test == 'playground': compare(root, work)
+if a.overlay_store:
+    a.overlay_store.mkdir(parents=True, exist_ok=True)
+    for artifact in (work / 'src/overlays').glob('*.rvr'):
+        target = a.overlay_store / artifact.name
+        shutil.copy2(artifact, target)
+        print(f'Saved overlay: {target.resolve()}')
 if studio: studio.close()
 print(f'CLIM {a.test} passed')

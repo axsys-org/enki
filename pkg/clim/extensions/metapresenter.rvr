@@ -7,7 +7,7 @@
                 (And (Eq (_1 (_0 candidate)) "Presenter")
                   (includes (Eq (_1 candidate)) ["selected" "shadowed" "view"]))) (_3 trace)))
              (scope (local (_3 (_0 trace)) scope-type [])))
-         (graph-layout "Provenance"
+         (graph-layout-with [1 480 104] "Provenance"
            (Weld [(present scope "Summary" "scope")]
              (map (lambda (candidate)
                (present (interface-definition (_0 candidate)) "Base"

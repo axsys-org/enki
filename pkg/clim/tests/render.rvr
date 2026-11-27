@@ -45,6 +45,11 @@
   (define stroke-pixels (r:render device pso context 32 32 g:one stroked))
   assert(Equal 4278190335 (n:load32 (Mul 4 (Add 16 (Mul 16 32))) stroke-pixels))
   assert(Equal 0 (n:load32 (Mul 4 (Add 16 (Mul 8 32))) stroke-pixels))
+  ;; Thin vertical edges also occur in the source-authored provenance graph.
+  (define vertical (m:stroke [("Move" (p 16 24)) ("Line" (p 16 8))]
+    [g:one g:zero g:zero g:one] (m:pen g:one "Miter" "Butt" (g:integer 4))))
+  (define vertical-pixels (r:render device pso context 32 32 g:one vertical))
+  assert(Gt (n:load32 (Mul 4 (Add 16 (Mul 16 32))) vertical-pixels) 0)
   (define baseline (n:value "GfxResourceStats" [] []))
   (Seq baseline 0)
   (foldl (lambda (unused i)

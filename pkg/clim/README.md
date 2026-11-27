@@ -565,21 +565,25 @@ selects, Tab traverses panes, scrolling moves the focused editor/documentation v
 an acquisition/palette or closes the frame. Resize and safe-area events relayout
 logical panes. Display and caret geometry share paragraph source positions.
 
-F4 opens the selected presenter's source in documentation. F9 previews a scoped
-alternate, F10 activates it, F11 reverts, F3 deliberately previews a failing
-presenter, and F12 enters recovery through a binding independent of the registry.
-The inspector displays the selected semantic object and resolved presenter
-revision; `clim-meta.inspect` exposes the full occurrence and resolution trace.
-Changing the active registry increments its dependency epoch and redraws the
-live frame. Failed preview leaves the last working frame definitions intact.
+F4 explains the selected visible occurrence, including its executable presenter,
+source, candidates, scope and dependencies. Click a presenter definition and use
+F7 to edit its actual source. F9 compiles and previews the editor buffer in an
+isolated registry; F10 activates the candidate set. F3 discovers/cycles views,
+Ctrl-F6 opens a second textual semantic pane, and F1 resolves typed commands from
+the current registry. F11 rolls back, Shift-F11 disables/enables stored overlay
+definitions, and F12 enters independent recovery. Shift-F8 saves and exports the
+overlay through the namespace authorization path.
 
-The replacement M9 capstone is **not complete**. The F9 path above still uses
-the precompiled alternate. Runtime source compilation, atomic candidate sets,
-exact resolution evidence and semantic self-inspection now have backend tests;
-they are not yet connected to the native operator flow. See
-[`M9_STATUS.md`](M9_STATUS.md) for observed results, the evaluation-containment
-blocker, and the unfulfilled gates. The runtime compiler adapter requires Reaver
-commit `c9f99f28` or later and a fresh compiler session.
+The replacement M9 capstone connects source authoring, typed acquisition,
+translation, self-inspection and durable overlays to this existing frame. Clean
+startup installs only generic inspectors and editing tools. Dependency analysis,
+its path command/translator, and the custom provenance presenter are authored
+live from the source materials in `extensions/`. Follow
+[`M9_OPERATOR.md`](M9_OPERATOR.md) for the exact sequence and saved-overlay launch
+commands; [`M9_STATUS.md`](M9_STATUS.md) records acceptance results and limits.
+The compiler adapter and `TryTimed` wrapper require Reaver commit `50d064b8` or
+later and a fresh compiler session. Timed extension evaluation is cooperative;
+it cannot preempt an arbitrary native call.
 
 The independent `clim-source-tools` module contributes Shrine type descriptors,
 presentation, typed command and translator without a frame definition. Its
