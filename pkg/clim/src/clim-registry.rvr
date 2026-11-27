@@ -41,4 +41,31 @@
            (tied (filter (lambda (entry) (Equal best (rank entry))) ranked)))
       (If (Eq 1 (Sz tied)) ("Resolved" (_0 tied) trace)
         ("Ambiguous" (sort-nat (map _0 tied)) trace)))))
-(#export entry install revoke prefix rank eligible resolve)
+;; Evidence is captured against the same immutable registry as selection. Keep
+;; executable entries, not just names: two scopes may use the same id/revision.
+;; Evidence=[request registryPin outcome candidates]; candidate=[entry reason].
+(define (resolve-with-trace registry kind type view scope applicable)
+  (define checked (map (lambda (entry)
+    (define reason (cond
+      ((Ne (_1 entry) kind) "kind")
+      ((Nil (prefix (_2 entry) scope)) "scope")
+      ((And (Sz (_3 entry)) (Nil (Equal (_3 entry) [type]))) "type")
+      ((And (Sz (_4 entry)) (Nil (Equal (_4 entry) [view]))) "view")
+      (else (let ((answer (Try applicable entry)))
+        (cond ((Hd answer) "applicability-failed")
+          ((Nil (_0 answer)) "inapplicable") (else "eligible"))))))
+    [entry reason]) registry))
+  (define accepted (map _0 (filter (lambda (row) (Eq (_1 row) "eligible")) checked)))
+  (define result (resolve accepted kind type view scope (lambda (entry) 1)))
+  (define best (If (Sz accepted) (rank (_0 (sort (lambda (a b)
+    (compare (rank b) (rank a))) accepted))) []))
+  (define evidence (map (lambda (row)
+    [(_0 row) (If (Ne (_1 row) "eligible") (_1 row)
+      (If (Nil (Equal (rank (_0 row)) best)) "shadowed"
+        (If (Eq (Hd result) "Resolved") "selected" "ambiguous")))]) checked))
+  [result [[kind type view scope] (Pin registry) (Hd result) evidence]])
+(define (views registry type scope)
+  (sort-nat (foldl (lambda (out entry)
+    (If (And (eligible entry "Presenter" type (_0 (_4 entry)) scope) (Sz (_4 entry)))
+      (If (includes (Eq (_0 (_4 entry))) out) out (snoc (_0 (_4 entry)) out)) out)) [] registry)))
+(#export entry install revoke prefix rank eligible resolve resolve-with-trace views)

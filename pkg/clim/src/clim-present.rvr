@@ -38,7 +38,8 @@
     (define id (identity ref))
     (define cycle (includes (Equal id) seen))
     (define status (snapshot ref))
-    (define resolution (registry:resolve definitions "Presenter" (type ref) view scope (lambda (entry) 1)))
+    (define evidence (registry:resolve-with-trace definitions "Presenter" (type ref) view scope (lambda (entry) 1)))
+    (define resolution (_0 evidence))
     (define selected (Eq (Hd resolution) "Resolved"))
     (define definition (If selected (_0 resolution) []))
     (define result
@@ -46,7 +47,9 @@
         (cycle ("Diagnostic" "cycle"))
         ((Or (Ge depth 8) (Nil budget)) ("Diagnostic" "presentation-budget"))
         ((Eq (Hd resolution) "Ambiguous") ("Diagnostic" "ambiguous-presenter"))
-        (selected (let ((answer (Try (lambda (unused) ((Ix 9 definition) ref view)) 0)))
+        (selected (let ((answer (Try (lambda (unused)
+          (define output ((Ix 9 definition) ref view))
+          (DeepSeq output output)) 0)))
           (If (Hd answer) ("Diagnostic" "presenter-failed") ("Output" (_0 answer)))))
         (else ("Output" (generic ref view)))))
     (define diagnostic (Eq (Hd result) "Diagnostic"))
@@ -63,7 +66,8 @@
     (define record (records:make key (_1 own) (_2 own) (_3 own) (Weld (_4 own) (_0 children))
       (g:rect g:zero g:zero (_2 (_5 own)) (_4 children)) []
       (snoc ["presentation" here] (_8 own))))
-    [record (Weld [[here ref view (If selected [(_0 definition) (_6 definition)] []) resolution]] (_1 children))
+    [record (Weld [[here ref view (If selected [(_0 definition) (_6 definition)] []) resolution
+      [(_1 evidence) id scope [key path] [(_0 status) (_1 status)]]]] (_1 children))
       (Weld (If diagnostic [[here (_0 result)]] []) (_2 children)) (_3 children)])))
     (walk ref view key [] [] 0 256)))
 (define (at published point)
