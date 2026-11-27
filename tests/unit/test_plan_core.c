@@ -389,6 +389,87 @@ TEST(nat, from_decimal_roundtrip) {
 
 /* ── Heap / collector ──────────────────────────────────────────────────── */
 
+/* Fill one reservation with a rooted cyclic row and unreachable garbage.
+ * No intervening reserve: exact occupancy also works under GC stress. */
+static void gc_fill_live_row(pl_thread* t, size_t live_cells) {
+  size_t argc = live_cells - PL_APP_CELLS(0);
+  pl_val* args = calloc(argc, sizeof(*args));
+  ASSERT_NOT_NULL(args);
+  for (size_t i = 0; i < argc; i++)
+    args[i] = 42;
+  pl_gc_reserve(t, t->heap->cells);
+  pl_val row = pl_mk_app_from(t, 0, (uint32_t)argc, args);
+  pl_app_args(pl_ptr(row))[0] = row;
+  pl_vpush(t, row);
+  free(args);
+  (void)pl_bump(t, pl_gc_headroom(t));
+}
+
+TEST(gc, grows_at_three_quarters_survival) {
+  const size_t capacities[] = {4096, 4097};
+  for (size_t c = 0; c < sizeof(capacities) / sizeof(capacities[0]); c++) {
+    size_t capacity = capacities[c];
+    size_t threshold = capacity - capacity / 4;
+    for (size_t live = threshold - 1; live <= threshold + 1; live++) {
+      pl_heap* heap = pl_heap_new(capacity, NULL);
+      pl_thread* t = pl_thread_new(heap);
+      pl_thread* other = pl_thread_new(heap);
+      gc_fill_live_row(t, live);
+      pl_vpush(other, t->vstack[0]);
+      pl_gc_collect_now(t);
+      ASSERT_EQ(heap->cells > capacity, live >= threshold);
+      ASSERT_EQ(pl_gc_live_cells(heap), live);
+      ASSERT_EQ(t->vstack[0], other->vstack[0]);
+      pl_cell* row = pl_ptr(t->vstack[0]);
+      ASSERT_EQ(pl_hdr_cells(row[0]), live);
+      ASSERT_EQ(pl_app_args(row)[0], t->vstack[0]);
+      ASSERT_EQ(pl_app_args(row)[pl_app_n(row) - 1], 42);
+      size_t grown = heap->cells;
+      pl_gc_collect_now(t);
+      ASSERT_EQ(heap->cells, grown);
+      ASSERT_EQ(t->vstack[0], other->vstack[0]);
+      ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], t->vstack[0]);
+      pl_thread_free(other);
+      pl_thread_free(t);
+      pl_heap_free(heap);
+    }
+  }
+}
+
+TEST(gc, pressure_and_reserve_collections_grow_live_heaps) {
+  for (size_t mode = 0; mode < 3; mode++) {
+    pl_heap* heap = pl_heap_new(65536, NULL);
+    pl_thread* t = pl_thread_new(heap);
+    gc_fill_live_row(t, 49152);
+    size_t need = mode == 2 ? 3 * heap->cells : 1;
+    if (mode == 0)
+      ASSERT(pl_gc_collect_if_pressure(t, 1));
+    else
+      pl_gc_reserve(t, need);
+    ASSERT(heap->cells > 65536);
+    ASSERT(pl_gc_headroom(t) >= need);
+    ASSERT_EQ(pl_gc_live_cells(heap), 49152);
+    ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], t->vstack[0]);
+    pl_thread_free(t);
+    pl_heap_free(heap);
+  }
+}
+
+TEST(gc, trim_preserves_growth_headroom) {
+  pl_heap* heap = pl_heap_new(262144, NULL);
+  pl_thread* t = pl_thread_new(heap);
+  gc_fill_live_row(t, 53248);
+  pl_gc_trim(t);
+  ASSERT(heap->cells < 262144);
+  ASSERT(pl_gc_live_cells(heap) < heap->cells - heap->cells / 4);
+  size_t trimmed = heap->cells;
+  pl_gc_collect_now(t);
+  ASSERT_EQ(heap->cells, trimmed);
+  ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], t->vstack[0]);
+  pl_thread_free(t);
+  pl_heap_free(heap);
+}
+
 static pl_val test_pin_proxy(pl_thread* t, pl_val body) {
   size_t base = t->vsp;
   pl_vpush(t, body);

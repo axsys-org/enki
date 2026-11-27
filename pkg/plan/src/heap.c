@@ -576,7 +576,7 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
   h->free = gc.target_free;
 }
 
-static void pl_gc_collect(pl_thread* t, pl_heap* h) {
+static void pl_gc_scavenge(pl_thread* t, pl_heap* h) {
   pl_space_reuse(h->to, h->cells);
   pl_collect_into(t, h, h->to);
   pl_cell* old_from = h->from;
@@ -606,6 +606,17 @@ static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
   pl_space_free(old_to, old_cells);
 }
 
+static void pl_gc_collect(pl_thread* t, pl_heap* h, size_t need_cells) {
+  pl_gc_scavenge(t, h);
+  /* A mostly-live semispace otherwise keeps copying the same survivors for
+   * very little allocation. Compare against ceil(3*cells/4) without overflow.
+   * Include the pending reserve in the same growth, avoiding a third copy
+   * when a large allocation also exceeds the newly available headroom. */
+  if (h->live_cells >= h->cells - h->cells / 4 ||
+      need_cells > (size_t)(h->limit - h->free))
+    pl_gc_grow(t, h, need_cells);
+}
+
 void pl_invariant_failed(const char* file, int line, const char* func,
                          const char* what) {
   fprintf(stderr, "%s:%d: %s: Assertion failed: %s\n", file, line, func, what);
@@ -615,14 +626,11 @@ void pl_invariant_failed(const char* file, int line, const char* func,
 
 void pl_gc_reserve_slow(pl_thread* t, size_t cells) {
   pl_heap* h = t->heap;
-#ifdef PL_GC_STRESS
-  pl_gc_collect(t, h);
-#endif
+#ifndef PL_GC_STRESS
   if (ax_likely(h->free + cells <= h->limit))
     return;
-  pl_gc_collect(t, h);
-  if (h->free + cells > h->limit)
-    pl_gc_grow(t, h, cells);
+#endif
+  pl_gc_collect(t, h, cells);
   ax_assume(h->free + cells <= h->limit, "heap exhausted after grow");
 }
 
@@ -645,19 +653,21 @@ bool pl_gc_collect_if_pressure(pl_thread* t, size_t allocation_floor_cells) {
                          : allocation_floor_cells;
   if (allocated_cells == 0 || allocated_cells < threshold)
     return false;
-  pl_gc_collect(t, h);
+  pl_gc_collect(t, h, 0);
   return true;
 }
 
 void pl_gc_collect_now(pl_thread* t) {
-  pl_gc_collect(t, t->heap);
+  pl_gc_collect(t, t->heap, 0);
 }
 
 void pl_gc_trim(pl_thread* t) {
   pl_heap* h = t->heap;
-  pl_gc_collect(t, h);
+  pl_gc_collect(t, h, 0);
   size_t want = 4096;
-  while (want < h->live_cells + 4096)
+  /* Keep the same live-set slack as growth, rather than trimming a large
+   * live set back above the automatic-growth threshold. */
+  while (want < h->live_cells + h->live_cells / 2 + 4096)
     want *= 2;
   if (want >= h->cells)
     return;
