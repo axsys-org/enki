@@ -22,6 +22,9 @@
 (#bind frame (#module clim-frame))
 (#bind geometry (#module clim-geometry))
 (#bind jobs (#module clim-jobs))
+(#bind goo (#module clim-goo))
+(#bind goo-world (#module clim-goo-world))
+(#bind goo-check (#module clim-goo-check))
 (#bind ui-prefs (#module clim-ui-preferences))
 (#bind ui-paint (#module clim-ui-material))
 (#bind ui-workbench (#module clim-ui-workbench))
@@ -63,12 +66,19 @@
   (define card ((constructor core ["feet" "request"]) wire body))
   assert((tool core ["feet" "request" "admitted"]) card)
   (Send parent card)
-  (letrec ((await (lambda (unused)
+  (letrec ((await (lambda (waiting)
     (define incoming (Recv 0))
     (define reply (_0 incoming))
-    (DeepSeq (map CloseHandle (_1 incoming)) 0)
     (If (And (Equal (Hd reply) (constructor core ["feet" "reply"])) (Equal (_0 reply) wire))
-      (_1 reply) (await 0))))) (await 0)))
+      (begin
+        (DeepSeq (map CloseHandle (_1 incoming)) 0)
+        ;; Worker completions and action replies may precede a capture reply.
+        ;; Replay them after the synchronous request, retaining capability ownership.
+        (DeepSeq (map (lambda (message)
+          (SendCaps 0 (_0 message) (_1 message))
+          (DeepSeq (map CloseHandle (_1 message)) 0)) waiting) 0)
+        (_1 reply))
+      (await (snoc incoming waiting)))))) (await [])))
 (define (capture core parent)
   (request core parent (path ["clim" "capture"]) (constructor core ["feet" "query" "snapshot"])))
 (define (commit core parent expected commands)
@@ -208,6 +218,8 @@
 ;; bootstrap helm capability, and edits are literal data commands only.
 (define (services core initial)
   (define parent (_1 initial))
+  (define goo-bridge (Ix 6 core))
+  (define goo-worker (If (Sz goo-bridge) (jobs:start 0) 0))
   (define state (_1 (capture core parent)))
   (Seq state 0)
   (define target (Weld [(_0 state)] (path ["app" "workbench" "document"])))
@@ -231,7 +243,9 @@
     (define value (_0 payload))
     (If (And (Equal (Hd value) (constructor core ["feet" "changed"]))
       (Gt (_0 (_0 value)) (_0 (revision core (_2 current)))))
-      (refresh core parent current) current))
+      (let ((updated (refresh core parent current)))
+        (If (Sz goo-bridge) (goo-world:refresh goo-bridge goo-worker updated) updated))
+      (If (Sz goo-bridge) (goo-world:receive goo-bridge goo-worker current payload) current)))
   (define (evaluate environment text)
     (define capabilities ((tool core ["compiler_services" "get"]) environment))
     (If (Nil (some? core capabilities)) (error "compiler-services-unavailable")
@@ -245,10 +259,19 @@
           (Up 1 (editor:state (native:bar (_3 (model:entry ref))) (_0 (revision core (_2 current))))
             (Up 0 (frame:focus (_0 current) "editor")
               (ext:status current "Published source (read only); select the workbench document to edit"))))))))
-  [api (read-page core) evaluate graph [message (choose-path core) parent source]])
+  (define (choose current target)
+    (If (goo:dirty? current) (goo:message current "Save the Goo draft before opening another record")
+      (let ((next (choose-path core (goo:leave current) target)))
+        (If (And (Sz goo-bridge) (ok? core (record-at core (_2 next) target)))
+          (goo-world:open goo-bridge goo-worker next target) next))))
+  (define (activate current recipe node)
+    (goo-world:activate goo-bridge parent current recipe node))
+  [api (read-page core) evaluate graph [message choose parent source activate (lambda (unused) (If (Sz goo-bridge) (jobs:close goo-worker) 0))]])
 (define (run core initial self)
-  (define result (app:run-with (services core initial) 0 []))
+  (define supplied (services core initial))
+  (define result (app:run-with supplied 0 []))
   (Seq result 0)
+  ((Ix 5 (_4 supplied)) 0)
   (subscribe core (_1 initial) 0 0)
   ;; The root service remains enrolled until the world stops. Closing the view
   ;; releases the native window and stops all UI refresh work.
@@ -353,6 +376,9 @@
       assert(Ix 16 opened)
       assert(Gt (native:bar-size (Ix 8 (_1 opened))) 0)
       (define dirty (Up 1 (editor:state (native:bar "Uncommitted editor draft") (_0 (revision core (_2 before)))) browsed))
+      ;; Synchronous requests now preserve unrelated notifications. Discard the
+      ;; setup commits' already-delivered messages before measuring this burst.
+      (DeepSeq (map (lambda (message) (map CloseHandle (_1 message))) (jobs:poll 1024)) 0)
       (subscribe core parent 1 (_0 (revision core (_2 before))))
       assert(WriteFile "world-await-mcp" (native:bar "ready"))
       ;; Hold consumption until three independent external commits complete.
@@ -432,7 +458,13 @@
   (subscribe core parent 0 0)
   0)
 (define (start core node parent arguments)
-  (define entry (If (Equal (_0 arguments) "check") (check core) (run core)))
+  (define entry (cond ((Equal (_0 arguments) "check") (check core))
+    ((Equal (_0 arguments) "goo-check") (lambda (initial self)
+      (define checked (Try (lambda (unused) (goo-check:run (Ix 6 core) (services core initial))) 0))
+      (If (Hd checked)
+        (begin (Trace ["GOO-CHECK-FAILED" checked] 0)
+          (WriteFile "goo-check.failed" (native:bar "Goo acceptance failed; inspect world.log"))) 0)))
+    (else (run core))))
   (SendCaps parent ((constructor core ["helm" "startup" "register"]) [node] entry) [0])
   (define reply (Recv 0))
   (DeepSeq (map CloseHandle (_1 reply)) 0)
@@ -441,6 +473,6 @@
   ;; Keep the UI-owner scheduler available. Blocking stdin on the root actor
   ;; prevents it from servicing graphics requests from the workbench foot.
   (letrec ((wait (lambda (unused) (Seq (Recv 0) (wait 0))))) (wait 0)))
-(#export link path tool constructor some none some? ok? revision capture commit subscribe read-page
+(#export request link path tool constructor some none some? ok? revision capture commit subscribe read-page
   snapshot-at record-at slot-at document text-command save definition definitions
   definition-model choose-path refresh services run start)

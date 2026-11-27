@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import signal
 signal.signal(signal.SIGTERM, lambda *unused: sys.exit(143))
 
@@ -20,9 +21,15 @@ p.add_argument('--wisp', type=Path, default=ROOT.parents[1] / 'build/nogfx-relea
 p.add_argument('--port', type=int, default=8130)
 p.add_argument('--font', type=Path, default=os.environ.get('ENKI_TEST_FONT'))
 p.add_argument('--check', action='store_true')
+p.add_argument('--mount', action='append', default=[], help='Additional Eden mount (for Goo, use shuin-chat)')
+p.add_argument('--goo-check', action='store_true', help='Exercise the real Shuin Goo views and subscription flow')
 p.add_argument('--timeout', type=int, default=2400)
 a = p.parse_args()
 a.world, a.reaver, a.wisp = a.world.resolve(), a.reaver.resolve(), a.wisp.resolve()
+if a.goo_check:
+    a.check = True
+    if 'shuin-chat' not in a.mount:
+        a.mount.append('shuin-chat')
 if not 1 <= a.port <= 65535:
     p.error('--port must be 1..65535')
 if not a.font or not a.font.is_file():
@@ -40,9 +47,14 @@ if resuming:
     saved = json.loads(descriptor.read_text())
     if saved['port'] != a.port:
         p.error(f'This world uses --port {saved["port"]}')
-    if saved['check'] != a.check:
+    if saved['check'] != a.check or saved.get('goo_check', False) != a.goo_check:
         p.error('Use a separate world directory for acceptance tests')
-selected = select(a.reaver / 'extras', ['mcp'])
+mount_names = ['mcp', *a.mount]
+if resuming:
+    if a.mount and mount_names != saved.get('mounts', ['mcp']):
+        p.error('Mounts must match the saved world; use a fresh world to add mounts')
+    mount_names = saved.get('mounts', ['mcp'])
+selected = select(a.reaver / 'extras', mount_names)
 if not resuming:
     template = stage_modules(str(a.wisp), stage(str(a.wisp), False, a.timeout),
                              ['std', 'plangrm', 'eden', 'foil-bootstrap'], a.timeout)
@@ -63,7 +75,7 @@ if font_target.exists():
 shutil.copyfile(a.font, font_target)
 (a.world / 'src/startup-overlay.rvr').write_bytes(b'')
 logpath = a.world / 'world.log'
-for marker in ['world-check.done', 'world-await-mcp', 'world-await-unsubscribed', 'world-unsubscribed-written', 'world-subscription-written']:
+for marker in ['world-check.done', 'world-await-mcp', 'world-await-unsubscribed', 'world-unsubscribed-written', 'world-subscription-written', 'goo-await-external', 'goo-check.failed']:
     (a.world / 'src' / marker).unlink(missing_ok=True)
 def mcp(name, arguments):
     import urllib.request
@@ -79,7 +91,11 @@ def mcp(name, arguments):
     return result['structuredContent']
 
 with contextlib.ExitStack() as cleanup:
-    prepared = prepare(selected, a.world, False, cleanup, {'node': '("x" 17)', 'timeout': a.timeout}, require_sources=not resuming)
+    # Mount host output is process-local. A fresh bag on resume avoids collisions
+    # with generated assets; private host files still live in this file root.
+    host_work = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='.hosts-', dir=a.world)))
+    (host_work / 'src').symlink_to(a.world / 'src', target_is_directory=True)
+    prepared = prepare(selected, host_work, False, cleanup, {'node': '0x11', 'timeout': a.timeout}, require_sources=not resuming)
     specs = [] if resuming else runtime_specs(prepared, a.world / 'src')
     scanner = cleanup.enter_context(ScanBridge(prepared, a.world / 'src'))
     env = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'))
@@ -100,7 +116,7 @@ with contextlib.ExitStack() as cleanup:
     ui_compiler.start()
     cleanup.callback(ui_compiler.close)
     command = [str(a.wisp), '--file-root', str(a.world / 'src'), 'snap', 'root', '_']
-    mode = 'check' if a.check else 'interactive'
+    mode = 'goo-check' if a.goo_check else ('check' if a.check else 'interactive')
     if resuming:
         hosts = [[m.name, args] for m, _, args, _ in prepared] + [['clim', [mode]]]
         command += [str(scanner.port), scanner.token, json.dumps(hosts)]
@@ -123,6 +139,32 @@ with contextlib.ExitStack() as cleanup:
             deadline = time.monotonic() + a.timeout
             checked_commit = checked_unsubscribe = launch_ready = False
             while process.poll() is None:
+                if a.goo_check and not checked_commit and (a.world / 'src/goo-await-external').exists():
+                    import urllib.parse
+                    import urllib.request
+                    target = '/0x11/app/shuin_reflection/note'
+                    view = '/0x11/gov/shuin_reflection/variant'
+                    render_request = urllib.request.Request(f'http://127.0.0.1:{a.port}/shuin/render',
+                        urllib.parse.urlencode({'target': target, 'view': view}).encode(),
+                        {'Content-Type': 'application/x-www-form-urlencoded'})
+                    with urllib.request.urlopen(render_request, timeout=60) as response:
+                        bound = json.load(response)
+                    snap = bound['snapshot']
+                    def controls(nodes):
+                        for node in nodes:
+                            yield node
+                            yield from controls(node['children'])
+                    control = next(node['id'] for node in controls(bound['nodes'])
+                                   if node['kind'] == 'action' and node['text'] == 'Excited' and node['invoke'])
+                    body = urllib.parse.urlencode({'op': 'act', 'target': target, 'subject': snap['target'],
+                        'view': view, 'control': control, 'expected': snap['expected'],
+                        'displayed': snap['displayed'], 'publication': snap['publication'],
+                        'input:$invocation': 'clim-external-choice'}).encode()
+                    request = urllib.request.Request(f'http://127.0.0.1:{a.port}/goo/act', body,
+                        {'Content-Type': 'application/x-www-form-urlencoded'})
+                    with urllib.request.urlopen(request, timeout=60) as response:
+                        assert response.status == 200
+                    checked_commit = True
                 if a.check and not checked_commit and (a.world / 'src/world-await-mcp').exists():
                     doc = mcp('read', {'path': '/0x11/app/workbench/document'})
                     assert doc['exists'] and doc['properties']['/text'] == 'Native workbench commit', doc
@@ -141,9 +183,11 @@ with contextlib.ExitStack() as cleanup:
                     checked_unsubscribe = True
                 output = logpath.read_text(errors='replace')
                 if 'SHRINE-WORKBENCH-READY' in output:
-                    descriptor.write_text(json.dumps({'port': a.port, 'check': a.check}) + '\n')
+                    descriptor.write_text(json.dumps({'port': a.port, 'check': a.check, 'goo_check': a.goo_check, 'mounts': mount_names}) + '\n')
                 launch_ready = 'SHRINE-WORKBENCH-UI-READY' in output
-                if a.check and ('("error"' in output or 'wisp: runtime error:' in output):
+                if a.check and (('wisp: runtime error:' in output) or ('Mount publication failed' in output)
+                        or (not a.goo_check and '("error"' in output)
+                        or (a.world / 'src/goo-check.failed').exists()):
                     raise RuntimeError(f'World check failed: {output[-4000:]}')
                 if a.check and (a.world / 'src/world-check.done').exists():
                     print((a.world / 'src/world-check.done').read_text(), flush=True)
