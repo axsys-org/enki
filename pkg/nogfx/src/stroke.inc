@@ -45,22 +45,44 @@ V stroke_path(Ctx& c, const V& d) {
                      FT_Pos(std::llround(p.y * units))};
   };
   bool active = false;
+  bool empty = false;
   for (size_t i = 0; i < path.count; ++i) {
     const auto& s = path.segments[i];
     if (s.op == SF_MOVE) {
       if (active)
         check(FT_Stroker_EndSubPath(state.stroker));
       bool closed = false;
+      bool drawable = false;
+      auto p = point(s.p[0]);
       for (size_t j = i + 1; j < path.count && path.segments[j].op != SF_MOVE;
-           ++j)
+           ++j) {
         if (path.segments[j].op == SF_CLOSE) {
           closed = true;
           break;
         }
-      auto p = point(s.p[0]);
+        const auto& next = path.segments[j];
+        unsigned count = next.op == SF_LINE ? 1 : next.op == SF_QUAD ? 2 :
+                         next.op == SF_CUBIC ? 3 : 0;
+        require(count, "invalid stroke segment");
+        for (unsigned k = 0; k < count; ++k) {
+          auto q = point(next.p[k]);
+          drawable |= q.x != p.x || q.y != p.y;
+        }
+      }
+      // EndSubPath is unsafe when FreeType has never emitted a segment.
+      // Include fixed-point rounding here: tiny contours can also collapse.
+      empty = !drawable;
+      active = false;
+      if (empty)
+        continue;
       check(FT_Stroker_BeginSubPath(state.stroker, &p, !closed));
       active = true;
     } else {
+      if (empty) {
+        if (s.op == SF_CLOSE)
+          empty = false;
+        continue;
+      }
       require(active, "stroke contour must begin with Move");
       if (s.op == SF_LINE) {
         auto p = point(s.p[0]);
@@ -82,6 +104,8 @@ V stroke_path(Ctx& c, const V& d) {
     check(FT_Stroker_EndSubPath(state.stroker));
   FT_UInt points = 0, contours = 0;
   check(FT_Stroker_GetCounts(state.stroker, &points, &contours));
+  if (!points)
+    return val(sf_path{nullptr, 0, SF_NONZERO});
   require(points <= 30000 && contours <= 30000, "stroke complexity limit");
   check(
       FT_Outline_New(state.library, points, FT_Int(contours), &state.outline));
