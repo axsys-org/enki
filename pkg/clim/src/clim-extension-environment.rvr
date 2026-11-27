@@ -1,0 +1,18 @@
+;; Read-only capabilities available to all workbench-authored definitions.
+;; Domain adapters describe values; there are no native resources or frame IDs.
+(#bind std (#module std))
+(#import std)
+(#bind model (#module clim-definition-model))
+(#bind reflect (#module clim-reflect))
+(#bind graph (#module clim-graph-layout))
+(define bindings
+  [["definition-type" model:definition-type] ["reference-type" model:reference-type]
+   ["path-type" model:path-type] ["interface-type" reflect:definition-type]
+   ["explanation-type" reflect:explanation-type]
+   ["node" model:node] ["nodes" model:nodes] ["node-model" model:node-model]
+   ["node-index" model:node-index] ["node-name" model:name]
+   ["dependencies" model:dependencies] ["edge" model:edge] ["reference-target" model:target]
+   ["dependency-path" model:path] ["interface-definition" reflect:definition]
+   ["graph-layout" graph:layout]
+   ["present" (lambda (ref view key) [ref view key])]])
+(#export bindings)

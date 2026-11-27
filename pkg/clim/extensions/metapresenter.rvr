@@ -1,0 +1,21 @@
+(let ((scope-type (brand [["x" 1] ["ts" "local"] ["ts" "RegistryScope"]] 1))
+      (relation-type (brand [["x" 1] ["ts" "local"] ["ts" "RegistryRelation"]] 1)))
+ [["compact-provenance" "Presenter" [explanation-type] ["Summary"] 0
+   (lambda (ref view)
+     (let ((trace (_0 (_4 (_0 ref)))))
+       (let ((candidates (filter (lambda (candidate)
+                (And (Eq (_1 (_0 candidate)) "Presenter")
+                  (includes (Eq (_1 candidate)) ["selected" "shadowed" "view"]))) (_3 trace)))
+             (scope (local (_3 (_0 trace)) scope-type [])))
+         (graph-layout "Provenance"
+           (Weld [(present scope "Summary" "scope")]
+             (map (lambda (candidate)
+               (present (interface-definition (_0 candidate)) "Base"
+                 [(_0 (_0 candidate)) (_2 (_0 candidate))])) candidates))
+           (gen (Sz candidates) (lambda (i)
+             [(present (local [(interface-definition (_0 (Ix i candidates))) scope (_1 (Ix i candidates))]
+                 relation-type []) "Summary" ["relation" i]) (Inc i) 0]))))))]
+  ["registry-scope" "Presenter" [scope-type] ["Summary"] 0
+   (lambda (ref view) [(strcat (Weld ["Scope "] (map (lambda (part) (strcat [part "/"])) (_0 ref)))) []])]
+  ["registry-relation" "Presenter" [relation-type] ["Summary"] 0
+   (lambda (ref view) [(_2 (_0 ref)) []])]])

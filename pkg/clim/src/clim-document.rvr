@@ -5,5 +5,5 @@
 (define (load unused)
   (define module (namespace:compile "clim/document"))
   (define (entry name) (foil:source-entry-val ["clim_document" name] module))
-  [(entry "initial") (entry "read") (entry "save")])
+  [(entry "initial") (entry "read") (entry "save") (entry "save_as")])
 (#export load)
