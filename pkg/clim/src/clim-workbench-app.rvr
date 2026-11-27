@@ -313,4 +313,4 @@
     (define state (wb:state (_0 services) (_1 services)))
     (prepare [] state (input:state 0) 1 (Ix 8 (_1 state)) [0 0]))))
 (define (run ticks trace) (run-with (services 0) ticks trace))
-(#export services run-with run snapshot)
+(#export services run-with run snapshot with-workbench)

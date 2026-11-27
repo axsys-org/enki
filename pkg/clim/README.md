@@ -664,3 +664,30 @@ sRGB images for inspection. Readback is confined to that test. `studio-app`
 replays orbiting, sliders, notebook selection/navigation, all three tabs and pane
 isolation without readback. The window acceptance test also checks that opening
 a window attaches its native input host before any caller reads the surface ID.
+
+## Workbench explosion demo
+
+`explode-app` boots into the ordinary, editable workbench. **F3** lifts its
+current five panes and status output into an exploded 3D view; F3 again brings
+them back and restores editing. Escape also reassembles from the exploded view.
+The window title carries the shortcut, so there is no separate studio screen.
+
+```sh
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --timeout 900 --gpu --forbid-readback --interactive explode-app
+```
+
+Every explosion captures the current pane drawings into GPU buffers once.
+While exploded, editing is suspended; reassembly restores the same workbench
+state. Resizing during the animation is applied to the live layout on return.
+The 750 ms camera/separation animation runs in Metal from absolute monotonic
+seconds in the uniforms, together with the toggle timestamp and starting/target
+amounts. No per-frame delta integration, CPU pane transforms, or readback is
+involved. Pressing F3 mid-transition reverses continuously.
+
+`explode-model` tests absolute timing and reversal; `explode-gpu` compares flat,
+intermediate, exploded and reassembled pixels, including shifted absolute
+clocks. `explode-app` replays explosion/reassembly, evaluates in the restored
+workbench, captures it again, and checks cleanup while still exploded. Run the
+latter with `--gpu --forbid-readback`.

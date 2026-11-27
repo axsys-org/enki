@@ -133,7 +133,46 @@ float3 pane_scene(float2 uv, constant Studio& u) {
     float3 c=tex.rgb+pane*(1-tex.a);
     return c*(selected==int(u.explode.y)?1.15:.85);
 }
+// Full-window live-workbench transition. viewport.z is absolute time;
+// pointer.xyz is [toggle time, starting amount, target amount]. No CPU camera
+// animation or accumulated delta is involved. Reversals start at the current
+// eased amount, preserving position when F3 is pressed during a transition.
+float3 workbench_scene(float2 pixel, constant Studio& u) {
+    float t=clamp((u.viewport.z-u.pointer.x)/.75,0.0,1.0);
+    float amount=mix(u.pointer.y,u.pointer.z,t*t*(3.0-2.0*t));
+    float2 screen=pixel/u.viewport.xy*2.0-1.0;
+    screen.y=-screen.y;
+    float height=3.2*u.camera.y/u.camera.x;
+    float3 camera=float3(3.1,2.1,5.8);
+    float2 perspective=screen*float2(u.viewport.x/u.viewport.y,1.0);
+    float3 ro=mix(float3(screen.x*1.6,screen.y*height*.5,5.0),camera,amount);
+    float3 rd=normalize(mix(float3(0,0,-1),ray_direction(perspective,camera),amount));
+    float nearest=1e6; int selected=-1; float2 coord=0;
+    for(int i=0;i<int(u.explode.w);i++) {
+        float z=(float(i)-2.5)*.48*amount;
+        float distance=(z-ro.z)/rd.z;
+        float3 p=ro+rd*distance;
+        float2 q=float2(p.x/3.2+.5,.5-p.y/height)*u.camera.xy;
+        float4 bounds=u.rectangles[i];
+        if(distance>0 && distance<nearest && all(q>=bounds.xy) && all(q<bounds.zw)) {
+            nearest=distance; selected=i; coord=q;
+        }
+    }
+    float3 background=float3(.018,.026,.042)*amount;
+    if(selected<0) return background;
+    uint2 size=uint2(u.camera.zw);
+    uint2 texel=uint2(clamp(coord*float2(size)/u.camera.xy,float2(0),float2(size-1)));
+    uint rgba=u.layers[selected][texel.y*size.x+texel.x];
+    float4 tex=float4(rgba&255,(rgba>>8)&255,(rgba>>16)&255,rgba>>24)/255.0;
+    float3 tint=selected==2 ? float3(.95,.53,.18) : float3(.2,.39,.58);
+    float4 b=u.rectangles[selected];
+    float edge=min(min(coord.x-b.x,b.z-coord.x),min(coord.y-b.y,b.w-coord.y));
+    float3 backing=mix(float3(.035,.05,.075),tint,.09)*amount;
+    float3 color=tex.rgb+backing*(1-tex.a);
+    return mix(color,tint,amount*(1-smoothstep(.6,1.4,edge)));
+}
 fragment float4 studio_fragment(StudioVertex in [[stage_in]], constant Studio& u [[buffer(0)]]) {
+    if(int(u.viewport.w)==3) return float4(workbench_scene(in.position.xy,u),1);
     float2 p=in.position.xy/u.viewport.xy*float2(1200,760);
     float4 rect=int(u.viewport.w)==1 ? float4(24,104,540,532) : float4(24,104,816,532);
     float3 color=float3(.018,.024,.034);
