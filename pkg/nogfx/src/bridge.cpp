@@ -1172,11 +1172,12 @@ extern "C" ng_reply* ng_call(const char* name, ng_handle* const* handles,
                   strstr(name, "Release");
     calling_session = session;
     last_error.clear();
-    bool local = strncmp(name, "Font", 4) == 0 ||
-                 strncmp(name, "GfxDefault", 10) == 0 ||
-                 strcmp(name, "GfxGetBackend") == 0 ||
-                 strcmp(name, "GfxGetTextureFormatInfo") == 0 ||
-                 strcmp(name, "InputNoRange") == 0;
+    // Share affinity metadata with the PLAN dispatcher. CPU text analysis
+    // must remain callable from a foot/worker as well as the root actor.
+    bool local = false;
+#define NG_OP(op, ui) if (strcmp(name, op) == 0) local = !(ui);
+#include "../include/ops.def"
+#undef NG_OP
     if (!local) {
       require(main_thread(), "graphics/input must run on the UI owner");
       retire();
