@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run CLIM PLAN tests with an isolated Reaver compiler/session snapshot."""
 import argparse
+import atexit
 import hashlib
 import fcntl
 import json
@@ -94,12 +95,19 @@ if a.test == 'playground':
         assert hashlib.sha256((work / 'src' / name).read_bytes()).hexdigest() == expected, f'goldens require pinned {name}'
 script = (root / 'tests' / (a.test + '.rvr')).read_text()
 if a.interactive:
-    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app'): p.error('--interactive requires demo, vector or listener-app')
+    if a.test not in ('demo', 'vector', 'listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app'): p.error('--interactive requires demo, vector or listener-app')
     script = script.replace('(demo:run 3)', '(demo:run 0)')
     if a.test == 'vector':
         script = '(#bind app (#module clim-vector-app))\n(app:run 0 [])\n'
-    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app'):
+    if a.test in ('listener-app', 'browser-app', 'inspector-app', 'manager-app', 'interop-app', 'workbench-app', 'studio-app'):
         script = f'(#bind app (#module clim-{a.test}))\n(app:run 0 [])\n'
+studio = None
+if a.test in ('studio-app', 'studio-gpu'):
+    from studio import StudioCompiler
+    studio = StudioCompiler(root, work)
+    studio.prepare()
+    studio.start()
+    atexit.register(studio.close)
 phases = [] if a.session else [('boot', ['src/plan', 'reaver', 'main'], '')]
 if a.gpu:
     phases.append(('shaders', ['snap', 'root', '_'], (root / 'tests/shaders.rvr').read_text()))
@@ -147,4 +155,5 @@ for phase, args, source in phases:
         print(log[-5000:])
         raise SystemExit('missing completion marker')
 if a.test == 'playground': compare(root, work)
+if studio: studio.close()
 print(f'CLIM {a.test} passed')

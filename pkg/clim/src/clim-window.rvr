@@ -11,6 +11,9 @@
   (define window (n:resource "InputOpenWindow" [] [(n:bar title) width height 8224]))
   (define host (n:resource "InputSdlCreate" [] [1]))
   (define surface (n:value "InputSdlAttach" [host window] []))
+  ;; Attach before returning even when a caller only uses the rendering device
+  ;; and host. A lazy surface ID otherwise leaves native input unregistered.
+  (Seq surface 0)
   (define defaults (n:value "GfxDefaultDeviceDesc" [] []))
   ;; Offscreen data are linear; sRGB attachment conversion occurs only here.
   (define desc (Up 2 3 (Up 1 [1 0] defaults)))

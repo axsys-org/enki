@@ -596,3 +596,71 @@ and exceptions from translator target validators become explicit invalid-target
 diagnostics. Native keyboard commands decode USB keyboard-page usages while
 preserving the original physical code in events; IME-consumed keys are ignored,
 except the independent F12 recovery binding.
+
+## Shader studio
+
+The studio combines a material laboratory, an editable Metal notebook and a
+3D exploded view of the real workbench's pane drawings:
+
+```sh
+nix develop --command python3 pkg/clim/tools/run.py \
+  --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src \
+  --timeout 900 --gpu --forbid-readback --interactive studio-app
+```
+
+Startup prepares the workbench's actual namespace and providers; that currently
+includes roughly a minute of Foil initialization. The studio opens after this
+snapshot is ready. The runner prints its isolated session directory.
+
+- **Materials / F1:** sphere, torus and sculpted box; silver, ceramic, copper
+  and iridescent presets; roughness, metallic and clear-coat sliders. Drag the
+  preview to orbit, Shift-drag to move the light, and scroll to zoom. Space or
+  the Play/Pause button freezes or resumes animation.
+- **Notebook / F2:** click the source to edit. Cmd/Ctrl+Enter or Run Shader
+  compiles it in the background. Successful compilation replaces the pipeline;
+  a failure displays its source location and keeps the last good shader live.
+  The Example button cycles copper waves, pearl and ink contours. The editor
+  supports native text input, selection, arrow navigation, undo/redo and
+  clipboard copy/paste. Cmd/Ctrl+S saves `src/notebook.saved.metal` in the printed
+  session directory. Full compiler output is in `src/studio.diagnostics.txt`.
+- **Workbench / F3:** orbit the six GPU layers, select a pane in the inspector,
+  change separation, or isolate it. These are the five actual pane drawings
+  plus status output, rendered at 1920×1120 and retained on the GPU. Pane
+  contents are a startup snapshot; restarting refreshes them.
+
+Escape leaves text editing, then closes the studio. The UI and preview render
+at the window's physical pixel size, with input mapped from logical points.
+
+`shaders/studio.metal` owns the 3D raymarcher, procedural studio environment,
+GGX lighting, and ray/plane intersections for exploded layers. The notebook
+edits `notebook_material(...)`; the three examples document its inputs and the
+`studio_lighting(...)` helper. All draw commands, resource ownership, input and
+pipeline swaps use the existing PLAN/no-gfx interface. `tools/studio.py` is a
+bounded background compiler using Apple's `xcrun metal` and `metallib`; it
+publishes immutable source revisions and atomic replies in the isolated session.
+Closing the runner cancels an active compiler process. Failed or stale replies
+cannot replace the current pipeline.
+
+The CLIM renderer exposes `record-cached-load(..., load)` for the load-preserving
+UI overlay, and `gpu-layer` for GPU-only isolated drawings. The workbench's
+`snapshot(services)` uses the same providers/preparation as its live window,
+without opening another window. No native handles enter the returned snapshot.
+
+Validation commands (use `--session /tmp/enki-clim-SESSION` to reuse a prepared
+compiler session):
+
+```sh
+python3 pkg/clim/tools/run.py studio-model
+python3 pkg/clim/tools/run.py --gpu studio-gpu
+python3 pkg/clim/tools/run.py --gpu --forbid-readback studio-layers
+python3 pkg/clim/tools/run.py --gpu --forbid-readback studio-app
+python3 pkg/clim/tools/run.py --gpu studio-snapshot
+```
+
+`studio-gpu` checks material/light/shape changes, separation and isolation,
+compiler and pipeline failure preserving pixels, successful shader replacement, idempotent
+reply handling and zero remaining native resources. It captures 600×380 BGRA8
+sRGB images for inspection. Readback is confined to that test. `studio-app`
+replays orbiting, sliders, notebook selection/navigation, all three tabs and pane
+isolation without readback. The window acceptance test also checks that opening
+a window attaches its native input host before any caller reads the surface ID.

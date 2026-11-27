@@ -19,7 +19,9 @@
     (w:pixel-matrix 240 160 [480 320]))
   assert(Equal [(g:scalar 0 3 2) g:zero g:zero (g:scalar 0 3 2) g:zero g:zero]
     (w:pixel-matrix 240 160 [360 240]))
-  (w:events session 0)
+  ;; Opening a session must attach native input without requiring the caller
+  ;; to read its surface ID. Attachment emits the initial surface events.
+  assert(Gt (Sz (w:events session 0)) 0)
   assert(w:present session 1 context 1 1 scene)
   (w:events session 25)
   assert(w:present session 2 context 1 1 (m:opacity (g:scalar 0 1 2) (m:group [scene scene])))

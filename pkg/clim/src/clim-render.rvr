@@ -344,7 +344,7 @@
         (begin (n:unit "GfxRelease" [(_1 (_4 primitive))] [])
           (n:unit "GfxDestroyGpuHeap" [(_0 (_4 primitive))] [])) 0)) 0 (_2 packet))) 0 packets)
   [heap cpu gpu count])
-(define (record-cached device commands pso layer-pso context view width height matrix drawing previous)
+(define (record-cached-load device commands pso layer-pso context view width height matrix drawing previous load)
   (define start (profile:now 0))
   (Seq start 0)
   (define node (prepare-scoped context (gpu-layer device commands layer-pso width height)
@@ -357,7 +357,7 @@
   (define arena (upload-scoped device (_2 node) width height))
   (Seq arena 0)
   (profile:finish "gpu.pack-upload" pack-start)
-  (define pass (Up 1 [[1 (ref 1) 1 0 [0 0 0 0]]]
+  (define pass (Up 1 [[1 (ref 1) load 0 [0 0 0 0]]]
     (n:value "GfxDefaultRenderingDesc" [] [])))
   (n:unit "GfxBeginRenderPass" [commands view] [pass 0])
   (n:unit "GfxBindPso" [commands pso] [])
@@ -366,6 +366,8 @@
   (n:unit "GfxEndRenderPass" [commands] [])
   (define next (clean-scoped node))
   (DeepSeq next next))
+(define (record-cached device commands pso layer-pso context view width height matrix drawing previous)
+  (record-cached-load device commands pso layer-pso context view width height matrix drawing previous 1))
 (define (record device commands pso layer-pso context view width height matrix drawing)
   (record-cached device commands pso layer-pso context view width height matrix drawing []))
-(#export pipeline pipeline-format render frame prepare segment draw-primitive record record-cached prepare-scoped)
+(#export pipeline pipeline-format render frame prepare segment draw-primitive record record-cached record-cached-load prepare-scoped gpu-layer)
