@@ -825,6 +825,10 @@ static pl_val deser(pl_store* s, deser_ctx* d) {
     ax_assume(d->off + len <= d->n, "pin bytes truncated");
     const uint8_t* bytes = d->b + d->off;
     d->off += len;
+    /* Store allocations cannot rewind like the moving heap. Normalize the
+     * byte length first so the nat header describes exactly its live limbs. */
+    while (len > 0 && bytes[len - 1] == 0)
+      len--;
     if (len < 8) {
       uint64_t v = 0;
       memcpy(&v, bytes, len);
@@ -842,7 +846,7 @@ static pl_val deser(pl_store* s, deser_ctx* d) {
                         PL_NAT_CELLS(limbs));
     np[limbs] = 0;
     memcpy(np + 1, bytes, len);
-    return pl_nat_trim(pl_make(PL_TAG_NAT, np));
+    return pl_make(PL_TAG_NAT, np);
   }
   case 'p': {
     uint64_t i = dget(d, 4);

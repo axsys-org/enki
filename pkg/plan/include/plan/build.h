@@ -37,9 +37,12 @@ pl_val pl_mk_resource(pl_thread* t, const void* type, const void* bytes,
 pl_val pl_mk_nat_u64(pl_thread* t, uint64_t n);
 
 /* Allocate a boxed nat with `limbs` limbs; caller fills *out, then
- * canonicalizes with pl_nat_trim (which may return a direct nat). */
+ * canonicalizes with pl_nat_trim before publishing it (trim may return a
+ * direct nat and reclaim the whole object). Trim only accepts fresh nats
+ * in t's moving heap, never store objects. It does not collect: it rewinds
+ * the latest allocation or fills the unused tail with a PL_K_PAD header. */
 pl_val pl_mk_nat_limbs(pl_thread* t, size_t limbs, uint64_t** out);
-pl_val pl_nat_trim(pl_val v);
+pl_val pl_nat_trim(pl_thread* t, pl_val v);
 
 /* APP construction. Counts exclude the head and must be positive; callers
  * collapse head-only results to the head. The head must be WHNF (arity is

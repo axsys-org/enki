@@ -52,6 +52,7 @@ typedef enum {
   PL_K_FWD,      /* forwarding pointer, exists only during collection */
   PL_K_THKE,     /* newstyle thunks, variably sized */
   PL_K_WORMHOLE, /* permanent blackhole with opaque host bytes */
+  PL_K_PAD,      /* unused heap cells; header only, cells >= 1, never a value */
 } pl_kind;
 
 /* executioner types for newstyle thunks */
@@ -198,7 +199,10 @@ static inline uint64_t pl_tag_for_kind(pl_kind k) {
 #define PL_IND_CELLS        2u
 #define PL_THKE_CELLS(n)    (2u + (uint32_t)(n))
 
-/* K_NAT { hdr(meta=used limbs); limb[..] } — mpn limbs, little-endian. */
+/* K_NAT { hdr(meta=used limbs, cells=1+used); limb[..] } — mpn limbs,
+ * little-endian. Builders may temporarily allocate extra limbs until trim.
+ * K_PAD { hdr(cells=skip); unused[..] } — skip includes the header itself,
+ * so a one-cell tail needs only its header. No references may point here. */
 static inline uint32_t pl_nat_limbs(pl_cell* p) {
   return pl_hdr_meta(p[0]);
 }

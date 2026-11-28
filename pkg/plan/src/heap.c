@@ -24,7 +24,7 @@ static const char* const pl_cache_kind_names[PL_CACHE_KIND_CAP] = {
     [PL_K_THUNK] = "THUNK",       [PL_K_ENV] = "ENV",
     [PL_K_IND] = "IND",           [PL_K_BH] = "BH",
     [PL_K_FWD] = "FWD",           [PL_K_THKE] = "THKE",
-    [PL_K_WORMHOLE] = "WORMHOLE",
+    [PL_K_WORMHOLE] = "WORMHOLE", [PL_K_PAD] = "PAD",
 };
 
 static const char* const pl_cache_frame_names[PL_CACHE_FRAME_CAP] = {
@@ -390,6 +390,7 @@ static pl_val pl_forward(pl_gc_ctx* gc, pl_val v) {
 #endif
     pl_cell hdr = p[0];
     pl_kind kind = pl_hdr_kind(hdr);
+    assert(kind != PL_K_PAD); /* Padding is never a reachable value. */
     if (kind == PL_K_FWD)
       return (pl_val)p[1];
     if (kind == PL_K_IND) {
@@ -438,6 +439,7 @@ static void pl_cheney_scan(pl_gc_ctx* gc) {
     uint32_t cells = pl_hdr_cells(hdr);
     uint32_t first = 0, count = 0;
     switch (kind) {
+    case PL_K_PAD: /* Header-only padding has no edges, even at one cell. */
     case PL_K_NAT:
     case PL_K_WORMHOLE: /* host bytes are not PLAN edges */
       break;
