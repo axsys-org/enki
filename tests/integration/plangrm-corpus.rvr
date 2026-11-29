@@ -1,0 +1,26 @@
+(#bind pgd (#module plangrm-diff))
+(#import pgd)
+(#bind pgt (#module plangrm-tests))
+(#import pgt)
+
+(define (native-checks ignored)
+    [(binding-shared 5) (binding-forward 5) (binding-nested 5)
+     (binding-lazy 1) (binding-cycle 7) (binding-capture 5)
+     (branch-ack 3 4) (branch-nested 0 0) (branch-nested 1 7)
+     (branch-nested 2 7) (_0 (Try (branch-nested 0) 1))
+     (_0 (Try (branch-nested 1) 0)) (_0 (Try (branch-nested 2) 0))
+     (branch-order 0) (_0 (Try branch-order 1))])
+
+(define native-expected [12 21 49 9 14 15 125 11 22 33 71 72 73 42 81])
+
+;; The integration driver replaces this with roots from all seven benchmark
+;; kernels. Every function reachable from these roots is saved with the fixture.
+(define workload-seeds [])
+
+(define (fixture ignored)
+  (define laws (lweld synthetic-laws
+    (corpus (weld default-seeds (cons native-checks workload-seeds)))))
+  (RowJet 0 (llen laws)
+    (lmap (lambda (law)
+      [law (codegenLaw law) (compileP6 law)
+       (If (Equal law native-checks) [native-expected] [])]) laws)))

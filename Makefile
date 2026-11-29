@@ -278,7 +278,7 @@ LCOV_IGNORE_ERRORS ?= --ignore-errors inconsistent,inconsistent,mismatch,mismatc
 LCOV_NORMALIZE_AWK = function emit(tag, count, i) { printf "%s%s", tag, field[1]; for (i = 2; i <= count; i++) printf ",%s", field[i]; printf "\n" } /^SF:/ { prefix = "SF:" source_root "/"; if (index($$0, prefix) == 1) print "SF:" substr($$0, length(prefix) + 1); else print; next } /^DA:/ { count = split(substr($$0, 4), field, ","); field[2] = field[2] == "0" ? "0" : "1"; emit("DA:", count); next } /^FNA:/ { count = split(substr($$0, 5), field, ","); field[2] = field[2] == "0" ? "0" : "1"; emit("FNA:", count); next } /^BRDA:/ { count = split(substr($$0, 6), field, ","); if (field[4] != "-") field[4] = field[4] == "0" ? "0" : "1"; emit("BRDA:", count); next } { print }
 LCOV_NORMALIZE_HTML_AWK = function replace(line, position) { while ((position = index(line, source_root)) != 0) line = substr(line, 1, position - 1) "." substr(line, position + length(source_root)); return line } { print replace($$0) }
 
-.PHONY: all lib bin install print-build-dir test test-binaries test-unit test-property fuzz fuzz-bin perf-binaries pgo \
+.PHONY: all lib bin install print-build-dir test test-binaries test-unit test-property test-plangrm check-plangrm-generated fuzz fuzz-bin perf-binaries pgo \
 	pgo-profile coverage tidy check-layering format format-check compile-commands nix-ci linux-check \
 	linux-shell clean distclean
 
@@ -440,6 +440,14 @@ test-unit: $(ACTIVE_UNIT_BINS) $(APP_BINS)
 
 test-property: $(PROPERTY_BINS)
 	@set -eu; for test_bin in $(PROPERTY_BINS); do "$$test_bin"; done
+
+check-plangrm-generated:
+	python3 tools/plangrm/generate.py --check
+
+# Full reference corpus, workload kernels, and frozen-law execution; opt-in
+# because booting and running the reference P6 compiler takes appreciable time.
+test-plangrm: check-plangrm-generated $(BUILD_DIR)/bin/wisp $(BUILD_DIR)/tests/unit/test_plan_plangrm
+	python3 tests/integration/plangrm.py $(BUILD_DIR)/bin/wisp $(BUILD_DIR)/tests/unit/test_plan_plangrm
 
 # Layering check (R1-R3): grep #include lines against the dependency
 # matrix.  axsys must not include plan/ or enki/; plan must not include
