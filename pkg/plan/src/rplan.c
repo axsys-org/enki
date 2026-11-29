@@ -1,5 +1,8 @@
 #include "plan/bat.h"
 #include <blake3.h>
+#include <secp256k1.h>
+#include <secp256k1_extrakeys.h>
+#include <secp256k1_schnorrsig.h>
 #include <sodium.h>
 #include <pthread.h>
 #include <errno.h>
@@ -1020,4 +1023,226 @@ pl_val pl_op83_ed25519_verify(pl_thread* t, size_t ab) {
                                                (unsigned long long)n, pk);
   free(message);
   return rc == 0 ? 1 : 0;
+}
+
+/* ── op 83: BIP-340 Schnorr (secp256k1) ────────────────────────────────── */
+
+static pthread_once_t rp_secp_once = PTHREAD_ONCE_INIT;
+static secp256k1_context* rp_secp_ctx;
+
+static void rp_secp_init_once(void) {
+  secp256k1_context* ctx = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
+  if (ctx == NULL)
+    return;
+  uint8_t seed[32];
+  randombytes_buf(seed, sizeof(seed));
+  int ok = secp256k1_context_randomize(ctx, seed);
+  sodium_memzero(seed, sizeof(seed));
+  if (ok != 1) {
+    secp256k1_context_destroy(ctx);
+    return;
+  }
+  rp_secp_ctx = ctx;
+}
+
+static const secp256k1_context* rp_secp_init(pl_thread* t) {
+  rp_crypto_init(t);
+  if (pthread_once(&rp_secp_once, rp_secp_init_once) != 0 ||
+      rp_secp_ctx == NULL)
+    rp_crypto_raise(t, "crypto: secp256k1 initialization failed");
+  return rp_secp_ctx;
+}
+
+/* Stack-allocated fixed-size byte bar (<= 64 payload bytes), zeroed after
+ * copying into the PLAN heap so secret keys never touch malloc'd memory. */
+static pl_val rp_crypto_bar(pl_thread* t, const uint8_t* b, size_t n) {
+  uint8_t bar[65];
+  ax_assume(n <= 64, "fixed crypto bar too large");
+  memcpy(bar, b, n);
+  bar[n] = 0x01;
+  pl_val out = pl_nat_from_bytes(t, bar, n + 1);
+  sodium_memzero(bar, n + 1);
+  return out;
+}
+
+/* Bip340PublicKey seckey -> 32-byte x-only public key bar. */
+pl_val pl_op83_bip340_public_key(pl_thread* t, size_t ab) {
+  size_t n;
+  if (!rp_crypto_bar_size(ARG(0), &n) || n != 32)
+    rp_crypto_raise(t, "Bip340PublicKey: expected a 32-byte secret key bar");
+  const secp256k1_context* ctx = rp_secp_init(t);
+  uint8_t seckey[32];
+  secp256k1_keypair kp;
+  rp_crypto_copy(ARG(0), seckey, sizeof(seckey));
+  int ok = secp256k1_keypair_create(ctx, &kp, seckey);
+  sodium_memzero(seckey, sizeof(seckey));
+  if (ok != 1) {
+    sodium_memzero(&kp, sizeof(kp));
+    rp_crypto_raise(t, "Bip340PublicKey: invalid secret key");
+  }
+  secp256k1_xonly_pubkey xpk;
+  uint8_t pk[32];
+  (void)secp256k1_keypair_xonly_pub(ctx, &xpk, NULL, &kp);
+  sodium_memzero(&kp, sizeof(kp));
+  (void)secp256k1_xonly_pubkey_serialize(ctx, pk, &xpk);
+  return rp_crypto_bar(t, pk, sizeof(pk));
+}
+
+/* Bip340Keygen _ -> (0 seckey-bar xonly-pubkey-bar) using OS CSPRNG. */
+pl_val pl_op83_bip340_keygen(pl_thread* t, size_t ab) {
+  AX_UNUSED(ab);
+  const secp256k1_context* ctx = rp_secp_init(t);
+  uint8_t seckey[32];
+  secp256k1_keypair kp;
+  do {
+    randombytes_buf(seckey, sizeof(seckey));
+  } while (secp256k1_keypair_create(ctx, &kp, seckey) != 1);
+  secp256k1_xonly_pubkey xpk;
+  uint8_t pk[32];
+  (void)secp256k1_keypair_xonly_pub(ctx, &xpk, NULL, &kp);
+  sodium_memzero(&kp, sizeof(kp));
+  (void)secp256k1_xonly_pubkey_serialize(ctx, pk, &xpk);
+  size_t base = t->vsp;
+  pl_val sk_val = rp_crypto_bar(t, seckey, sizeof(seckey));
+  sodium_memzero(seckey, sizeof(seckey));
+  pl_vpush(t, sk_val);
+  pl_val pk_val = rp_crypto_bar(t, pk, sizeof(pk));
+  pl_vpush(t, pk_val);
+  pl_gc_reserve(t, PL_APP_CELLS(2));
+  PL_GC_FORBID(t);
+  pl_val out = pl_mk_app_from(t, 0, 2, &t->vstack[base]);
+  PL_GC_ALLOW(t);
+  t->vsp = base;
+  return out;
+}
+
+/* Bip340Sign seckey message aux_rand -> 64-byte Schnorr signature bar.
+ * Accepts arbitrary-length message bars and a 32-byte aux_rand bar (pass 32
+ * zero bytes for deterministic BIP-340 default signing). */
+pl_val pl_op83_bip340_sign(pl_thread* t, size_t ab) {
+  size_t sk_n, msg_n, aux_n;
+  if (!rp_crypto_bar_size(ARG(0), &sk_n) || sk_n != 32 ||
+      !rp_crypto_bar_size(ARG(1), &msg_n) ||
+      !rp_crypto_bar_size(ARG(2), &aux_n) || aux_n != 32)
+    rp_crypto_raise(t, "Bip340Sign: expected a 32-byte secret key bar, message "
+                       "bar, and 32-byte aux_rand bar");
+  const secp256k1_context* ctx = rp_secp_init(t);
+  uint8_t seckey[32];
+  secp256k1_keypair kp;
+  rp_crypto_copy(ARG(0), seckey, sizeof(seckey));
+  int kp_ok = secp256k1_keypair_create(ctx, &kp, seckey);
+  sodium_memzero(seckey, sizeof(seckey));
+  if (kp_ok != 1) {
+    sodium_memzero(&kp, sizeof(kp));
+    rp_crypto_raise(t, "Bip340Sign: invalid secret key");
+  }
+  uint8_t aux_rand[32];
+  rp_crypto_copy(ARG(2), aux_rand, sizeof(aux_rand));
+  uint8_t* message = rp_nat_bytes(ARG(1), true, &msg_n);
+  secp256k1_schnorrsig_extraparams extra =
+      SECP256K1_SCHNORRSIG_EXTRAPARAMS_INIT;
+  extra.ndata = aux_rand;
+  uint8_t sig[64];
+  int ok =
+      secp256k1_schnorrsig_sign_custom(ctx, sig, message, msg_n, &kp, &extra);
+  sodium_memzero(&kp, sizeof(kp));
+  sodium_memzero(aux_rand, sizeof(aux_rand));
+  free(message);
+  if (ok != 1)
+    rp_crypto_raise(t, "Bip340Sign: signing failed");
+  return rp_crypto_bar(t, sig, sizeof(sig));
+}
+
+/* Bip340Verify xonly-pubkey message signature -> 1 or 0.  Malformed input or
+ * an unparseable public key is a verification failure. */
+pl_val pl_op83_bip340_verify(pl_thread* t, size_t ab) {
+  size_t pk_n, msg_n, sig_n;
+  if (!rp_crypto_bar_size(ARG(0), &pk_n) || pk_n != 32 ||
+      !rp_crypto_bar_size(ARG(1), &msg_n) ||
+      !rp_crypto_bar_size(ARG(2), &sig_n) || sig_n != 64)
+    return 0;
+  const secp256k1_context* ctx = rp_secp_init(t);
+  uint8_t pk_bytes[32];
+  uint8_t sig[64];
+  rp_crypto_copy(ARG(0), pk_bytes, sizeof(pk_bytes));
+  secp256k1_xonly_pubkey xpk;
+  if (secp256k1_xonly_pubkey_parse(ctx, &xpk, pk_bytes) != 1)
+    return 0;
+  rp_crypto_copy(ARG(2), sig, sizeof(sig));
+  uint8_t* message = rp_nat_bytes(ARG(1), true, &msg_n);
+  int ok = secp256k1_schnorrsig_verify(ctx, sig, message, msg_n, &xpk);
+  free(message);
+  return ok == 1 ? 1 : 0;
+}
+
+/* Bip340TweakSecretKey seckey tweak -> 32-byte tweaked secret key bar.
+ * Negates seckey if its public point has odd Y before adding tweak (BIP-341).
+ */
+pl_val pl_op83_bip340_tweak_secret_key(pl_thread* t, size_t ab) {
+  size_t sk_n, tweak_n;
+  if (!rp_crypto_bar_size(ARG(0), &sk_n) || sk_n != 32 ||
+      !rp_crypto_bar_size(ARG(1), &tweak_n) || tweak_n != 32)
+    rp_crypto_raise(t, "Bip340TweakSecretKey: expected a 32-byte secret key "
+                       "bar and 32-byte tweak bar");
+  const secp256k1_context* ctx = rp_secp_init(t);
+  uint8_t seckey[32];
+  secp256k1_keypair kp;
+  rp_crypto_copy(ARG(0), seckey, sizeof(seckey));
+  int kp_ok = secp256k1_keypair_create(ctx, &kp, seckey);
+  sodium_memzero(seckey, sizeof(seckey));
+  if (kp_ok != 1) {
+    sodium_memzero(&kp, sizeof(kp));
+    rp_crypto_raise(t, "Bip340TweakSecretKey: invalid secret key");
+  }
+  uint8_t tweak[32];
+  rp_crypto_copy(ARG(1), tweak, sizeof(tweak));
+  int tw_ok = secp256k1_keypair_xonly_tweak_add(ctx, &kp, tweak);
+  sodium_memzero(tweak, sizeof(tweak));
+  if (tw_ok != 1) {
+    sodium_memzero(&kp, sizeof(kp));
+    rp_crypto_raise(t, "Bip340TweakSecretKey: tweak failed");
+  }
+  uint8_t out_sk[32];
+  (void)secp256k1_keypair_sec(ctx, out_sk, &kp);
+  sodium_memzero(&kp, sizeof(kp));
+  pl_val out = rp_crypto_bar(t, out_sk, sizeof(out_sk));
+  sodium_memzero(out_sk, sizeof(out_sk));
+  return out;
+}
+
+/* Bip340TweakPublicKey xonly-pubkey tweak -> (0 tweaked-xonly-pubkey parity),
+ * where parity is 0 (even Y) or 1 (odd Y) for BIP-341 Taproot compatibility. */
+pl_val pl_op83_bip340_tweak_public_key(pl_thread* t, size_t ab) {
+  size_t pk_n, tweak_n;
+  if (!rp_crypto_bar_size(ARG(0), &pk_n) || pk_n != 32 ||
+      !rp_crypto_bar_size(ARG(1), &tweak_n) || tweak_n != 32)
+    rp_crypto_raise(t, "Bip340TweakPublicKey: expected a 32-byte public key "
+                       "bar and 32-byte tweak bar");
+  const secp256k1_context* ctx = rp_secp_init(t);
+  uint8_t pk_bytes[32];
+  rp_crypto_copy(ARG(0), pk_bytes, sizeof(pk_bytes));
+  secp256k1_xonly_pubkey xpk;
+  if (secp256k1_xonly_pubkey_parse(ctx, &xpk, pk_bytes) != 1)
+    rp_crypto_raise(t, "Bip340TweakPublicKey: invalid public key");
+  uint8_t tweak[32];
+  rp_crypto_copy(ARG(1), tweak, sizeof(tweak));
+  secp256k1_pubkey tweaked_full;
+  if (secp256k1_xonly_pubkey_tweak_add(ctx, &tweaked_full, &xpk, tweak) != 1)
+    rp_crypto_raise(t, "Bip340TweakPublicKey: tweak failed");
+  secp256k1_xonly_pubkey tweaked_xpk;
+  int parity = 0;
+  (void)secp256k1_xonly_pubkey_from_pubkey(ctx, &tweaked_xpk, &parity,
+                                           &tweaked_full);
+  uint8_t out_pk[32];
+  (void)secp256k1_xonly_pubkey_serialize(ctx, out_pk, &tweaked_xpk);
+  size_t base = t->vsp;
+  pl_val pk_val = rp_crypto_bar(t, out_pk, sizeof(out_pk));
+  pl_vpush(t, pk_val);
+  pl_vpush(t, parity ? 1 : 0);
+  pl_gc_reserve(t, PL_APP_CELLS(2));
+  PL_GC_FORBID(t);
+  pl_val out = pl_mk_app_from(t, 0, 2, &t->vstack[base]);
+  PL_GC_ALLOW(t);
+  t->vsp = base;
+  return out;
 }
