@@ -39,9 +39,9 @@ optional input handle.
 | `EndpointContact` | Endpoint | [local_id, life, domain, incarnation, timeout] | 0 |
 | `ProofPath` | — | [receiver_id, receiver_life] | path bytes |
 | `ProofPage` | — | [pass, sender_id, sender_life, receiver_id, receiver_life] | page bytes |
-| `EndpointSocket` | Endpoint | [] | [address text, socket number] |
+| `EndpointSocket` | Endpoint | [] | [address text, wait number] |
 | `EndpointStep` | Endpoint | \[[command...]\] | [result...], one for each command |
-| `WaitReadable` | — | [socket number, milliseconds] | 0 time passed, 1 readable, 2 closed or in error |
+| `WaitReadable` | — | [wait number, milliseconds] | 0 time passed, 1 readable, 2 endpoint closed |
 | `Resolve` | — | [host, port] | [address text...] |
 | `Authority` | — | [incarnation, checkpoint or 0, pki_limits or 0] | → Authority |
 | `AuthorityStep` | Authority | \[[command...]\] | \[[result...], pending proposal or 0\] |
@@ -61,7 +61,7 @@ content. A page's path must therefore say its version: nothing else in a
 signature does.
 
 **Results.** A result is `[0, [record...]]` or `[1, error text]`. A record is an
-action as `ActionsNext` gives it, with one difference: when an Endpoint is
+action of the engine (see Records and enums), with one difference: when an Endpoint is
 given, a send goes to the socket in the same call, under the send gate of the
 engine, and its record is `[Sent, peer_id, attachment, pressure]` (pressure 1:
 the socket did not take it) or `[Unsent, peer_id, attachment, error text]`.
@@ -91,9 +91,9 @@ the caller sends the rest again. Peers and their keys come only through
 `AuthoritySync`; the local key comes only through `KeysSync`.
 
 **`EndpointStep`.** `[SetRoute, peer_id, expected_generation, generation, address or 0]` gives `[0]`. `[Send, peer_id, attachment, bytes]` gives
-`[0, pressure]`. `[Receive, attempts]` (at most 64) gives `[0, [[peer_id, attachment, bytes]...], discarded, error text or 0, [knock...]]`. A refused command gives
+`[0, pressure]`. `[Receive, attempts]` (at most 64) gives `[0, [[peer_id, attachment, bytes]...], discarded, error text or 0, [knock...]]`. `[Advance, tick]` gives `[0]`: it tells the time to first contact (see below). A refused command gives
 `[1, error text]` and the next command still runs. A datagram from an address
-that is not a route is discarded. The generation of a route is the attachment
+that is not a route is discarded, unless the endpoint hears strangers (see First contact). The generation of a route is the attachment
 of its peer in the engine.
 
 **`AuthorityStep`.** Commands: `[Advance, tick]`, `[Register, domain, expected, generation]`, `[Ready, domain, available, ready]`, `[Accept, expected_revision, point]`, `[Block, peer_id, blocked]`, `[Commit, incarnation, revision]`. A point is `[peer_id, domain, life, rift, public_key, evidence]`. Each result is `[0]` or `[1, error text]`; a refused
@@ -115,8 +115,11 @@ the time with `Advance`. A time that is earlier than the last one is ignored.
 
 **`KeysImport`.** The file holds a 32-byte seed. With `create` 1 and no file,
 the bridge makes a seed from the operating system and writes the file (mode
-0600\) before it answers. The seed goes to the store of the bridge and is not
-given to the caller. The path follows the policy of `ReadFile` and
+0600\) before it answers. It reads everything the caller said before it makes
+a file. A new key file never replaces one that is there: if another caller
+made the file first, that file's key is the key and `created` is 0. If the
+store refuses the key of a new file, the file is removed. The seed goes to
+the store of the bridge and is not given to the caller. The path follows the policy of `ReadFile` and
 `WriteFile`, as do the paths of `Persist` and `Remove`.
 
 **`KeysStep`.** `[Prepare, version]` and `[Retire, version]` give a proposal,
@@ -133,7 +136,7 @@ the same one, so a reader can ask for it, and nobody else can make or read it.
 `[OpenPath, peer_id, sealed]` gives `[path]`, or 0 when the peer did not seal
 it. `[Encrypt, peer_id, sealed_path, bytes]` gives the bytes encrypted under
 that sealed path. `[Decrypt, peer_id, sealed_path, bytes]` gives `[bytes]`, or
-0\. Encrypted bytes carry no check of their own: read them with `ReadPrivate`,
+0\. `[CarrierPath, peer_id, name, peer_life]` gives the path of a small page that carries a poke to that peer (see First contact). Encrypted bytes carry no check of their own: read them with `ReadPrivate`,
 which Mesa authenticates, and then decrypt. The operation fails while the
 engine is closed or Mesa does not serve the peer.
 
@@ -162,8 +165,11 @@ proof gives the sender's name and that the key in the pass signed the page.
 `[name, life, public_key, pass, host, port]`. Nothing of a stranger reaches the
 caller as a packet. A knock shows that the key signed for the name at that
 moment. It accepts nobody: the caller accepts a peer with `AuthorityStep`, as
-for any peer. `[Advance, tick]` of `EndpointStep` gives the driver the time,
-for its retries and for the end of a wait. The world that speaks first needs
+for any peer. After the knock the driver forgets the stranger, so its place is
+free and it is asked again if it pokes again. `[Advance, tick]` of
+`EndpointStep` gives the driver the time, for its retries and for the end of a
+wait. Until the first `Advance` after `EndpointContact`, a stranger's packet
+is dropped and counted in `discarded`. The world that speaks first needs
 the other world's key beforehand; the driver does not fetch one.
 
 ## Records and enums
@@ -178,6 +184,14 @@ field maps.
 - A record of an engine: `[ReadFinished, request_id, status, bytes or error text]`
   (status 0: the page), `[Dropped, diagnostic text]`, `[SetTimer, optional_tick]`,
   and, when no Endpoint was given, `[Send, peer_id, attachment, packet_bytes]`.
+- A wait number stands for an endpoint's socket, for the actor that waits for
+  packets. It is not a descriptor of the operating system. A number is given
+  once: after its endpoint closes, a wait in progress ends with 2 and every
+  later wait gives 2.
+- `Persist` and a new key file write to a file of their own beside the target,
+  named `<target>.<process>.<count>.partial`, and then give it the target's
+  name. A link is not followed and a file that is there is not reused. A stop
+  in the middle of a write can leave one such file behind; it is never read.
 - Time values are libmesa ticks that the caller gives. The bridge makes no
   clock and no timer thread.
 - Diagnostic text is for display; do not parse it as a stable enum.

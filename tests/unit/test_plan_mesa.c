@@ -171,7 +171,7 @@ TEST(mesa, an_endpoint_through_plan_syscalls) {
   pl_val receive[] = {bar(t, "Receive", 7), 4};
   size_t step = vm_call(&rt, "MesaEndpointStep", 1, &endpoint,
                         one(t, one(t, test_app(t, 0, 2, receive))));
-  /* One result for the one command: [0, packets, discarded, error]. */
+  /* One result for the one command: [0, packets, discarded, error, knocks]. */
   pl_val got = field(field(t->vstack[step], 1), 0);
   ASSERT_EQ(field(got, 0), 0);
   ASSERT_EQ(field(got, 2), 0);
@@ -206,7 +206,17 @@ TEST(mesa, persisted_files_obey_file_root) {
   ASSERT_EQ(fread(held, 1, sizeof(held), f), 4);
   ASSERT_EQ(memcmp(held, "kept", 4), 0);
   fclose(f);
-  ASSERT_EQ(unlink(path), 0);
+  /* Remove follows the same rule: not outside the root, and inside it the
+   * file is gone. */
+  d = test_app2(t, 0, bar(t, "../escape.mark", 14), 0);
+  out = invoke(&rt, "MesaRemove", 0, d);
+  ASSERT_EQ(field(t->vstack[out], 0), 1);
+  ASSERT(tag_is(field(t->vstack[out], 1),
+                "invalid Mesa data, path, or size limit"));
+  d = test_app2(t, 0, bar(t, "mark", 4), 0);
+  out = invoke(&rt, "MesaRemove", 0, d);
+  ASSERT_EQ(field(t->vstack[out], 0), 0);
+  ASSERT_EQ(access(path, F_OK), -1);
   t->rplan_file_root_c = NULL;
   ASSERT_EQ(rmdir(root), 0);
   test_rt_free(&rt);

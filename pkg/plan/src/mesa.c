@@ -179,11 +179,16 @@ pl_val pl_mesa_call(pl_thread* t, const char* name, pl_val handles,
     free(bytes.data);
     return failure(t, "invalid Mesa data, path, or size limit");
   }
-  /* The Rust call never enters PLAN; all input roots are retained below. */
+  /* The Rust call never enters PLAN; all input roots are retained below.
+   * So the store's collector may run while the call is in Rust. Without the
+   * park, an actor that waits in MesaWaitReadable or MesaResolve would keep
+   * the collector from running for as long as it waits. */
   size_t base = t->vsp;
   pl_vpush(t, handles);
   pl_vpush(t, data);
+  pl_store_mutator_park(pl_heap_store(t->heap));
   em_reply* reply = em_call(name, native, n, bytes.data, bytes.n);
+  pl_store_mutator_unpark(pl_heap_store(t->heap));
   free(bytes.data);
   for (size_t i = 0; i < n; i++) {
     pl_val v = pl_resolve(pl_app_args(pl_ptr(t->vstack[base]))[i]);

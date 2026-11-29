@@ -86,6 +86,11 @@ struct World {
     fd: V,
     prefixed: bool,
 }
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 impl World {
     /// A world with its own key file, and nothing accepted yet.
     fn new(id: u128, name: &str) -> Self {
@@ -607,6 +612,48 @@ fn a_restored_authority_keeps_what_it_refused() {
         ])]),
     );
     all_accepted(&reply);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A point the authority refuses when it accepts leaves no request behind:
+/// the same point is refused again for the same reason, and not as busy.
+#[test]
+fn a_refused_point_leaves_no_request() {
+    let dir = folder("refused");
+    let file = format!("{dir}/authority");
+    let key = |seed: u8| {
+        b(mesa_crypto::KeyPair::from_seed(&[seed; 32])
+            .public_key()
+            .as_bytes())
+    };
+    // An authority with room for one peer.
+    let limits = r([n(4), n(1), n(8), n(4096), n(1 << 20)]);
+    let (_, mut authority) = make("Authority", &mut [], r([n(12), n(0), limits]));
+    let reply = call(
+        "AuthorityStep",
+        &mut [&mut authority],
+        r([r([
+            r([t("Register"), t(DOMAIN), n(0), n(1)]),
+            r([t("Ready"), t(DOMAIN), n(1), n(1)]),
+            r([t("Accept"), n(0), point(5, 1, 0, &key(1))]),
+        ])]),
+    );
+    all_accepted(&reply);
+    settle(&mut authority, &file, &reply);
+    let mut refuse = || {
+        let reply = call(
+            "AuthorityStep",
+            &mut [&mut authority],
+            r([r([r([t("Accept"), n(0), point(6, 1, 0, &key(2))])])]),
+        );
+        let row = reply.at(0).unwrap().at(0).unwrap().clone();
+        assert_eq!(row.at(0).unwrap(), &n(1), "{row:?}");
+        row.at(1).unwrap().str().unwrap().to_string()
+    };
+    let first = refuse();
+    assert_ne!(first, "Busy");
+    assert_eq!(refuse(), first);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -661,7 +708,56 @@ fn durable_write_replaces_a_file_whole_and_names_resolve() {
     assert_eq!(std::fs::read(&file).unwrap(), b"one");
     call("Persist", &mut [], r([t(&file), b("second")]));
     assert_eq!(std::fs::read(&file).unwrap(), b"second");
-    assert!(!std::path::Path::new(&format!("{file}.partial")).exists());
+    assert_eq!(std::fs::read(format!("{file}.partial")).unwrap(), b"sec");
+    // A link beside the file leads out of the folder. A write does not
+    // follow it, and leaves no part of its own.
+    let outside = folder("persist-outside");
+    std::fs::write(format!("{outside}/kept"), b"kept").unwrap();
+    std::fs::remove_file(format!("{file}.partial")).unwrap();
+    std::os::unix::fs::symlink(format!("{outside}/kept"), format!("{file}.partial")).unwrap();
+    call("Persist", &mut [], r([t(&file), b("third")]));
+    assert_eq!(std::fs::read(&file).unwrap(), b"third");
+    assert_eq!(std::fs::read(format!("{outside}/kept")).unwrap(), b"kept");
+    let names = |dir: &str| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&dir), ["mark", "mark.partial"]);
+    // A new key file is for its owner only. A key the store refuses leaves
+    // no file, and a key file that is there is never replaced.
+    use std::os::unix::fs::PermissionsExt;
+    let keys = || {
+        make(
+            "Keys",
+            &mut [],
+            r([n(9), t(DOMAIN), n(902), n(7), n(1000), n(0)]),
+        )
+        .1
+    };
+    let mut held = keys();
+    let ring = format!("{dir}/ring");
+    let import = |held: &mut Option<Object>, file: &str, version: u128| {
+        attempt(
+            "KeysImport",
+            &mut [held],
+            r([t(file), r([n(version), n(1), n(0), n(1)])]),
+        )
+    };
+    let made = import(&mut held, &ring, 1).unwrap().0;
+    assert_eq!(made.at(1).unwrap(), &n(1));
+    let mode = std::fs::metadata(&ring).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let seed = std::fs::read(&ring).unwrap();
+    // The store has version 1 already, so it refuses a second key there.
+    assert!(import(&mut held, &format!("{dir}/other"), 1).is_err());
+    assert_eq!(names(&dir), ["mark", "mark.partial", "ring"]);
+    let again = import(&mut keys(), &ring, 1).unwrap().0;
+    assert_eq!(again, r([made.at(0).unwrap().clone(), n(0)]));
+    assert_eq!(std::fs::read(&ring).unwrap(), seed);
     // A folder that is not there is an error, and not a file somewhere else.
     assert!(
         attempt(
@@ -679,8 +775,36 @@ fn durable_write_replaces_a_file_whole_and_names_resolve() {
         let a: &Value = a;
         a.str().unwrap().ends_with(":4000")
     }));
-    // A socket number that is not open is told as such.
+    // A number that no endpoint has is told as such.
     assert_eq!(call("WaitReadable", &mut [], r([n(1_000_000), n(5)])), n(2));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// An actor waits on an endpoint's number. When the endpoint closes, the
+/// wait ends at once and says so, and the number is never an endpoint again.
+#[test]
+fn a_wait_ends_when_its_endpoint_closes() {
+    let (_, mut endpoint) = make("Endpoint", &mut [], r([t("127.0.0.1:0"), n(1472), n(8)]));
+    let number = call("EndpointSocket", &mut [&mut endpoint], r([]))
+        .at(1)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        call("WaitReadable", &mut [], r([number.clone(), n(5)])),
+        n(0)
+    );
+    let waited = number.clone();
+    let began = std::time::Instant::now();
+    let wait = std::thread::spawn(move || call("WaitReadable", &mut [], r([waited, n(30_000)])));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(endpoint);
+    assert_eq!(wait.join().unwrap(), n(2));
+    assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    let (_, mut next) = make("Endpoint", &mut [], r([t("127.0.0.1:0"), n(1472), n(8)]));
+    let other = call("EndpointSocket", &mut [&mut next], r([]));
+    assert_ne!(other.at(1).unwrap(), &number);
+    assert_eq!(call("WaitReadable", &mut [], r([number, n(5)])), n(2));
 }
 
 /// A publisher changes its key. The reader is told the new key, and the
@@ -1003,6 +1127,13 @@ fn a_stranger_knocks_and_is_heard_once_it_proves_its_name() {
         &mut [&mut rx.endpoint],
         r([n(rx.id), n(1), t(DOMAIN), n(77), n(60_000)]),
     );
+    let tick = |w: &mut World, now: u128| {
+        call(
+            "EndpointStep",
+            &mut [&mut w.endpoint],
+            r([r([r([t("Advance"), n(now)])])]),
+        );
+    };
     // I's proof for R: its pass, said to R at R's life, under the path every
     // world of this profile asks for.
     let pass = call(
@@ -1025,8 +1156,8 @@ fn a_stranger_knocks_and_is_heard_once_it_proves_its_name() {
     );
     assert!(carrier.bar().unwrap().starts_with(b"chum/"));
     i.step(vec![r([t("Bind"), carrier.clone(), b([1]), r([n(rx.id)])])]);
-    i.step(vec![r([t("Poke"), n(rx.id), carrier, b("held/0")])]);
-    let knocks = |w: &mut World| {
+    i.step(vec![r([t("Poke"), n(rx.id), carrier.clone(), b("held/0")])]);
+    let heard = |w: &mut World| {
         let got = call(
             "EndpointStep",
             &mut [&mut w.endpoint],
@@ -1035,14 +1166,27 @@ fn a_stranger_knocks_and_is_heard_once_it_proves_its_name() {
         let got = got.at(0).unwrap();
         // A stranger's packet is not given to the caller as a packet.
         assert_eq!(got.at(1).unwrap(), &r([]), "{got:?}");
-        got.at(4).unwrap().list().unwrap().to_vec()
+        (
+            got.at(4).unwrap().list().unwrap().to_vec(),
+            got.at(2).unwrap().n().unwrap(),
+        )
     };
+    let knocks = |w: &mut World| heard(w).0;
+    assert_eq!(
+        call("WaitReadable", &mut [], r([rx.fd.clone(), n(2000)])),
+        n(1)
+    );
+    // Before R's endpoint has the time, it has no deadline to give: the
+    // poke is dropped and counted.
+    assert_eq!(heard(&mut rx), (vec![], 1));
+    tick(&mut rx, 1_700_000_000_000);
+    i.step(vec![r([t("Poke"), n(rx.id), carrier.clone(), b("held/1")])]);
     assert_eq!(
         call("WaitReadable", &mut [], r([rx.fd.clone(), n(2000)])),
         n(1)
     );
     // The poke arrives. R asks for the proof and has no knock yet.
-    assert!(knocks(&mut rx).is_empty());
+    assert_eq!(heard(&mut rx), (vec![], 0));
     assert_eq!(
         call("WaitReadable", &mut [], r([i.fd.clone(), n(2000)])),
         n(1)
@@ -1063,6 +1207,25 @@ fn a_stranger_knocks_and_is_heard_once_it_proves_its_name() {
     let host = knock.at(4).unwrap().str().unwrap();
     let port = knock.at(5).unwrap().n().unwrap();
     assert_eq!(&t(&format!("{host}:{port}")), &i.address);
+    // The knock freed the stranger's place: the time passes, it pokes
+    // again, and it is asked and heard again.
+    tick(&mut rx, 1_700_000_001_000);
+    i.step(vec![r([t("Poke"), n(rx.id), carrier, b("held/2")])]);
+    assert_eq!(
+        call("WaitReadable", &mut [], r([rx.fd.clone(), n(2000)])),
+        n(1)
+    );
+    assert!(knocks(&mut rx).is_empty());
+    assert_eq!(
+        call("WaitReadable", &mut [], r([i.fd.clone(), n(2000)])),
+        n(1)
+    );
+    i.pump(2);
+    assert_eq!(
+        call("WaitReadable", &mut [], r([rx.fd.clone(), n(2000)])),
+        n(1)
+    );
+    assert_eq!(knocks(&mut rx), found);
     // R accepts I with what the knock said, and the two exchange a page.
     rx.admit(&[pi]);
     i.step(vec![r([t("Bind"), b("publ/hello"), b("heard"), r([])])]);
@@ -1084,6 +1247,11 @@ fn a_stranger_whose_key_does_not_give_its_name_is_not_heard() {
         "EndpointContact",
         &mut [&mut rx.endpoint],
         r([n(rx.id), n(1), t(DOMAIN), n(78), n(60_000)]),
+    );
+    call(
+        "EndpointStep",
+        &mut [&mut rx.endpoint],
+        r([r([r([t("Advance"), n(1_700_000_000_000)])])]),
     );
     let pass = call(
         "NamePass",

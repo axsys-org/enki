@@ -1,11 +1,11 @@
-//! Running libmesa directly (phases 1 to 5): an engine that never sees the
+//! Running libmesa directly: an engine that never sees the
 //! caller's seed and takes events in batches, one UDP endpoint for all peers,
 //! the peers' keys (`mesa-jael` over `mesa-pki`) and the caller's own keys
 //! (`mesa-keys`).
 //!
 //! One actor calls an engine, its endpoint, its authority and its keys.
 //! libmesa needs one caller at a time, and a handle does not move between
-//! actors. A waiting actor holds only the socket's number.
+//! actors. A waiting actor holds only a number for the socket.
 use crate::{
     object::*,
     value::{Result, Value as V, err},
@@ -25,6 +25,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use zeroize::Zeroizing;
 
@@ -68,30 +69,65 @@ fn entropy() -> Result<Zeroizing<[u8; 32]>> {
         .map_err(err)?;
     Ok(out)
 }
+static PARTIAL: AtomicU64 = AtomicU64::new(0);
 /// When this returns, the bytes are in the file and the file's name is in its
 /// folder. If the process stops midway, the old file or the new one is there,
 /// never part of one.
-fn persist(path: &str, bytes: &[u8], mode: u32) -> Result<()> {
+///
+/// The bytes go first to a file of their own beside the target. That file is
+/// always made new: its name is not used twice, a link under that name is not
+/// followed, and a file already there is not written to, so it has the mode
+/// asked for. With `replace` the new file takes the target's name. Without
+/// it the target must not be there: a file that another caller made first
+/// stays, and the error is `AlreadyExists`.
+fn persist(path: &str, bytes: &[u8], mode: u32, replace: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     let target = Path::new(path);
-    let folder = target.parent().ok_or("path has no folder")?;
-    let partial = format!("{path}.partial");
+    let folder = target
+        .parent()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no folder"))?;
+    let (mut f, partial) = (0..64)
+        .find_map(|_| {
+            let partial = format!(
+                "{path}.{}.{}.partial",
+                std::process::id(),
+                PARTIAL.fetch_add(1, Ordering::Relaxed)
+            );
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&partial)
+            {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                made => Some(made.map(|f| (f, partial))),
+            }
+        })
+        .unwrap_or_else(|| Err(Error::new(ErrorKind::AlreadyExists, "no free partial file")))?;
     let written = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&partial)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&partial, target)?;
+        if replace {
+            std::fs::rename(&partial, target)?;
+        } else {
+            std::fs::hard_link(&partial, target)?;
+            std::fs::remove_file(&partial)?;
+        }
         std::fs::File::open(folder)?.sync_all()
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
-    written.map_err(err)
+    written
+}
+/// The seed in a key file.
+fn seed_of(path: &str) -> std::io::Result<Result<Zeroizing<[u8; 32]>>> {
+    let held = Zeroizing::new(std::fs::read(path)?);
+    Ok(<[u8; 32]>::try_from(&held[..])
+        .map(Zeroizing::new)
+        .map_err(|_| "the key file does not hold 32 bytes".into()))
 }
 
 /// A send goes to the endpoint in the same call that made it, under the
@@ -209,7 +245,14 @@ fn contacted(e: &mut Endpoint, actions: Vec<contact::Action>, from: Option<Socke
                         .submit(|_, _, bytes| bytes.with_bytes(|b| endpoint.send_to_hint(to, b)));
                 }
             }
-            contact::Action::Verify { candidate, .. } => {
+            contact::Action::Verify { token, candidate } => {
+                // The knock ends the driver's part: the caller decides, and a
+                // route is how it accepts. So the driver forgets the stranger
+                // now. Its place is free for the next one, and the same
+                // stranger is heard again if it speaks from another address.
+                if let Some(c) = e.contact.as_mut() {
+                    let _ = c.cancel(token);
+                }
                 if let Some(address) = from {
                     knocks.push(V::row([
                         V::num(candidate.peer),
@@ -232,9 +275,12 @@ fn contacted(e: &mut Endpoint, actions: Vec<contact::Action>, from: Option<Socke
 }
 /// A packet from an address that is not a route. Without a contact driver it
 /// is dropped. With one, the driver asks that address for a proof, or screens
-/// the proof it sent.
+/// the proof it sent. `None`: the packet was dropped.
 fn stranger(e: &mut Endpoint, source: SocketAddr, bytes: Vec<u8>) -> Option<Vec<V>> {
     e.contact.as_ref()?;
+    if !e.ticked {
+        return None;
+    }
     let route = match e.hints.iter().find(|(_, s)| **s == source) {
         Some((route, _)) => *route,
         None => {
@@ -250,9 +296,12 @@ fn stranger(e: &mut Endpoint, source: SocketAddr, bytes: Vec<u8>) -> Option<Vec<
     let actions = e
         .contact
         .as_mut()?
-        .receive(Attachment(route), &bytes.into())
-        .unwrap_or_default();
-    Some(contacted(e, actions, Some(source)))
+        .receive(Attachment(route), &bytes.into());
+    // A packet the driver refuses still goes through `contacted`, which
+    // drops the hint that was made for it.
+    let heard = actions.is_ok();
+    let knocks = contacted(e, actions.unwrap_or_default(), Some(source));
+    heard.then_some(knocks)
 }
 fn candidate(v: &V) -> Result<pki::Candidate> {
     Ok(pki::Candidate {
@@ -321,14 +370,16 @@ fn decide(j: &mut Jael, r: Rule) -> std::result::Result<(), pki::Error> {
                     _ => None,
                 })
                 .ok_or(pki::Error::Busy)?;
-            j.complete(
-                &domain,
-                ticket,
-                jael::Verdict::Accept {
-                    sponsor: None,
-                    fief: None,
-                },
-            )?;
+            let accept = jael::Verdict::Accept {
+                sponsor: None,
+                fief: None,
+            };
+            // A request that is refused must not stay: the same point would
+            // then find it there and be refused as busy.
+            if let Err(e) = j.complete(&domain, ticket, accept) {
+                let _ = j.cancel(ticket.request);
+                return Err(e);
+            }
         }
         Rule::Block(peer, blocked) => {
             j.operator_block(peer, blocked)?;
@@ -477,17 +528,18 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
                 UdpEndpoint::new(socket, d.at(1)?.size()?, d.at(2)?.size()?).map_err(err)?;
             output(Object::Endpoint(Endpoint {
                 endpoint,
-                socket: second,
+                waiter: waiter_open(second).map_err(err)?,
                 contact: None,
                 hints: BTreeMap::new(),
                 next: 1,
+                ticked: false,
             }))
         }
         "EndpointSocket" => {
             let e = want!(slots(h).next().flatten(), Endpoint);
             data(V::row([
                 V::text(e.endpoint.local_addr().map_err(err)?.to_string()),
-                V::num(e.socket.as_raw_fd() as u128),
+                V::num(e.waiter as u128),
             ]))
         }
         // Makes the endpoint hear strangers. A packet from an address that is
@@ -510,10 +562,14 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             };
             e.contact = Some(contact::Contact::new(config, profile, d.at(3)?.n()?).map_err(err)?);
             e.hints.clear();
+            e.ticked = false;
             data(V::num(0))
         }
         "EndpointStep" => {
             let e = want!(slots(h).next().flatten(), Endpoint);
+            if d.at(0)?.list()?.len() > BATCH_EVENTS {
+                return Err("command batch limit".into());
+            }
             // Read every command before running the first: a receive takes
             // packets off the socket, and they must reach the caller.
             let commands = d
@@ -522,9 +578,6 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
                 .iter()
                 .map(wire)
                 .collect::<Result<Vec<_>>>()?;
-            if commands.len() > BATCH_EVENTS {
-                return Err("command batch limit".into());
-            }
             let mut out = Vec::new();
             for c in commands {
                 out.push(match c {
@@ -541,6 +594,7 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
                         }
                     }
                     Wire::Advance(now) => {
+                        e.ticked = true;
                         let actions = e
                             .contact
                             .as_mut()
@@ -596,24 +650,35 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             }
             data(V::row(out))
         }
-        // 0: the time passed. 1: the socket can be read. 2: the socket is
-        // closed or in error, and the caller must not wait on it again.
+        // 0: the time passed. 1: the socket can be read. 2: the endpoint of
+        // this number is closed, and the caller must not wait on it again.
+        // A wait in progress ends when the endpoint closes.
         "WaitReadable" => {
-            let fd: i32 = d.at(0)?.u()?.try_into().map_err(err)?;
+            let number = d.at(0)?.u()?;
             let wait = d.at(1)?.u()?.min(60_000) as i32;
-            let mut p = libc::pollfd {
+            let Some(w) = waiter(number) else {
+                return Ok(data(V::num(2)));
+            };
+            let mut p = [w.socket.as_raw_fd(), w.closed.as_raw_fd()].map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
-            };
-            // SAFETY: one live pollfd; poll reads and writes only that struct.
-            let ready = unsafe { libc::poll(&mut p, 1, wait) };
-            data(V::num(if ready <= 0 {
+            });
+            // SAFETY: two live pollfds, and `w` keeps both descriptors open;
+            // poll reads and writes only that array.
+            let ready = unsafe { libc::poll(p.as_mut_ptr(), 2, wait) };
+            data(V::num(if ready < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err(e));
+                }
                 0
-            } else if p.revents & libc::POLLIN != 0 {
-                1
-            } else {
+            } else if ready == 0 {
+                0
+            } else if p[1].revents != 0 || p[0].revents & libc::POLLIN == 0 {
                 2
+            } else {
+                1
             }))
         }
         "Resolve" => {
@@ -652,15 +717,15 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
         // needs only the last one: `pending`.
         "AuthorityStep" => {
             let a = want!(slots(h).next().flatten(), Authority);
+            if d.at(0)?.list()?.len() > 64 {
+                return Err("command batch limit".into());
+            }
             let rules = d
                 .at(0)?
                 .list()?
                 .iter()
                 .map(rule)
                 .collect::<Result<Vec<_>>>()?;
-            if rules.len() > 64 {
-                return Err("command batch limit".into());
-            }
             let mut out = Vec::new();
             for r in rules {
                 let result = decide(a, r);
@@ -717,15 +782,15 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             let a = want!(it.next().flatten(), Authority).authority();
             let engine = want!(it.next().flatten(), Engine);
             let mut endpoint = endpoint_of(it.next().flatten())?;
+            if d.at(0)?.list()?.len() > BATCH_EVENTS {
+                return Err("peer batch limit".into());
+            }
             let peers = d
                 .at(0)?
                 .list()?
                 .iter()
                 .map(V::n)
                 .collect::<Result<Vec<_>>>()?;
-            if peers.len() > BATCH_EVENTS {
-                return Err("peer batch limit".into());
-            }
             let gate = engine.send_gate();
             let rows = peers
                 .into_iter()
@@ -759,22 +824,28 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             }))
         }
         // The seed goes from the file into the bridge's store. The caller
-        // gets only the public key.
+        // gets only the public key. Everything the caller said is read
+        // before a file is made. A new key file never takes the place of
+        // one that is there: if another caller made it first, its key is
+        // the key. A new file whose key the store refuses is removed.
         "KeysImport" => {
             let k = want!(slots(h).next().flatten(), Keys);
             let path = d.at(0)?.str()?;
             let o = d.at(1)?;
-            let (seed, created) = match std::fs::read(path).map(Zeroizing::new) {
-                Ok(held) => {
-                    let seed: [u8; 32] = held[..]
-                        .try_into()
-                        .map_err(|_| "the key file does not hold 32 bytes")?;
-                    (Zeroizing::new(seed), false)
-                }
+            let version = reference(o.at(0)?)?;
+            let life = o.at(1)?.u()?.try_into().map_err(err)?;
+            let rift = o.at(2)?.u()?.try_into().map_err(err)?;
+            let (seed, created) = match seed_of(path) {
+                Ok(held) => (held?, false),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && o.at(3)?.bool()? => {
                     let fresh = entropy()?;
-                    persist(path, &fresh[..], 0o600)?;
-                    (fresh, true)
+                    match persist(path, &fresh[..], 0o600, false) {
+                        Ok(()) => (fresh, true),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            (seed_of(path).map_err(err)??, false)
+                        }
+                        Err(e) => return Err(err(e)),
+                    }
                 }
                 Err(e) => return Err(err(e)),
             };
@@ -785,15 +856,20 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             let point = pki::Candidate {
                 peer: config.peer,
                 domain: config.domain.clone(),
-                life: o.at(1)?.u()?.try_into().map_err(err)?,
-                rift: o.at(2)?.u()?.try_into().map_err(err)?,
+                life,
+                rift,
                 public_key: public,
                 evidence: Default::default(),
             };
-            let material = keys::Material::from_seed(point, &seed).map_err(err)?;
-            k.store
-                .import(reference(o.at(0)?)?, material)
-                .map_err(err)?;
+            let imported = keys::Material::from_seed(point, &seed)
+                .map_err(err)
+                .and_then(|m| k.store.import(version, m).map_err(err));
+            if let Err(e) = imported {
+                if created {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(e);
+            }
             data(V::row([V::bytes(public), V::num(created as u128)]))
         }
         "KeysStep" => {
@@ -865,7 +941,7 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             data(V::row([row, optional(engine.next_timer())]))
         }
         "Persist" => {
-            persist(d.at(0)?.str()?, d.at(1)?.bar()?, 0o644)?;
+            persist(d.at(0)?.str()?, d.at(1)?.bar()?, 0o644, true).map_err(err)?;
             data(V::num(0))
         }
         // When this returns, the file is gone and its folder knows it. A
