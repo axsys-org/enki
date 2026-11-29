@@ -41,6 +41,25 @@ pub fn dispatch(op: &str, _: &mut Handles, d: &V) -> Result<Output> {
         "Prefix" => data(V::bytes(
             mesa_urbit::path::beam_prefix(d.at(0)?.n()?, 0).map_err(err)?,
         )),
+        // Where a world's proof for one receiver is, and the proof: the
+        // world's pass, said to that receiver at its life. The engine signs
+        // the page it is bound to, and a world that does not know the sender
+        // checks that signature against the key in the pass.
+        "ProofPath" => data(V::bytes(
+            mesa_urbit::path::proof(d.at(0)?.n()?, d.at(1)?.u()?.try_into().map_err(err)?)
+                .map_err(err)?,
+        )),
+        "ProofPage" => data(V::bytes(
+            mesa_urbit::admission::encode(&mesa_urbit::admission::Open {
+                pass: d.at(0)?.bar()?.to_vec().into(),
+                sender: d.at(1)?.n()?,
+                sender_life: d.at(2)?.u()?.try_into().map_err(err)?,
+                receiver: d.at(3)?.n()?,
+                receiver_life: d.at(4)?.u()?.try_into().map_err(err)?,
+            })
+            .map_err(err)?
+            .to_vec(),
+        )),
         _ => return Err("unknown identity operation".into()),
     })
 }

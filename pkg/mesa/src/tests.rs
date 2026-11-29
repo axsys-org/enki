@@ -86,4 +86,4 @@ fn the_registry_keeps_every_name_and_the_reference_has_each_that_runs() {
     assert_eq!(live, LIVE);
 }
 /// How many operations run. Change it with `operations.rs`.
-const LIVE: usize = 25;
+const LIVE: usize = 28;

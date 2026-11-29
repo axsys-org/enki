@@ -17,7 +17,8 @@ use mesa_core::{
 use mesa_jael::{self as jael, Jael};
 use mesa_keys as keys;
 use mesa_pki as pki;
-use mesa_transport::{Datagram, UdpEndpoint};
+use mesa_transport::{UdpEndpoint, Unrouted};
+use mesa_urbit::{admission::ProofProfile, contact};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -165,6 +166,7 @@ enum Wire {
     SetRoute(PeerId, u64, u64, Option<SocketAddr>),
     Send(PeerId, Attachment, Vec<u8>),
     Receive(usize),
+    Advance(u64),
 }
 fn wire(c: &V) -> Result<Wire> {
     Ok(match c.at(0)?.str()? {
@@ -184,10 +186,74 @@ fn wire(c: &V) -> Result<Wire> {
             c.at(3)?.bar()?.to_vec(),
         ),
         "Receive" => Wire::Receive(c.at(1)?.size()?),
+        "Advance" => Wire::Advance(c.at(1)?.u()?),
         _ => return Err("unknown endpoint command".into()),
     })
 }
 
+/// The most strangers the contact driver talks to at one time.
+const HINTS: usize = 64;
+/// Does what the contact driver asks: its packets go to the address they are
+/// for. A stranger whose proof it screened comes back as a knock:
+/// `[name, life, public_key, pass, host, port]`. The proof shows that the key
+/// signed for the name. It does not show that the key is current, and the
+/// caller decides whether the stranger becomes a peer.
+fn contacted(e: &mut Endpoint, actions: Vec<contact::Action>, from: Option<SocketAddr>) -> Vec<V> {
+    let mut knocks = Vec::new();
+    for a in actions {
+        match a {
+            contact::Action::Send { packet } => {
+                if let Some(to) = e.hints.get(&packet.attachment().0).copied() {
+                    let endpoint = &mut e.endpoint;
+                    let _ = packet
+                        .submit(|_, _, bytes| bytes.with_bytes(|b| endpoint.send_to_hint(to, b)));
+                }
+            }
+            contact::Action::Verify { candidate, .. } => {
+                if let Some(address) = from {
+                    knocks.push(V::row([
+                        V::num(candidate.peer),
+                        V::num(candidate.life as u128),
+                        V::bytes(candidate.public_key),
+                        V::bytes(candidate.evidence.to_vec()),
+                        V::text(address.ip().to_string()),
+                        V::num(address.port() as u128),
+                    ]));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(c) = &e.contact {
+        let active = c.routes();
+        e.hints.retain(|id, _| active.contains(&Attachment(*id)));
+    }
+    knocks
+}
+/// A packet from an address that is not a route. Without a contact driver it
+/// is dropped. With one, the driver asks that address for a proof, or screens
+/// the proof it sent.
+fn stranger(e: &mut Endpoint, source: SocketAddr, bytes: Vec<u8>) -> Option<Vec<V>> {
+    e.contact.as_ref()?;
+    let route = match e.hints.iter().find(|(_, s)| **s == source) {
+        Some((route, _)) => *route,
+        None => {
+            if e.hints.len() >= HINTS {
+                return None;
+            }
+            let route = e.next;
+            e.next += 1;
+            e.hints.insert(route, source);
+            route
+        }
+    };
+    let actions = e
+        .contact
+        .as_mut()?
+        .receive(Attachment(route), &bytes.into())
+        .unwrap_or_default();
+    Some(contacted(e, actions, Some(source)))
+}
 fn candidate(v: &V) -> Result<pki::Candidate> {
     Ok(pki::Candidate {
         peer: v.at(0)?.n()?,
@@ -378,6 +444,21 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
                 "OpenPath" => space
                     .open_path(d.at(2)?.bar()?, paths)
                     .map_or(V::num(0), |p| V::row([V::bytes(&p[..])])),
+                // The path a poke's page travels under, in the form of the
+                // profile's pages for one peer: a world that does not know
+                // the sender yet takes a poke of this form as a knock.
+                "CarrierPath" => {
+                    let sealed = space.seal_path(d.at(2)?.bar()?, paths).map_err(err)?;
+                    V::bytes(
+                        mesa_urbit::path::private(
+                            engine.local_view().life,
+                            d.at(1)?.n()?,
+                            d.at(3)?.u()?.try_into().map_err(err)?,
+                            &sealed,
+                        )
+                        .map_err(err)?,
+                    )
+                }
                 "Encrypt" => V::bytes(
                     space
                         .encrypt(d.at(2)?.bar()?, d.at(3)?.bar()?, crate::value::LIMIT)
@@ -397,6 +478,9 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             output(Object::Endpoint(Endpoint {
                 endpoint,
                 socket: second,
+                contact: None,
+                hints: BTreeMap::new(),
+                next: 1,
             }))
         }
         "EndpointSocket" => {
@@ -406,8 +490,30 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
                 V::num(e.socket.as_raw_fd() as u128),
             ]))
         }
+        // Makes the endpoint hear strangers. A packet from an address that is
+        // not a route was dropped before. Now a stranger that pokes this
+        // world is asked for a proof of its name, and a proof that holds
+        // comes back from `Receive` as a knock.
+        "EndpointContact" => {
+            let e = want!(slots(h).next().flatten(), Endpoint);
+            let profile = ProofProfile {
+                local: d.at(0)?.n()?,
+                life: d.at(1)?.u()?.try_into().map_err(err)?,
+                local_rift: 0,
+                rift: 0,
+                domain: d.at(2)?.str()?.into(),
+                historical_life_one: false,
+            };
+            let config = contact::Config {
+                timeout: d.at(4)?.u()?,
+                ..Default::default()
+            };
+            e.contact = Some(contact::Contact::new(config, profile, d.at(3)?.n()?).map_err(err)?);
+            e.hints.clear();
+            data(V::num(0))
+        }
         "EndpointStep" => {
-            let e = &mut want!(slots(h).next().flatten(), Endpoint).endpoint;
+            let e = want!(slots(h).next().flatten(), Endpoint);
             // Read every command before running the first: a receive takes
             // packets off the socket, and they must reach the caller.
             let commands = d
@@ -419,43 +525,76 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             if commands.len() > BATCH_EVENTS {
                 return Err("command batch limit".into());
             }
-            data(V::row(commands.into_iter().map(|c| match c {
-                Wire::SetRoute(peer, expected, generation, hop) => {
-                    match e.set_route(peer, expected, generation, hop) {
-                        Ok(()) => V::row([V::num(0)]),
-                        Err(x) => V::row([V::num(1), V::text(err(x))]),
+            let mut out = Vec::new();
+            for c in commands {
+                out.push(match c {
+                    Wire::SetRoute(peer, expected, generation, hop) => {
+                        match e.endpoint.set_route(peer, expected, generation, hop) {
+                            Ok(()) => V::row([V::num(0)]),
+                            Err(x) => V::row([V::num(1), V::text(err(x))]),
+                        }
                     }
-                }
-                Wire::Send(peer, attachment, bytes) => match e.send(peer, attachment, &bytes) {
-                    Ok(sent) => V::row([V::num(0), V::num(!sent as u128)]),
-                    Err(x) => V::row([V::num(1), V::text(err(x))]),
-                },
-                Wire::Receive(attempts) => match e.receive_batch(attempts) {
-                    Err(x) => V::row([V::num(1), V::text(err(x))]),
-                    Ok(got) => {
+                    Wire::Send(peer, attachment, bytes) => {
+                        match e.endpoint.send(peer, attachment, &bytes) {
+                            Ok(sent) => V::row([V::num(0), V::num(!sent as u128)]),
+                            Err(x) => V::row([V::num(1), V::text(err(x))]),
+                        }
+                    }
+                    Wire::Advance(now) => {
+                        let actions = e
+                            .contact
+                            .as_mut()
+                            .and_then(|c| c.advance(now).ok())
+                            .unwrap_or_default();
+                        contacted(e, actions, None);
+                        V::row([V::num(0)])
+                    }
+                    Wire::Receive(attempts) if attempts > 64 => {
+                        V::row([V::num(1), V::text("receive limit")])
+                    }
+                    Wire::Receive(attempts) => {
                         let mut packets = Vec::new();
+                        let mut knocks = Vec::new();
                         let mut discarded = 0u128;
                         let mut failure = V::num(0);
-                        for item in got {
-                            match item {
-                                Ok(Datagram::Packet {
-                                    peer,
-                                    attachment,
+                        for _ in 0..attempts {
+                            match e.endpoint.receive_unrouted() {
+                                Err(x) => {
+                                    failure = V::text(err(x));
+                                    break;
+                                }
+                                Ok(Unrouted::Idle) => break,
+                                Ok(Unrouted::Discarded) => discarded += 1,
+                                Ok(Unrouted::Packet {
+                                    installed: Some((peer, attachment)),
                                     bytes,
+                                    ..
                                 }) => packets.push(V::row([
                                     V::num(peer.0),
                                     V::num(attachment.0 as u128),
                                     V::bytes(bytes),
                                 ])),
-                                Ok(Datagram::Discarded) => discarded += 1,
-                                Ok(Datagram::Idle) => {}
-                                Err(x) => failure = V::text(err(x)),
+                                Ok(Unrouted::Packet {
+                                    source,
+                                    installed: None,
+                                    bytes,
+                                }) => match stranger(e, source, bytes) {
+                                    Some(found) => knocks.extend(found),
+                                    None => discarded += 1,
+                                },
                             }
                         }
-                        V::row([V::num(0), V::row(packets), V::num(discarded), failure])
+                        V::row([
+                            V::num(0),
+                            V::row(packets),
+                            V::num(discarded),
+                            failure,
+                            V::row(knocks),
+                        ])
                     }
-                },
-            })))
+                });
+            }
+            data(V::row(out))
         }
         // 0: the time passed. 1: the socket can be read. 2: the socket is
         // closed or in error, and the caller must not wait on it again.

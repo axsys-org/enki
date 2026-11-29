@@ -41,6 +41,9 @@ number, and it answers `unknown Mesa operation`.
 | `NamePass` | — | [first_public_key, live_public_key, domain] | [pass, name] |
 | `Prefix` | — | [id] | prefix bytes |
 | `Endpoint` | — | [bind_address, max_packet, max_routes] | → Endpoint |
+| `EndpointContact` | Endpoint | [local_id, life, domain, incarnation, timeout] | 0 |
+| `ProofPath` | — | [receiver_id, receiver_life] | path bytes |
+| `ProofPage` | — | [pass, sender_id, sender_life, receiver_id, receiver_life] | page bytes |
 | `EndpointSocket` | Endpoint | [] | [address text, socket number] |
 | `EndpointStep` | Endpoint | \[[command...]\] | [result...], one for each command |
 | `WaitReadable` | — | [socket number, milliseconds] | 0 time passed, 1 readable, 2 closed or in error |
@@ -93,7 +96,7 @@ the caller sends the rest again. Peers and their keys come only through
 `AuthoritySync`; the local key comes only through `KeysSync`.
 
 **`EndpointStep`.** `[SetRoute, peer_id, expected_generation, generation, address or 0]` gives `[0]`. `[Send, peer_id, attachment, bytes]` gives
-`[0, pressure]`. `[Receive, attempts]` (at most 64) gives `[0, [[peer_id, attachment, bytes]...], discarded, error text or 0]`. A refused command gives
+`[0, pressure]`. `[Receive, attempts]` (at most 64) gives `[0, [[peer_id, attachment, bytes]...], discarded, error text or 0, [knock...]]`. A refused command gives
 `[1, error text]` and the next command still runs. A datagram from an address
 that is not a route is discarded. The generation of a route is the attachment
 of its peer in the engine.
@@ -151,6 +154,22 @@ pass binds. A later key changes the pass and not the name. The pass has no
 evidence, and the name alone proves nothing about the live key after the
 first. `Prefix` gives the prefix of a world's names in the form every
 Mesa-v1 peer of this profile uses, `/<name>//1/`.
+
+**First contact.** After `EndpointContact`, a packet from an address that is
+not a route is no longer just dropped. `mesa-urbit`'s contact driver takes it:
+when it is a poke for this world from a 128-bit name, under a path of the
+profile's form for one peer (`[CarrierPath, peer_id, name, peer_life]` of
+`EngineSpace` gives such a path), the driver asks the sending address for a
+proof, at `ProofPath` of this world. The sender binds `ProofPage` there as a
+public page, and its engine signs it. The driver checks that the pass in the
+proof gives the sender's name and that the key in the pass signed the page.
+`Receive` then gives the stranger in its fifth field, as a knock:
+`[name, life, public_key, pass, host, port]`. Nothing of a stranger reaches the
+caller as a packet. A knock shows that the key signed for the name at that
+moment. It accepts nobody: the caller accepts a peer with `AuthorityStep`, as
+for any peer. `[Advance, tick]` of `EndpointStep` gives the driver the time,
+for its retries and for the end of a wait. The world that speaks first needs
+the other world's key beforehand; the driver does not fetch one.
 
 ## Records and enums
 

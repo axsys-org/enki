@@ -41,7 +41,7 @@ fn folder(name: &str) -> String {
 }
 /// The prefix of a world's names: what its signatures and MACs are bound to.
 fn prefix(id: u128) -> V {
-    b(format!("/shrine/{id}/"))
+    call("Prefix", &mut [], r([n(id)]))
 }
 fn point(peer: u128, life: u128, rift: u128, key: &V) -> V {
     r([n(peer), t(DOMAIN), n(life), n(rift), key.clone(), b([])])
@@ -89,19 +89,50 @@ struct World {
 impl World {
     /// A world with its own key file, and nothing accepted yet.
     fn new(id: u128, name: &str) -> Self {
+        Self::made(Some(id), name, None)
+    }
+    /// A world whose name is the name its key gives: the key is made first.
+    fn minted(name: &str, seed: u8) -> Self {
+        Self::made(None, name, Some(seed))
+    }
+    fn made(id: Option<u128>, name: &str, seed: Option<u8>) -> Self {
         let dir = folder(name);
-        let (_, authority) = make("Authority", &mut [], r([n(id * 100 + 1), n(0), n(0)]));
+        if let Some(seed) = seed {
+            std::fs::write(format!("{dir}/ring"), [seed; 32]).unwrap();
+        }
+        let id = id.unwrap_or_else(|| {
+            let key = b(mesa_crypto::KeyPair::from_seed(&[seed.unwrap(); 32])
+                .public_key()
+                .as_bytes());
+            call("NamePass", &mut [], r([key.clone(), key, t(DOMAIN)]))
+                .at(1)
+                .unwrap()
+                .n()
+                .unwrap()
+        });
+        let (_, authority) = make(
+            "Authority",
+            &mut [],
+            r([n(id % 1000 * 100 + 1), n(0), n(0)]),
+        );
         let (_, mut keys) = make(
             "Keys",
             &mut [],
-            r([n(id), t(DOMAIN), n(id * 100 + 2), n(7), n(1000), n(0)]),
+            r([
+                n(id),
+                t(DOMAIN),
+                n(id % 1000 * 100 + 2),
+                n(7),
+                n(1000),
+                n(0),
+            ]),
         );
         let imported = call(
             "KeysImport",
             &mut [&mut keys],
             r([t(&format!("{dir}/ring")), r([n(1), n(1), n(0), n(1)])]),
         );
-        assert_eq!(imported.at(1).unwrap(), &n(1));
+        assert_eq!(imported.at(1).unwrap(), &n(seed.is_none() as u128));
         let (_, config) = make("Config", &mut [], r([]));
         let (_, engine) = make(
             "EngineConfigured",
@@ -170,6 +201,25 @@ impl World {
             r([]),
         );
         assert_eq!(synced.at(0).unwrap().at(0).unwrap(), &n(0), "{synced:?}");
+        self.reach(peers);
+    }
+    /// Accept a peer after the world is open, as when its card is written.
+    fn admit(&mut self, peers: &[(u128, V, V)]) {
+        let rules = peers
+            .iter()
+            .map(|(id, key, _)| r([t("Accept"), n(0), point(*id, 1, 0, key)]));
+        let reply = call("AuthorityStep", &mut [&mut self.authority], r([r(rules)]));
+        all_accepted(&reply);
+        settle(
+            &mut self.authority,
+            &format!("{}/authority", self.dir),
+            &reply,
+        );
+        self.reach(peers);
+    }
+    /// Give the engine what the authority holds of each peer, the peer's
+    /// prefix, and a route to it.
+    fn reach(&mut self, peers: &[(u128, V, V)]) {
         for (id, _, address) in peers {
             let synced = call(
                 "AuthoritySync",
@@ -933,4 +983,138 @@ fn a_name_comes_from_the_first_key_and_stays_when_the_key_changes() {
         .unwrap()
         .to_string();
     assert!(text.starts_with("/~") && text.ends_with("//1/"), "{text}");
+}
+
+/// World I has a card for world R. R has no card for I and does not know its
+/// address. I pokes R. R asks the address the poke came from for a proof, I
+/// serves it, and R screens it: the knock. Nothing of I reaches R's engine
+/// before R accepts I.
+#[test]
+fn a_stranger_knocks_and_is_heard_once_it_proves_its_name() {
+    let mut i = World::minted("knock-i", 41);
+    let mut rx = World::minted("knock-r", 42);
+    assert!(i.id > u64::MAX as u128 && rx.id > u64::MAX as u128);
+    let peer = |w: &World| (w.id, w.public.clone(), w.address.clone());
+    let (pi, pr) = (peer(&i), peer(&rx));
+    i.open(&[pr]);
+    rx.open(&[]);
+    call(
+        "EndpointContact",
+        &mut [&mut rx.endpoint],
+        r([n(rx.id), n(1), t(DOMAIN), n(77), n(60_000)]),
+    );
+    // I's proof for R: its pass, said to R at R's life, under the path every
+    // world of this profile asks for.
+    let pass = call(
+        "NamePass",
+        &mut [],
+        r([i.public.clone(), i.public.clone(), t(DOMAIN)]),
+    );
+    let at = call("ProofPath", &mut [], r([n(rx.id), n(1)]));
+    let page = call(
+        "ProofPage",
+        &mut [],
+        r([pass.at(0).unwrap().clone(), n(i.id), n(1), n(rx.id), n(1)]),
+    );
+    i.step(vec![r([t("Bind"), at, page, r([])])]);
+    // The poke: a small page for R under a carrier path, and one name.
+    let carrier = call(
+        "EngineSpace",
+        &mut [&mut i.engine],
+        r([t("CarrierPath"), n(rx.id), b("hint"), n(1)]),
+    );
+    assert!(carrier.bar().unwrap().starts_with(b"chum/"));
+    i.step(vec![r([t("Bind"), carrier.clone(), b([1]), r([n(rx.id)])])]);
+    i.step(vec![r([t("Poke"), n(rx.id), carrier, b("held/0")])]);
+    let knocks = |w: &mut World| {
+        let got = call(
+            "EndpointStep",
+            &mut [&mut w.endpoint],
+            r([r([r([t("Receive"), n(8)])])]),
+        );
+        let got = got.at(0).unwrap();
+        // A stranger's packet is not given to the caller as a packet.
+        assert_eq!(got.at(1).unwrap(), &r([]), "{got:?}");
+        got.at(4).unwrap().list().unwrap().to_vec()
+    };
+    assert_eq!(
+        call("WaitReadable", &mut [], r([rx.fd.clone(), n(2000)])),
+        n(1)
+    );
+    // The poke arrives. R asks for the proof and has no knock yet.
+    assert!(knocks(&mut rx).is_empty());
+    assert_eq!(
+        call("WaitReadable", &mut [], r([i.fd.clone(), n(2000)])),
+        n(1)
+    );
+    // R is a peer of I, so I's engine takes the ask and serves the proof.
+    i.pump(1);
+    assert_eq!(
+        call("WaitReadable", &mut [], r([rx.fd.clone(), n(2000)])),
+        n(1)
+    );
+    let found = knocks(&mut rx);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let knock = &found[0];
+    assert_eq!(knock.at(0).unwrap(), &n(i.id));
+    assert_eq!(knock.at(1).unwrap(), &n(1));
+    assert_eq!(knock.at(2).unwrap(), &i.public);
+    assert_eq!(knock.at(3).unwrap(), pass.at(0).unwrap());
+    let host = knock.at(4).unwrap().str().unwrap();
+    let port = knock.at(5).unwrap().n().unwrap();
+    assert_eq!(&t(&format!("{host}:{port}")), &i.address);
+    // R accepts I with what the knock said, and the two exchange a page.
+    rx.admit(&[pi]);
+    i.step(vec![r([t("Bind"), b("publ/hello"), b("heard"), r([])])]);
+    rx.step(vec![r([t("Read"), n(5), n(i.id), b("publ/hello")])]);
+    assert_eq!(
+        exchange(&mut rx, &mut i, 2),
+        vec![(5, 0, b"heard".to_vec())]
+    );
+}
+
+/// A world that says a name its key does not give gets no knock.
+#[test]
+fn a_stranger_whose_key_does_not_give_its_name_is_not_heard() {
+    let mut x = World::new((1u128 << 100) + 7, "liar-x");
+    let mut rx = World::minted("liar-r", 43);
+    x.open(&[(rx.id, rx.public.clone(), rx.address.clone())]);
+    rx.open(&[]);
+    call(
+        "EndpointContact",
+        &mut [&mut rx.endpoint],
+        r([n(rx.id), n(1), t(DOMAIN), n(78), n(60_000)]),
+    );
+    let pass = call(
+        "NamePass",
+        &mut [],
+        r([x.public.clone(), x.public.clone(), t(DOMAIN)]),
+    );
+    assert_ne!(pass.at(1).unwrap(), &n(x.id));
+    let at = call("ProofPath", &mut [], r([n(rx.id), n(1)]));
+    let page = call(
+        "ProofPage",
+        &mut [],
+        r([pass.at(0).unwrap().clone(), n(x.id), n(1), n(rx.id), n(1)]),
+    );
+    x.step(vec![r([t("Bind"), at, page, r([])])]);
+    let carrier = call(
+        "EngineSpace",
+        &mut [&mut x.engine],
+        r([t("CarrierPath"), n(rx.id), b("hint"), n(1)]),
+    );
+    x.step(vec![r([t("Bind"), carrier.clone(), b([1]), r([n(rx.id)])])]);
+    x.step(vec![r([t("Poke"), n(rx.id), carrier, b("held/0")])]);
+    let mut heard = 0;
+    for round in 1..40u128 {
+        x.pump(round);
+        let got = call(
+            "EndpointStep",
+            &mut [&mut rx.endpoint],
+            r([r([r([t("Receive"), n(8)])])]),
+        );
+        heard += got.at(0).unwrap().at(4).unwrap().list().unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(heard, 0);
 }

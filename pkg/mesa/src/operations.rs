@@ -27,6 +27,9 @@ fn module(op: &str) -> Option<&'static str> {
         "Remove" => Some("host"),
         "NamePass" => Some("identity"),
         "Prefix" => Some("identity"),
+        "EndpointContact" => Some("host"),
+        "ProofPath" => Some("identity"),
+        "ProofPage" => Some("identity"),
         _ => None,
     }
 }

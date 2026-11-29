@@ -7,6 +7,11 @@ use std::net::UdpSocket;
 pub struct Endpoint {
     pub endpoint: mesa_transport::UdpEndpoint,
     pub socket: UdpSocket,
+    /// First contact. A packet from an address that is not a route stops
+    /// here. `hints` are the addresses the contact driver is talking to.
+    pub contact: Option<mesa_urbit::contact::Contact>,
+    pub hints: std::collections::BTreeMap<u64, std::net::SocketAddr>,
+    pub next: u64,
 }
 /// Key custody: the key objects in memory and the manifest state machine.
 /// A seed enters through `KeysImport` from a file and never leaves the bridge.
