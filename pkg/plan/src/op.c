@@ -1305,7 +1305,7 @@ const pl_opdesc pl_ops[] = {
 
     /* Deterministic crypto; append to preserve established indices. */
     OP83_LOCAL("Blake3", 1, 0b1, pl_op83_blake3),
-    OP83_LOCAL("Sha256", 1, 0b1, pl_op83_sha256),
+    OP83_LOCAL("Sha256", 2, 0b11, pl_op83_sha256),
     OP83_LOCAL("Ed25519PublicKey", 1, 0b1, pl_op83_ed25519_public_key),
     OP83_LOCAL("Ed25519Sign", 2, 0b11, pl_op83_ed25519_sign),
     OP83_LOCAL("Ed25519Verify", 3, 0b111, pl_op83_ed25519_verify),
@@ -1372,9 +1372,10 @@ static const uint16_t pl_op82_argc1[] = {105, 106, 107, 108, 110, 111, 112,
 static const uint16_t pl_op82_argc2[] = {109, 116, 117, 119};
 static const uint16_t pl_op82_argc3[] = {120, 123};
 
-static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134, 135,
-                                         136, 142, 144, 145, 146, 147, 148};
-static const uint16_t pl_op83_argc2[] = {125, 137, 139, 140, 143, 151, 152};
+static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134, 136,
+                                         142, 144, 145, 146, 147, 148};
+static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139,
+                                         140, 143, 151, 152};
 static const uint16_t pl_op83_argc3[] = {138, 149, 150};
 static const uint16_t pl_op83_argc4[] = {131};
 

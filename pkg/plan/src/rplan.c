@@ -878,6 +878,18 @@ static void rp_crypto_copy(pl_val v, uint8_t* out, size_t n) {
     out[i] = pl_nat_byte_at(v, i);
 }
 
+/* Stack-allocated fixed-size byte bar (<= 64 payload bytes), zeroed after
+ * copying into the PLAN heap so secret keys never touch malloc'd memory. */
+static pl_val rp_crypto_bar(pl_thread* t, const uint8_t* b, size_t n) {
+  uint8_t bar[65];
+  ax_assume(n <= 64, "fixed crypto bar too large");
+  memcpy(bar, b, n);
+  bar[n] = 0x01;
+  pl_val out = pl_nat_from_bytes(t, bar, n + 1);
+  sodium_memzero(bar, n + 1);
+  return out;
+}
+
 static pthread_once_t rp_sodium_once = PTHREAD_ONCE_INIT;
 static int rp_sodium_status = -1;
 
@@ -905,16 +917,40 @@ pl_val pl_op83_blake3(pl_thread* t, size_t ab) {
   return rp_bar(t, digest, sizeof(digest));
 }
 
+/* Sha256 nat len -> 32-byte digest bar.  Hashes the low `len` little-endian
+ * bytes of `nat` (zero-padded if `nat` has fewer than `len` bytes, truncated
+ * if it has more). */
 pl_val pl_op83_sha256(pl_thread* t, size_t ab) {
-  size_t n;
-  if (!rp_crypto_bar_size(ARG(0), &n))
-    rp_crypto_raise(t, "Sha256: expected a byte bar");
+  if (!pl_is_nat(ARG(0)) || !pl_is_nat(ARG(1)))
+    rp_crypto_raise(t, "Sha256: expected a nat buffer and byte length");
+  if (!pl_is_nat63(ARG(1)) || ARG(1) > (uint64_t)PL_HDR_META_MAX * 8)
+    rp_crypto_raise(t, "Sha256: length too large");
   rp_crypto_init(t);
-  uint8_t* message = rp_nat_bytes(ARG(0), true, &n);
+  size_t len = (size_t)ARG(1);
+  size_t nat_len = pl_nat_byte_len(ARG(0));
+  size_t present = len < nat_len ? len : nat_len;
+
+  crypto_hash_sha256_state state;
+  crypto_hash_sha256_init(&state);
+  if (present > 0) {
+    uint64_t direct = ARG(0);
+    const uint8_t* src = pl_is_nat63(ARG(0))
+                             ? (const uint8_t*)&direct
+                             : (const uint8_t*)pl_nat_limb_ptr(pl_ptr(ARG(0)));
+    crypto_hash_sha256_update(&state, src, (unsigned long long)present);
+  }
+  if (len > present) {
+    static const uint8_t zeros[1024] = {0};
+    size_t rem = len - present;
+    while (rem > 0) {
+      size_t chunk = rem < sizeof(zeros) ? rem : sizeof(zeros);
+      crypto_hash_sha256_update(&state, zeros, (unsigned long long)chunk);
+      rem -= chunk;
+    }
+  }
   uint8_t digest[crypto_hash_sha256_BYTES];
-  crypto_hash_sha256(digest, message, (unsigned long long)n);
-  free(message);
-  return rp_bar(t, digest, sizeof(digest));
+  crypto_hash_sha256_final(&state, digest);
+  return rp_crypto_bar(t, digest, sizeof(digest));
 }
 
 /* Blake3Keyed key message -> 32-byte MAC bar, using BLAKE3's native
@@ -1051,18 +1087,6 @@ static const secp256k1_context* rp_secp_init(pl_thread* t) {
       rp_secp_ctx == NULL)
     rp_crypto_raise(t, "crypto: secp256k1 initialization failed");
   return rp_secp_ctx;
-}
-
-/* Stack-allocated fixed-size byte bar (<= 64 payload bytes), zeroed after
- * copying into the PLAN heap so secret keys never touch malloc'd memory. */
-static pl_val rp_crypto_bar(pl_thread* t, const uint8_t* b, size_t n) {
-  uint8_t bar[65];
-  ax_assume(n <= 64, "fixed crypto bar too large");
-  memcpy(bar, b, n);
-  bar[n] = 0x01;
-  pl_val out = pl_nat_from_bytes(t, bar, n + 1);
-  sodium_memzero(bar, n + 1);
-  return out;
 }
 
 /* Bip340PublicKey seckey -> 32-byte x-only public key bar. */

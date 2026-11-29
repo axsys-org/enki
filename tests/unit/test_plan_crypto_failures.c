@@ -65,8 +65,9 @@ TEST(crypto_failures, initialization_failure_is_catchable) {
   /* Complete pthread_once before simulating its cached failure result. */
   rp_crypto_init(t);
   rp_sodium_status = -1;
-  pl_vpush(t, 1);
-  test_crypto_rejection(t, "Sha256", 1, base,
+  pl_vpush(t, 0);
+  pl_vpush(t, 0);
+  test_crypto_rejection(t, "Sha256", 2, base,
                         "crypto: sodium initialization failed");
   t->vsp = base;
   test_rt_free(&rt);

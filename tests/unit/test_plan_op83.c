@@ -643,29 +643,86 @@ static void test_crypto_rejection(pl_thread* t, const char* name, size_t n,
 }
 
 TEST(op83, crypto_hash_known_answers) {
-  const char* names[] = {"Blake3", "Sha256"};
   const char* messages[] = {"", "616263", "00"};
-  const char* digests[2][3] = {
-      {"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-       "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
-       "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"},
-      {"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-       "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"}};
+  const char* blake3_digests[] = {
+      "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+      "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"};
+  const char* sha256_digests[] = {
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"};
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
   t->rplan_f = true;
   size_t base = t->vsp;
-  for (size_t alg = 0; alg < 2; alg++) {
-    for (size_t msg = 0; msg < 3; msg++) {
-      pl_vpush(t, test_crypto_bar(t, messages[msg]));
-      pl_vpush(t, test_crypto_bar(t, digests[alg][msg]));
-      pl_val out = test_crypto(t, names[alg], 1, base);
-      ASSERT(pl_nat_eq(out, t->vstack[base + 1]));
-      ASSERT_EQ(pl_nat_byte_len(out), 33);
-      t->vsp = base;
-    }
+  for (size_t msg = 0; msg < 3; msg++) {
+    pl_vpush(t, test_crypto_bar(t, messages[msg]));
+    pl_vpush(t, test_crypto_bar(t, blake3_digests[msg]));
+    pl_val out = test_crypto(t, "Blake3", 1, base);
+    ASSERT(pl_nat_eq(out, t->vstack[base + 1]));
+    ASSERT_EQ(pl_nat_byte_len(out), 33);
+    t->vsp = base;
   }
+
+  /* Sha256 takes (nat, len) and returns a 32-byte digest bar. */
+  const pl_val raw_nats[] = {0, 0x636261, 0};
+  const pl_val raw_lens[] = {0, 3, 1};
+  for (size_t msg = 0; msg < 3; msg++) {
+    pl_vpush(t, raw_nats[msg]);
+    pl_vpush(t, raw_lens[msg]);
+    pl_vpush(t, test_crypto_bar(t, sha256_digests[msg]));
+    pl_val out = test_crypto(t, "Sha256", 2, base);
+    ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
+    ASSERT_EQ(pl_nat_byte_len(out), 33);
+    t->vsp = base;
+  }
+
+  /* Truncation ("abc" with len=2 -> "ab"), trailing zero-padding ("a\0\0"),
+   * multi-chunk zero-padding (1500 zero bytes), and multi-block boxed nat. */
+  pl_vpush(t, 0x636261);
+  pl_vpush(t, 2);
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"));
+  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  t->vsp = base;
+
+  pl_vpush(t, 0x61);
+  pl_vpush(t, 3);
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "ea6fde9e840d240a4f5df3d85b5ad6183060057bd18dff9c453ba4061117f83b"));
+  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  t->vsp = base;
+
+  pl_vpush(t, 0);
+  pl_vpush(t, 1500);
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "6249da5c681dd8a542b8e38150a3026e02385d590a9dd94f4f83940fd856ee73"));
+  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  t->vsp = base;
+
+  uint8_t seq[100];
+  for (size_t i = 0; i < sizeof(seq); i++)
+    seq[i] = (uint8_t)i;
+  pl_vpush(t, pl_nat_from_bytes(t, seq, sizeof(seq)));
+  pl_vpush(t, sizeof(seq));
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "bce0aff19cf5aa6a7469a30d61d04e4376e4bbf6381052ee9e7f33925c954d52"));
+  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  t->vsp = base;
+
   test_rt_free(&rt);
 }
 
@@ -713,12 +770,12 @@ TEST(op83, ed25519_rfc8032_and_tampering) {
 }
 
 TEST(op83, crypto_rejects_malformed_bars_and_wrong_seed_lengths) {
-  const char* names[] = {"Blake3", "Sha256", "Ed25519PublicKey", "Ed25519Sign"};
+  const char* names[] = {"Blake3", "Ed25519PublicKey", "Ed25519Sign"};
   const char* messages[] = {
-      "Blake3: expected a byte bar", "Sha256: expected a byte bar",
+      "Blake3: expected a byte bar",
       "Ed25519PublicKey: expected a 32-byte seed bar",
       "Ed25519Sign: expected a 32-byte seed bar and message bar"};
-  for (size_t op = 0; op < 4; op++) {
+  for (size_t op = 0; op < 3; op++) {
     for (size_t input = 0; input < 4; input++) {
       test_rt rt = test_rt_new();
       pl_thread* t = rt.t;
@@ -727,7 +784,7 @@ TEST(op83, crypto_rejects_malformed_bars_and_wrong_seed_lengths) {
       pl_val malformed[] = {0, 2, 0x0261};
       pl_vpush(t, input < 3 ? malformed[input] : test_app1(t, 0, 1));
       pl_vpush(t, 1);
-      test_crypto_rejection(t, names[op], op == 3 ? 2 : 1, base, messages[op]);
+      test_crypto_rejection(t, names[op], op == 2 ? 2 : 1, base, messages[op]);
       t->vsp = base;
       test_rt_free(&rt);
     }
@@ -741,11 +798,35 @@ TEST(op83, crypto_rejects_malformed_bars_and_wrong_seed_lengths) {
     size_t base = t->vsp;
     pl_vpush(t, pl_nat_from_bytes(t, bytes, len + 1));
     pl_vpush(t, 1);
-    test_crypto_rejection(t, "Ed25519PublicKey", 1, base, messages[2]);
-    test_crypto_rejection(t, "Ed25519Sign", 2, base, messages[3]);
+    test_crypto_rejection(t, "Ed25519PublicKey", 1, base, messages[1]);
+    test_crypto_rejection(t, "Ed25519Sign", 2, base, messages[2]);
     t->vsp = base;
     test_rt_free(&rt);
   }
+
+  /* Sha256 rejects non-nat arguments, oversized lengths, and wrong arity. */
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  pl_vpush(t, test_app1(t, 0, 1));
+  pl_vpush(t, 0);
+  test_crypto_rejection(t, "Sha256", 2, base,
+                        "Sha256: expected a nat buffer and byte length");
+  t->vstack[base + 0] = 0;
+  t->vstack[base + 1] = test_app1(t, 0, 1);
+  test_crypto_rejection(t, "Sha256", 2, base,
+                        "Sha256: expected a nat buffer and byte length");
+  t->vstack[base + 1] = (pl_val)((uint64_t)PL_HDR_META_MAX * 8 + 1);
+  test_crypto_rejection(t, "Sha256", 2, base, "Sha256: length too large");
+  uint8_t huge_len[16] = {0};
+  huge_len[15] = 1;
+  t->vstack[base + 1] = pl_nat_from_bytes(t, huge_len, sizeof(huge_len));
+  test_crypto_rejection(t, "Sha256", 2, base, "Sha256: length too large");
+  pl_thread_start(t, test_crypto_thunk(t, "Sha256", 1, base));
+  ASSERT_EQ(test_run(t), PL_RUN_EXN);
+  t->vsp = base;
+  test_rt_free(&rt);
 }
 
 TEST(op83, crypto_requires_rplan_mode_and_correct_arity) {
@@ -884,7 +965,11 @@ static void test_pin_observations(test_rt* rt, bool native) {
   for (size_t i = base; i < end; i++) {
     pl_vpush(t, test_crypto(t, "PinBytes", 1, i));
     pl_vpush(t, test_crypto(t, "PinHash", 1, i));
-    pl_val digest = test_crypto(t, "Sha256", 1, end);
+    size_t sha_base = t->vsp;
+    pl_vpush(t, t->vstack[end]);
+    pl_vpush(t, pl_nat_byte_len(t->vstack[end]) - 1);
+    pl_val digest = test_crypto(t, "Sha256", 2, sha_base);
+    t->vsp = sha_base;
     ASSERT(pl_nat_eq(digest, t->vstack[end + 1]));
     ASSERT_EQ(pl_nat_byte_len(t->vstack[end + 1]), 33);
     ASSERT_EQ(pl_nat_byte_at(t->vstack[end + 1], 32), 1);
