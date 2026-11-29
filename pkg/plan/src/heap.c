@@ -560,6 +560,10 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
 #endif
   for (size_t i = 0; i < h->nroots; i++)
     h->roots[i].fn(pl_gc_visit, &gc, h->roots[i].ctx);
+  for (pl_thread* th = h->threads; th; th = th->gc2_next) {
+    /* Identity cache entries are weak; semispace reuse must not hit them. */
+    memset(th->op_memo, 0, sizeof(th->op_memo));
+  }
   pl_cheney_scan(&gc);
   for (size_t i = 0; i < h->nroots; i++)
     if (h->roots[i].fn == pl_thread_roots)

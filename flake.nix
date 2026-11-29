@@ -129,7 +129,7 @@
         in
           import ./nix/mkenki.nix {
             inherit lib src sljit mesaBridge;
-            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 python3 criterion;
+            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 secp256k1 python3 criterion;
             inherit (selected) stdenv compiler cc;
           };
 
@@ -269,6 +269,7 @@
               pkgs.openssl
               pkgs.libsodium
               pkgs.libblake3
+              pkgs.secp256k1
               pkgs.criterion
             ]
             # The Mesa library is Rust; on Darwin its standard library links
@@ -368,6 +369,7 @@
               pkgs.openssl
               pkgs.libsodium
               pkgs.libblake3
+              pkgs.secp256k1
               pkgs.criterion
               pkgs.lcov
               pkgs.python3

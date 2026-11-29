@@ -11,6 +11,7 @@
   openssl,
   libsodium,
   libblake3,
+  secp256k1,
   python3,
   criterion,
   compiler,
@@ -43,6 +44,7 @@ stdenv.mkDerivation {
     openssl
     libsodium
     libblake3
+    secp256k1
     criterion
   ];
 
