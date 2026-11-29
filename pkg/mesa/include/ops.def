@@ -1,4 +1,6 @@
-/* Append only: these entries determine bytecode opcode indices. */
+/* Append only: these entries determine bytecode opcode indices. A name that no
+ * longer runs stays here and keeps its number; src/operations.rs has the names
+ * that run. */
 MESA_OP("MesaActionsCount")
 MESA_OP("MesaActionsNext")
 MESA_OP("MesaAgree")
@@ -220,3 +222,7 @@ MESA_OP("MesaSecretOpen")
 MESA_OP("MesaPersist")
 MESA_OP("MesaRemove")
 MESA_OP("MesaEndpointSocket")
+MESA_OP("MesaEngineSpace")
+MESA_OP("MesaPacketNames")
+MESA_OP("MesaNamePass")
+MESA_OP("MesaPrefix")

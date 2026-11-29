@@ -1,13 +1,10 @@
 //! Enki's ownership-aware bridge. No Rust layout or reference crosses the ABI.
 mod engine;
-mod flow;
 mod host;
+mod identity;
 mod object;
 mod primitives;
-mod storage;
-mod transport;
 mod value;
-mod wire_legacy;
 use object::*;
 use std::{
     ffi::{CStr, c_char},
@@ -57,10 +54,8 @@ fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
         _ => match module(op) {
             Some("primitives") => primitives::dispatch(op, h, d),
             Some("engine") => engine::dispatch(op, h, d),
-            Some("flow") => flow::dispatch(op, h, d),
-            Some("storage") => storage::dispatch(op, h, d),
-            Some("transport") => transport::dispatch(op, h, d),
             Some("host") => host::dispatch(op, h, d),
+            Some("identity") => identity::dispatch(op, h, d),
             _ => Err("unknown Mesa operation".into()),
         },
     }

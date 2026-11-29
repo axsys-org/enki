@@ -113,9 +113,8 @@ static pl_val failure(pl_thread* t, const char* message) {
  * syscalls. Each takes [path, rest]. */
 static bool encode_data(pl_thread* t, const char* op, pl_val data,
                         mesa_bytes* b) {
-  if (strcmp(op, "MesaStoreCreate") && strcmp(op, "MesaStoreOpen") &&
-      strcmp(op, "MesaStoreInspect") && strcmp(op, "MesaPersist") &&
-      strcmp(op, "MesaKeysImport") && strcmp(op, "MesaRemove"))
+  if (strcmp(op, "MesaPersist") && strcmp(op, "MesaKeysImport") &&
+      strcmp(op, "MesaRemove"))
     return encode(b, data, 0);
   if (pl_tag(data) != PL_TAG_APP || pl_app_head(pl_ptr(data)) != 0 ||
       pl_app_n(pl_ptr(data)) != 2)
@@ -137,8 +136,7 @@ static bool encode_data(pl_thread* t, const char* op, pl_val data,
   }
   in[n - 1] = 0;
   char* out = NULL;
-  bool ok =
-      pl_rplan_resolve_path(t, in, strcmp(op, "MesaStoreInspect") != 0, &out);
+  bool ok = pl_rplan_resolve_path(t, in, true, &out);
   free(in);
   if (!ok)
     return false;

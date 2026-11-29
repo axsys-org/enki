@@ -68,11 +68,10 @@
               "lss"
               "noun"
               "pki"
-              "store"
               "transport"
-              "udp"
+              "urbit"
               "wire"
-            ]) (_: "sha256-Q5AOgxcX+8A6j0UfnG5IOtkYdiMSeBrG0G5MYv+Zew8=");
+            ]) (_: "sha256-V/VO1NBGbhX/VDQdA6EqrtD8ptYTEpZd5cSqohwFOn0=");
           };
           __darwinAllowLocalNetworking = true;
           installPhase = ''

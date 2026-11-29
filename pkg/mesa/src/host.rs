@@ -10,16 +10,12 @@ use crate::{
     object::*,
     value::{Result, Value as V, err},
 };
-use chacha20poly1305::{
-    Key, XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit, Payload},
-};
 use mesa_core::{
     self as core, Attachment, KeyHandle, PeerId, PreconfiguredPeer, credentials::SendGate,
     policy::TransferPolicy, protection::SignedPublic,
 };
 use mesa_jael::{self as jael, Jael};
-use mesa_keys::{self as keys, operations::Purpose, operations::Reply};
+use mesa_keys as keys;
 use mesa_pki as pki;
 use mesa_transport::{Datagram, UdpEndpoint};
 use std::{
@@ -142,7 +138,7 @@ fn records(
                     } => bytes.len(),
                     _ => 0,
                 };
-                crate::engine::core_action(a).0
+                crate::engine::action(a)
             }
         })
         .collect::<Vec<_>>();
@@ -291,9 +287,14 @@ fn reference(v: &V) -> Result<keys::KeyRef> {
         version: v.u()?,
     })
 }
-fn sealer(key: &[u8; 32]) -> XChaCha20Poly1305 {
-    XChaCha20Poly1305::new(Key::from_slice(key))
+/// An event of `EngineStep`. A prefix is given to the engine's protection,
+/// which is not an event of the engine.
+enum Step<'a> {
+    Core(core::Event<'a>),
+    Namespace(PeerId, Vec<u8>),
 }
+/// The most bytes of a path on the Mesa-v1 wire.
+const PATH_BYTES: usize = 320;
 
 pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
     if h.iter().any(Option::is_none) {
@@ -304,13 +305,8 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
         // and sends nothing until `KeysSync` gives it the world's key.
         // libmesa makes its own engines the same way.
         "EngineConfigured" => {
-            let mut it = slots(h);
-            let config = want!(it.next().flatten(), Config).clone();
-            let policy = match it.next().flatten() {
-                None => TransferPolicy::fixed(&config),
-                Some(Object::Policy(p)) => *p,
-                _ => return Err("expected Policy".into()),
-            };
+            let config = want!(slots(h).next().flatten(), Config).clone();
+            let policy = TransferPolicy::fixed(&config);
             let local =
                 PreconfiguredPeer::new(PeerId(d.at(0)?.n()?), d.at(1)?.str()?, 1, 0, KeyHandle(0))
                     .map_err(err)?;
@@ -318,6 +314,9 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             let protection = SignedPublic::new(KeyHandle(0), key, BTreeMap::new());
             let mut engine =
                 core::Engine::with_policy(config, local, protection, policy).map_err(err)?;
+            engine
+                .install_namespace(PeerId(d.at(0)?.n()?), d.at(2)?.bar()?.to_vec())
+                .map_err(err)?;
             engine.quiesce().map_err(err)?;
             output(Object::Engine(engine))
         }
@@ -331,36 +330,31 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             }
             let parts = list
                 .iter()
-                .map(|e| {
-                    let tag = e.at(0)?.str()?;
-                    if !matches!(
-                        tag,
-                        "Bind"
-                            | "Unbind"
-                            | "RetireBefore"
-                            | "Read"
-                            | "Cancel"
-                            | "AdvanceTo"
-                            | "Receive"
-                            | "SetService"
-                            | "ReplaceAttachment"
-                    ) {
-                        return Err(format!("unknown engine event {tag}"));
-                    }
-                    Ok((format!("Engine{tag}"), V::Row(e.list()?[1..].to_vec())))
-                })
+                .map(|e| Ok((e.at(0)?.str()?, V::Row(e.list()?[1..].to_vec()))))
                 .collect::<Result<Vec<_>>>()?;
             // Read every event before running the first: a malformed event
             // must not lose the results of the events before it.
             let events = parts
                 .iter()
-                .map(|(name, rest)| crate::engine::event(name, &mut vec![], rest))
+                .map(|(tag, rest)| {
+                    Ok(match *tag {
+                        "Namespace" => {
+                            Step::Namespace(PeerId(rest.at(0)?.n()?), rest.at(1)?.bar()?.to_vec())
+                        }
+                        _ => Step::Core(crate::engine::event(tag, rest)?),
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
             let gate = engine.send_gate();
             let mut out = Vec::new();
             let mut total = 0;
             for event in events {
-                let result = engine.step(event);
+                let result = match event {
+                    Step::Core(e) => engine.step(e),
+                    Step::Namespace(peer, prefix) => {
+                        engine.install_namespace(peer, prefix).map(|()| vec![])
+                    }
+                };
                 let failed = result.is_err();
                 let (row, bytes) = outcome(result, &gate, endpoint.as_deref_mut());
                 out.push(row);
@@ -370,6 +364,30 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
                 }
             }
             data(V::row([V::row(out), optional(engine.next_timer())]))
+        }
+        // What this world and one accepted peer share. The key stays in the
+        // engine. A sealed path is the same each time, so a reader can ask
+        // for it. Encrypted bytes carry no check of their own: read them as
+        // a private page, which Mesa authenticates, and then decrypt.
+        "EngineSpace" => {
+            let engine = want!(slots(h).next().flatten(), Engine);
+            let space = engine.private_space(PeerId(d.at(1)?.n()?)).map_err(err)?;
+            let paths = PATH_BYTES;
+            data(match d.at(0)?.str()? {
+                "SealPath" => V::bytes(space.seal_path(d.at(2)?.bar()?, paths).map_err(err)?),
+                "OpenPath" => space
+                    .open_path(d.at(2)?.bar()?, paths)
+                    .map_or(V::num(0), |p| V::row([V::bytes(&p[..])])),
+                "Encrypt" => V::bytes(
+                    space
+                        .encrypt(d.at(2)?.bar()?, d.at(3)?.bar()?, crate::value::LIMIT)
+                        .map_err(err)?,
+                ),
+                "Decrypt" => space
+                    .decrypt(d.at(2)?.bar()?, d.at(3)?.bar()?, crate::value::LIMIT)
+                    .map_or(V::num(0), |m| V::row([V::bytes(&m[..])])),
+                _ => return Err("unknown space command".into()),
+            })
         }
         "Endpoint" => {
             let socket = UdpSocket::bind(address(d.at(0)?)?).map_err(err)?;
@@ -706,73 +724,6 @@ pub fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             let result = k.activation.sync_core(a, &k.store, engine);
             let (row, _) = outcome(result, &gate, endpoint);
             data(V::row([row, optional(engine.next_timer())]))
-        }
-        "KeysAgree" => {
-            let mut it = slots(h);
-            let k = want!(it.next().flatten(), Keys);
-            let a = want!(it.next().flatten(), Authority).authority();
-            let request = k
-                .activation
-                .operation(
-                    a,
-                    &k.store,
-                    Purpose::Agreement {
-                        peer: d.at(0)?.n()?,
-                    },
-                )
-                .map_err(err)?;
-            let made = k.store.execute(&request).map_err(err)?;
-            match k
-                .activation
-                .complete(a, request.ticket(), made)
-                .map_err(err)?
-            {
-                Reply::Agreement(s) => output(Object::SecretKey(Zeroizing::new(*s.as_bytes()))),
-                Reply::Signature(_) => return Err("expected an agreement".into()),
-            }
-        }
-        "SecretDerive" => {
-            let key = want!(slots(h).next().flatten(), SecretKey);
-            output(Object::SecretKey(Zeroizing::new(
-                *blake3::keyed_hash(key, d.at(0)?.bar()?).as_bytes(),
-            )))
-        }
-        "SecretHash" => {
-            let key = want!(slots(h).next().flatten(), SecretKey);
-            data(V::bytes(
-                blake3::keyed_hash(key, d.at(0)?.bar()?).as_bytes(),
-            ))
-        }
-        "SecretSeal" => {
-            let key = want!(slots(h).next().flatten(), SecretKey);
-            let nonce: [u8; 24] = d.at(0)?.fixed()?;
-            data(V::bytes(
-                sealer(key)
-                    .encrypt(
-                        XNonce::from_slice(&nonce),
-                        Payload {
-                            msg: d.at(2)?.bar()?,
-                            aad: d.at(1)?.bar()?,
-                        },
-                    )
-                    .map_err(err)?,
-            ))
-        }
-        // 0 when the bytes were not sealed with this key, nonce and name.
-        "SecretOpen" => {
-            let key = want!(slots(h).next().flatten(), SecretKey);
-            let nonce: [u8; 24] = d.at(0)?.fixed()?;
-            data(
-                sealer(key)
-                    .decrypt(
-                        XNonce::from_slice(&nonce),
-                        Payload {
-                            msg: d.at(2)?.bar()?,
-                            aad: d.at(1)?.bar()?,
-                        },
-                    )
-                    .map_or(V::num(0), |m| V::row([V::bytes(m)])),
-            )
         }
         "Persist" => {
             persist(d.at(0)?.str()?, d.at(1)?.bar()?, 0o644)?;

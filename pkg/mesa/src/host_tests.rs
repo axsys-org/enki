@@ -39,6 +39,10 @@ fn folder(name: &str) -> String {
     std::fs::create_dir_all(&dir).unwrap();
     dir.to_str().unwrap().to_string()
 }
+/// The prefix of a world's names: what its signatures and MACs are bound to.
+fn prefix(id: u128) -> V {
+    b(format!("/shrine/{id}/"))
+}
 fn point(peer: u128, life: u128, rift: u128, key: &V) -> V {
     r([n(peer), t(DOMAIN), n(life), n(rift), key.clone(), b([])])
 }
@@ -80,6 +84,7 @@ struct World {
     endpoint: Option<Object>,
     address: V,
     fd: V,
+    prefixed: bool,
 }
 impl World {
     /// A world with its own key file, and nothing accepted yet.
@@ -101,7 +106,7 @@ impl World {
         let (_, engine) = make(
             "EngineConfigured",
             &mut [&mut Some(config.unwrap())],
-            r([n(id), t(DOMAIN)]),
+            r([n(id), t(DOMAIN), prefix(id)]),
         );
         let (_, mut endpoint) = make("Endpoint", &mut [], r([t("127.0.0.1:0"), n(1472), n(8)]));
         let made = call("EndpointSocket", &mut [&mut endpoint], r([]));
@@ -115,6 +120,7 @@ impl World {
             endpoint,
             address: made.at(0).unwrap().clone(),
             fd: made.at(1).unwrap().clone(),
+            prefixed: true,
         }
     }
     /// Accept this world's own point and each given peer, make it durable,
@@ -171,6 +177,9 @@ impl World {
                 r([r([n(*id)])]),
             );
             all_accepted(&synced);
+            if self.prefixed {
+                self.step(vec![r([t("Namespace"), n(*id), prefix(*id)])]);
+            }
             let routed = call(
                 "EndpointStep",
                 &mut [&mut self.endpoint],
@@ -282,40 +291,157 @@ fn two_worlds_exchange_a_page_over_udp_with_keys_in_custody() {
     );
     assert_eq!(exchange(&mut a, &mut c, 1), vec![(9, 0, payload.clone())]);
 
-    // The two worlds agree on one secret, and neither gets its bytes.
-    let (_, mut ours) = make("KeysAgree", &mut [&mut a.keys, &mut a.authority], r([n(2)]));
-    let (_, mut theirs) = make("KeysAgree", &mut [&mut c.keys, &mut c.authority], r([n(1)]));
-    assert!(attempt("SecretBytes", &mut [&mut ours], r([])).is_err());
-    let (_, mut seal_a) = make("SecretDerive", &mut [&mut ours], r([b("seal")]));
-    let (_, mut seal_c) = make("SecretDerive", &mut [&mut theirs], r([b("seal")]));
+    // What is for one peer: a sealed path and encrypted bytes, bound for that
+    // peer alone. Both worlds make the same sealed path, and neither holds
+    // the key.
+    let space = |w: &mut World, peer: u128, rest: Vec<V>| {
+        let mut data = vec![rest[0].clone(), n(peer)];
+        data.extend(rest[1..].iter().cloned());
+        call("EngineSpace", &mut [&mut w.engine], r(data))
+    };
+    let sealed = space(&mut c, 1, vec![t("SealPath"), b("priv/page")]);
     assert_eq!(
-        call("SecretHash", &mut [&mut seal_a], r([b("name")])),
-        call("SecretHash", &mut [&mut seal_c], r([b("name")]))
+        sealed,
+        space(&mut a, 2, vec![t("SealPath"), b("priv/page")])
     );
-    assert_ne!(
-        call("SecretHash", &mut [&mut ours], r([b("name")])),
-        call("SecretHash", &mut [&mut seal_a], r([b("name")]))
+    assert_ne!(sealed.bar().unwrap(), b"priv/page");
+    assert_eq!(
+        space(&mut a, 2, vec![t("OpenPath"), sealed.clone()]),
+        r([b("priv/page")])
     );
-    let sealed = call(
-        "SecretSeal",
-        &mut [&mut seal_a],
-        r([b([3u8; 24]), b("where"), b("what")]),
+    assert_eq!(space(&mut a, 2, vec![t("OpenPath"), b("not sealed")]), n(0));
+    let secret: Vec<u8> = (0..3000u32).map(|i| (i % 7) as u8).collect();
+    let hidden = space(&mut c, 1, vec![t("Encrypt"), sealed.clone(), b(&secret)]);
+    assert_ne!(hidden.bar().unwrap()[..secret.len()], secret[..]);
+    c.step(vec![r([
+        t("Bind"),
+        sealed.clone(),
+        hidden.clone(),
+        r([n(1)]),
+    ])]);
+    a.step(vec![r([t("ReadPrivate"), n(10), n(2), sealed.clone()])]);
+    let got = exchange(&mut a, &mut c, 500);
+    assert_eq!(got, vec![(10, 0, hidden.bar().unwrap().to_vec())]);
+    assert_eq!(
+        space(&mut a, 2, vec![t("Decrypt"), sealed.clone(), b(&got[0].2)]),
+        r([b(&secret)])
     );
+
+    // A poke carries two names. A world that looks at the packet before its
+    // engine reads them without believing them.
+    c.step(vec![r([t("Bind"), b("hint/7"), b([1]), r([n(1)])])]);
+    c.step(vec![r([t("Poke"), n(1), b("hint/7"), b("held/3")])]);
+    assert_eq!(
+        call("WaitReadable", &mut [], r([a.fd.clone(), n(2000)])),
+        n(1)
+    );
+    let got = call(
+        "EndpointStep",
+        &mut [&mut a.endpoint],
+        r([r([r([t("Receive"), n(8)])])]),
+    );
+    let packet = got.at(0).unwrap().at(1).unwrap().at(0).unwrap();
+    let names = call(
+        "PacketNames",
+        &mut [],
+        r([packet.at(2).unwrap().clone(), r([]), t(DOMAIN)]),
+    );
+    assert_eq!(names.at(0).unwrap(), &n(2));
+    assert_eq!(names.at(1).unwrap().at(2).unwrap(), &b("held/3"));
+    assert_eq!(names.at(2).unwrap().at(2).unwrap(), &b("hint/7"));
     assert_eq!(
         call(
-            "SecretOpen",
-            &mut [&mut seal_c],
-            r([b([3u8; 24]), b("where"), sealed.clone()])
-        ),
-        r([b("what")])
-    );
-    assert_eq!(
-        call(
-            "SecretOpen",
-            &mut [&mut seal_c],
-            r([b([3u8; 24]), b("elsewhere"), sealed])
+            "PacketNames",
+            &mut [],
+            r([b("not a packet"), r([]), t(DOMAIN)])
         ),
         n(0)
+    );
+}
+
+/// A read ends in failure: the reader gave up or the publisher refused.
+fn refused(reader: &mut World, publisher: &mut World, from: u128) -> Vec<(u128, u128, Vec<u8>)> {
+    for round in 1..200u128 {
+        publisher.pump(from + round * 500);
+        let finished = reader.pump(from + round * 500);
+        if !finished.is_empty() {
+            return finished;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("no read finished");
+}
+
+#[test]
+fn a_private_page_goes_to_its_peer_only_and_no_prefix_means_no_read() {
+    let mut a = World::new(1, "only-a");
+    let mut c = World::new(2, "only-c");
+    let mut x = World::new(3, "only-x");
+    let peer = |w: &World| (w.id, w.public.clone(), w.address.clone());
+    let (pa, pc, px) = (peer(&a), peer(&c), peer(&x));
+    a.open(&[pc.clone()]);
+    c.open(&[pa, px]);
+    x.open(&[pc]);
+    // For world 1 alone. World 3 is a peer of the publisher too, and asks
+    // for the same path both ways.
+    c.step(vec![r([t("Bind"), b("for/one"), b("kept"), r([n(1)])])]);
+    x.step(vec![r([t("ReadPrivate"), n(1), n(2), b("for/one")])]);
+    let got = refused(&mut x, &mut c, 0);
+    assert_eq!((got[0].0, got[0].1), (1, 1), "{got:?}");
+    x.step(vec![r([t("Read"), n(2), n(2), b("for/one")])]);
+    let got = refused(&mut x, &mut c, 200_000);
+    assert_eq!((got[0].0, got[0].1), (2, 1), "{got:?}");
+    a.pump(400_000);
+    a.step(vec![r([t("ReadPrivate"), n(3), n(2), b("for/one")])]);
+    assert_eq!(
+        exchange(&mut a, &mut c, 400_001),
+        vec![(3, 0, b"kept".to_vec())]
+    );
+
+    // A world that was given no prefix for a publisher holds none of its
+    // pages: a signature is over the prefix.
+    let mut y = World::new(4, "only-y");
+    let mut z = World::new(5, "only-z");
+    let (py, pz) = (peer(&y), peer(&z));
+    y.prefixed = false;
+    y.open(&[pz]);
+    z.open(&[py]);
+    z.step(vec![r([t("Bind"), b("publ/open"), b("said"), r([])])]);
+    y.step(vec![r([t("Read"), n(4), n(5), b("publ/open")])]);
+    let got = refused(&mut y, &mut z, 0);
+    assert_eq!((got[0].0, got[0].1), (4, 1), "{got:?}");
+}
+
+#[test]
+fn a_packet_of_the_old_wire_is_dropped() {
+    let mut a = World::new(1, "old-a");
+    let c = World::new(2, "old-c");
+    a.open(&[(2, c.public.clone(), c.address.clone())]);
+    let old = mesa_wire::encode(
+        &mesa_wire::Packet {
+            hop: 0,
+            body: mesa_wire::Body::Peek(mesa_wire::Name {
+                publisher: mesa_wire::PeerId(1),
+                domain: mesa_wire::DomainTag::new(DOMAIN).unwrap(),
+                rift: 0,
+                bloq: 13,
+                fragment: mesa_wire::Fragment::Init,
+                path: b"publ/page",
+            }),
+        },
+        mesa_wire::Limits::DATAGRAM,
+    )
+    .unwrap();
+    let reply = call(
+        "EngineStep",
+        &mut [&mut a.engine, &mut a.endpoint],
+        r([r([r([t("Receive"), n(2), n(1), b(&old)])])]),
+    );
+    let records = reply.at(0).unwrap().at(0).unwrap().at(1).unwrap();
+    assert_eq!(
+        records.at(0).unwrap().at(0).unwrap().str().unwrap(),
+        "Dropped",
+        "{records:?}"
     );
 }
 
@@ -766,4 +892,45 @@ fn files_that_are_not_whole_are_refused() {
         .is_err()
     );
     assert_eq!(std::fs::read(&ring).unwrap(), b"short");
+}
+
+#[test]
+fn a_name_comes_from_the_first_key_and_stays_when_the_key_changes() {
+    let key = |seed: u8| {
+        b(mesa_crypto::KeyPair::from_seed(&[seed; 32])
+            .public_key()
+            .as_bytes())
+    };
+    let made = |first: u8, live: u8, domain: &str| {
+        call("NamePass", &mut [], r([key(first), key(live), t(domain)]))
+    };
+    let one = made(1, 1, DOMAIN);
+    let name = one.at(1).unwrap().n().unwrap();
+    // The name is wider than 64 bits: Mesa takes no shorter name for a
+    // world that proves itself.
+    assert!(name > u64::MAX as u128);
+    assert_eq!(made(1, 1, DOMAIN), one);
+    // A later key gives another pass and the same name.
+    let later = made(1, 2, DOMAIN);
+    assert_ne!(later.at(0).unwrap(), one.at(0).unwrap());
+    assert_eq!(later.at(1).unwrap(), one.at(1).unwrap());
+    // Another first key, or another domain, is another name.
+    assert_ne!(made(2, 2, DOMAIN).at(1).unwrap(), one.at(1).unwrap());
+    assert_ne!(made(1, 1, "elsewhere").at(1).unwrap(), one.at(1).unwrap());
+    // libmesa reads the pass as a pass of that name.
+    let bytes = one.at(0).unwrap().bar().unwrap().to_vec();
+    let parsed = mesa_identity::suite_c::parse_pass(
+        &bytes,
+        mesa_wire::DomainTag::new(DOMAIN).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let bound = mesa_identity::suite_c::crypto::BoundPass::new(parsed).unwrap();
+    assert_eq!(bound.name().0, name);
+    assert!(bound.unverified().claims().evidence().is_empty());
+    let prefix = call("Prefix", &mut [], r([n(name)]));
+    let text = std::str::from_utf8(prefix.bar().unwrap())
+        .unwrap()
+        .to_string();
+    assert!(text.starts_with("/~") && text.ends_with("//1/"), "{text}");
 }
