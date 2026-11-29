@@ -8,6 +8,9 @@
 #include "plan/heap.h"
 #include "plan/value.h"
 
+/* Native law entry must preserve the evaluator's optional enter hook. */
+bool pl_enter_hook_active(void);
+
 /*
  * Primop descriptor.  Strictness is data: strict_mask bit i forces
  * arg i to WHNF (low to high) before the body runs; deep_mask bit i

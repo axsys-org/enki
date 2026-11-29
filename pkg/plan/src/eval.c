@@ -137,6 +137,10 @@ void pl_set_enter_hook(pl_enter_hook hook) {
   pl_hook = hook;
 }
 
+bool pl_enter_hook_active(void) {
+  return pl_hook != NULL;
+}
+
 /* ── Direct-effect interception seam ───────────────────────────────────── */
 
 static pl_io_hook pl_io = NULL;
@@ -927,6 +931,10 @@ x_jit: {
   /* Native exits materialize the exact pre-instruction state. Execute that
    * instruction once in the interpreter, even when its overlay says JIT. */
   xpc = pl_jit_run(t, fr, xpc - 1);
+  /* Native law transfers may replace this frame or push a callee. The exit
+   * PC and return sentinel belong to that current frame, not the entry law. */
+  fr = &t->fstack[t->fsp - 1];
+  xops = pl_jit_ops(fr->code);
   if (xpc == PL_JIT_RETURN) {
     v = pl_vpop(t);
     t->vsp = fr->kind == PL_F_EXECV ? (size_t)fr->b : fr->argbase;
