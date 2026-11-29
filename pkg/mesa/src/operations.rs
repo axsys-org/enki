@@ -1,9 +1,8 @@
-/// The operations that run. `include/ops.def` also holds every name that
-/// ever ran: a retired name keeps its number and answers "unknown".
+/// The operations, each with the module that runs it. `include/ops.def` has
+/// the same names for the runtime.
 fn module(op: &str) -> Option<&'static str> {
     match op {
         "Close" => Some("common"),
-        "Kind" => Some("common"),
         "Config" => Some("engine"),
         "ConfigFields" => Some("engine"),
         "PacketNames" => Some("primitives"),

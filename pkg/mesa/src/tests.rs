@@ -30,7 +30,7 @@ fn ffi_rejects_duplicate_handles_and_closed_aliases() {
         assert_eq!(em_reply_status(reply), 0);
         let handle = em_reply_take(reply, 0);
         em_reply_free(reply);
-        let op = std::ffi::CString::new("MesaKind").unwrap();
+        let op = std::ffi::CString::new("MesaConfigFields").unwrap();
         let duplicates = [handle, handle];
         let reply = em_call(
             op.as_ptr(),
@@ -52,15 +52,13 @@ fn ffi_rejects_duplicate_handles_and_closed_aliases() {
         em_handle_free(handle.cast());
     }
 }
-/// The registry never loses a name: a saved world holds compiled code that
-/// names an operation by its number. A name that runs is in the reference.
-/// A retired name answers "unknown".
+/// The registry and the bridge hold the same names, and the reference has
+/// each of them.
 #[test]
-fn the_registry_keeps_every_name_and_the_reference_has_each_that_runs() {
+fn the_registry_the_bridge_and_the_reference_hold_the_same_names() {
     let registry = include_str!("../include/ops.def");
     let reference = include_str!("../API.md");
     let mut names = std::collections::BTreeSet::new();
-    let mut live = 0;
     for line in registry.lines().filter(|l| l.starts_with("MESA_OP")) {
         let name = line
             .strip_prefix("MESA_OP(\"Mesa")
@@ -68,22 +66,17 @@ fn the_registry_keeps_every_name_and_the_reference_has_each_that_runs() {
             .strip_suffix("\")")
             .unwrap();
         assert!(names.insert(name), "duplicate {name}");
-        if module(name).is_some() {
-            live += 1;
-            assert!(
-                reference.contains(&format!("| `{name}` |")),
-                "undocumented {name}"
-            );
-        } else {
-            assert_eq!(
-                dispatch(name, &mut vec![], &r([])).err().as_deref(),
-                Some("unknown Mesa operation"),
-                "{name}"
-            );
-        }
+        assert!(module(name).is_some(), "{name} does not run");
+        assert!(
+            reference.contains(&format!("| `{name}` |")),
+            "undocumented {name}"
+        );
     }
-    assert!(names.len() >= 221);
-    assert_eq!(live, LIVE);
+    assert_eq!(names.len(), LIVE);
+    assert_eq!(
+        dispatch("Kind", &mut vec![], &r([])).err().as_deref(),
+        Some("unknown Mesa operation")
+    );
 }
-/// How many operations run. Change it with `operations.rs`.
-const LIVE: usize = 28;
+/// How many operations there are. Change it with `operations.rs`.
+const LIVE: usize = 27;

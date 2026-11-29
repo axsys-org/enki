@@ -27,15 +27,6 @@ pub enum Object {
     Keys(Keys),
 }
 impl Object {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::Config(_) => "Config",
-            Self::Engine(_) => "Engine",
-            Self::Endpoint(_) => "Endpoint",
-            Self::Authority(_) => "Authority",
-            Self::Keys(_) => "Keys",
-        }
-    }
     pub fn charge(&self) -> usize {
         std::mem::size_of_val(self)
             + match self {

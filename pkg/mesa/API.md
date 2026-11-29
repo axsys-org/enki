@@ -24,14 +24,9 @@ the domains and each change of key) and key custody (`mesa-keys`). One actor is
 the caller of an engine, its endpoint, its authority and its keys. `?` marks an
 optional input handle.
 
-`include/ops.def` holds more names than this table. A name that no longer runs
-keeps its number, because compiled code in a saved world names an operation by
-number, and it answers `unknown Mesa operation`.
-
 | Operation (Mesa prefix) | Input handles, in order | Data argument | Successful output |
 | --- | --- | --- | --- |
 | `Close` | Any! | [] | 0 |
-| `Kind` | Any | [] | kind text |
 | `Config` | — | core_config or [] | → Config |
 | `ConfigFields` | Config | [] | core_config |
 | `EngineConfigured` | Config | [local_id, domain, prefix] | → Engine, closed until `KeysSync` |

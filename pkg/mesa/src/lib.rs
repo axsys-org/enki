@@ -50,7 +50,6 @@ fn dispatch(op: &str, h: &mut Handles, d: &V) -> Result<Output> {
             take(h, 0)?;
             Ok(data(V::num(0)))
         }
-        "Kind" => Ok(data(V::text(get(h, 0)?.kind()))),
         _ => match module(op) {
             Some("primitives") => primitives::dispatch(op, h, d),
             Some("engine") => engine::dispatch(op, h, d),

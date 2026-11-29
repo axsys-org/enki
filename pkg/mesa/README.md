@@ -1,7 +1,7 @@
 # libmesa native syscalls
 
 This package gives the runtime what Shrine's networking needs of libmesa, as
-23 opset-83 syscalls: an engine on the Mesa-v1 wire, one UDP endpoint for all
+27 opset-83 syscalls: an engine on the Mesa-v1 wire, one UDP endpoint for all
 peers, the authority that holds each peer's accepted key (`mesa-jael`), and
 custody of the world's own keys (`mesa-keys`). Native values are
 resource-owning wormholes, with Rust type checks at each operation. libmesa is
@@ -114,8 +114,8 @@ the old wire, a change of key, and restored authority and key files.
 
 ## Maintenance
 
-`include/ops.def` is append-only because opcode indices appear in compiled
-bytecode. A name that no longer runs stays there. `src/operations.rs` has the
-names that run; a test checks that each of them is in the registry and in the
-reference, and that every other name answers "unknown". Keep the internal FFI representation opaque;
+`include/ops.def` and `src/operations.rs` hold the same names; a test checks
+that, and that the reference has each of them. Compiled code names an
+operation by its name, and the runtime finds the number when it loads the
+code, so a name can be added or removed anywhere in the list. Keep the internal FFI representation opaque;
 changes to native Rust layouts do not change the PLAN representation.
