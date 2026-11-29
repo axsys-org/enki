@@ -1305,7 +1305,7 @@ const pl_opdesc pl_ops[] = {
 
     /* Deterministic crypto; append to preserve established indices. */
     OP83_LOCAL("Blake3", 1, 0b1, pl_op83_blake3),
-    OP83_LOCAL("Sha256", 1, 0b1, pl_op83_sha256),
+    OP83_LOCAL("Sha256", 2, 0b11, pl_op83_sha256),
     OP83_LOCAL("Ed25519PublicKey", 1, 0b1, pl_op83_ed25519_public_key),
     OP83_LOCAL("Ed25519Sign", 2, 0b11, pl_op83_ed25519_sign),
     OP83_LOCAL("Ed25519Verify", 3, 0b111, pl_op83_ed25519_verify),
@@ -1318,6 +1318,16 @@ const pl_opdesc pl_ops[] = {
     OP83_LOCAL_DEEP("BatHash", 1, 0b1, 0b1, op_bathash),
     OP83_LOCAL_DEEP("PinHash", 1, 0b1, 0b1, op_pinhash),
     OP83_LOCAL_DEEP("PinBytes", 1, 0b1, 0b1, op_pinbytes),
+
+    /* BIP-340 Schnorr (secp256k1); append to preserve established indices. */
+    OP83_LOCAL("Bip340PublicKey", 1, 0b1, pl_op83_bip340_public_key),
+    OP83_LOCAL("Bip340Keygen", 1, 0, pl_op83_bip340_keygen),
+    OP83_LOCAL("Bip340Sign", 3, 0b111, pl_op83_bip340_sign),
+    OP83_LOCAL("Bip340Verify", 3, 0b111, pl_op83_bip340_verify),
+    OP83_LOCAL("Bip340TweakSecretKey", 2, 0b11,
+               pl_op83_bip340_tweak_secret_key),
+    OP83_LOCAL("Bip340TweakPublicKey", 2, 0b11,
+               pl_op83_bip340_tweak_public_key),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
@@ -1362,10 +1372,11 @@ static const uint16_t pl_op82_argc1[] = {105, 106, 107, 108, 110, 111, 112,
 static const uint16_t pl_op82_argc2[] = {109, 116, 117, 119};
 static const uint16_t pl_op82_argc3[] = {120, 123};
 
-static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,
-                                         135, 136, 142, 144, 145, 146};
-static const uint16_t pl_op83_argc2[] = {125, 137, 139, 140, 143};
-static const uint16_t pl_op83_argc3[] = {138};
+static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134, 136,
+                                         142, 144, 145, 146, 147, 148};
+static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139,
+                                         140, 143, 151, 152};
+static const uint16_t pl_op83_argc3[] = {138, 149, 150};
 static const uint16_t pl_op83_argc4[] = {131};
 
 static pl_opbucket pl_op_lookup_bucket(uint64_t opset, uint32_t argc) {

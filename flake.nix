@@ -93,7 +93,7 @@
         in
           import ./nix/mkenki.nix {
             inherit lib src sljit;
-            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 python3 criterion;
+            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 secp256k1 python3 criterion;
             inherit (selected) stdenv compiler cc;
           };
 
@@ -232,6 +232,7 @@
             pkgs.openssl
             pkgs.libsodium
             pkgs.libblake3
+            pkgs.secp256k1
             pkgs.criterion
           ];
           __darwinAllowLocalNetworking = true;
@@ -324,6 +325,7 @@
               pkgs.openssl
               pkgs.libsodium
               pkgs.libblake3
+              pkgs.secp256k1
               pkgs.criterion
               pkgs.lcov
               pkgs.python3

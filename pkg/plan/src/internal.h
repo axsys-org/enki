@@ -111,6 +111,12 @@ pl_val pl_op83_hmac_sha256(pl_thread* t, size_t ab);
 pl_val pl_op83_ed25519_public_key(pl_thread* t, size_t ab);
 pl_val pl_op83_ed25519_sign(pl_thread* t, size_t ab);
 pl_val pl_op83_ed25519_verify(pl_thread* t, size_t ab);
+pl_val pl_op83_bip340_public_key(pl_thread* t, size_t ab);
+pl_val pl_op83_bip340_keygen(pl_thread* t, size_t ab);
+pl_val pl_op83_bip340_sign(pl_thread* t, size_t ab);
+pl_val pl_op83_bip340_verify(pl_thread* t, size_t ab);
+pl_val pl_op83_bip340_tweak_secret_key(pl_thread* t, size_t ab);
+pl_val pl_op83_bip340_tweak_public_key(pl_thread* t, size_t ab);
 /* op 83 direct profiling controls, implemented beside evaluator profiling. */
 pl_val pl_op83_zone_start(pl_thread* t, size_t ab);
 pl_val pl_op83_zone_end(pl_thread* t, size_t ab);
