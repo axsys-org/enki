@@ -8,18 +8,19 @@ license = "MIT"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-mesa-noun = { path = "vendor/libmesa/crates/mesa-noun" }
-mesa-wire = { path = "vendor/libmesa/crates/mesa-wire" }
-mesa-crypto = { path = "vendor/libmesa/crates/mesa-crypto" }
-mesa-identity = { path = "vendor/libmesa/crates/mesa-identity" }
-mesa-lss = { path = "vendor/libmesa/crates/mesa-lss" }
-mesa-core = { path = "vendor/libmesa/crates/mesa-core" }
-mesa-flow = { path = "vendor/libmesa/crates/mesa-flow" }
-mesa-transport = { path = "vendor/libmesa/crates/mesa-transport" }
-mesa-udp = { path = "vendor/libmesa/crates/mesa-udp" }
-mesa-store = { path = "vendor/libmesa/crates/mesa-store" }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+# libmesa at one commit. Change the commit of each line together.
+mesa-wire = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-crypto = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-core = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-transport = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-pki = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-jael = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-keys = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-noun = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-identity = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-urbit = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
 zeroize = "1.9"
+libc = "0.2"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

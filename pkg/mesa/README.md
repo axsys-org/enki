@@ -1,20 +1,20 @@
 # libmesa native syscalls
 
-See [the proposed target interface](TARGET_SPEC.md) for the planned process/flow
-API and migration from this bridge. That specification is not implemented yet.
+This package gives the runtime what Shrine's networking needs of libmesa, as
+27 opset-83 syscalls: an engine on the Mesa-v1 wire, one UDP endpoint for all
+peers, the authority that holds each peer's accepted key (`mesa-jael`), and
+custody of the world's own keys (`mesa-keys`). Native values are
+resource-owning wormholes, with Rust type checks at each operation. libmesa is
+a Cargo git dependency at one commit,
+[gwbtc/libmesa at 8ae492ab](https://github.com/gwbtc/libmesa/tree/8ae492ab504e5aacc92da5e2e352179dbd040b4b),
+named in `Cargo.toml` and in `Cargo.lock`. No copy of it is in this repository.
 
-This package exposes libmesa through 199 opset-83 syscalls. Native values are
-resource-owning wormholes, with Rust type checks at each operation. The vendored
-source is pinned to [gwbtc/libmesa at 2e94a135](https://github.com/gwbtc/libmesa/tree/2e94a135961f99e3522d31ddae08a6a8a67c055b);
-see [provenance](vendor/libmesa/UPSTREAM). No upstream source was modified.
+Small records travel as normal PLAN data. Stateful native values travel as
+wormholes. The engine is libmesa's `SignedPublic` engine on Mesa-v1; the old
+experimental wire is not reachable from here.
 
-The binding covers noun/bit operations, v1/v2 packets, suite-c identity,
-cryptography and LSS, the signed-public transfer engine, durable flow nodes,
-SQLite transactions/snapshots, UDP/TCP lanes, hosts and relays. Small native
-records and enums travel as normal PLAN data; stateful or opaque native values
-travel as wormholes. Rust generic traits are instantiated with the shipped
-`SignedPublic`, UDP and TCP implementations. Arbitrary PLAN callbacks for
-`Protection`, `PacketIo` or Rust `Read`/`Write` are not provided.
+[TARGET_SPEC.md](TARGET_SPEC.md) is an earlier proposal for a flow interface.
+It is not implemented, and it describes a bridge that had 199 calls.
 
 ## Calling convention
 
@@ -28,11 +28,10 @@ field order and ownership transfer.
 For example, in language-neutral notation (not a PLAN source program):
 
 ```
-[0, 0, [key]]    = MesaKeyFromSeed([], [bar(seed32)])
-[0, 0, [public]] = MesaKeyPublic([key], [])
-[0, sig, []]     = MesaSign([key], [bar(message)])
-[0, 0, []]       = MesaVerify([public], [bar(message), sig])
-[0, 0, []]       = MesaClose([key], [])
+[0, 0, [config]]   = MesaConfig([], [])
+[0, fields, []]    = MesaConfigFields([config], [])
+[0, 0, [endpoint]] = MesaEndpoint([], [bar("127.0.0.1:0"), 1472, 16])
+[0, 0, []]         = MesaClose([config], [])
 ```
 
 No host address or numeric object-ID map is exposed. The C host entry is
@@ -45,57 +44,53 @@ these calls as host effects, including worker-thread blocking coordination.
 The wormhole and its inline opaque pointer live in nonmoving gc2. Rust owns the
 pointed-to object and its internal buffers; these are reclaimed by a native
 finalizer attached to the gc2 allocation. This preserves upstream allocator and
-Drop contracts. It does not relocate libmesa's Vecs or SQLite allocations into
+Drop contracts. It does not relocate libmesa's allocations into
 gc2. Ordinary byte-buffer wormholes still keep their backing bytes inline in
 gc2 as before.
 
 Aliases refer to the same handle. `MesaClose` drops the native object immediately;
 later uses of any alias return an error. Consuming constructors move native
 objects and leave their old handles closed, even if the native constructor then
-fails. Wrapper memory is collected later. Parsed bit/noun/identity/packet views
-own their backing storage. Prepared transactions retain their parent connection.
+fails. Wrapper memory is collected later.
 
 Unreachable resources are queued by sweeping or rollback, and destroyed outside
 the allocator mutex at a host GC poll, explicit finalizer drain, GC wait, or store
 teardown. Finalizers are exactly once and may run on different host threads.
 They must never reenter PLAN, publish roots or resurrect objects. Native destructors
-close sockets, roll back transactions and run the upstream secret-zeroizing Drop
-implementations. Use explicit close/commit/rollback when timing matters.
+close sockets and run the upstream secret-zeroizing Drop implementations. Use
+`MesaClose` when timing matters.
 
 Each handle has a mutex; calls acquire multiple handles in address order.
 Duplicate occurrences of one handle in a single call are rejected. Foreign
 memory estimates contribute to gc2 collection pressure and `external_bytes`.
-These estimates include payloads/proofs/checkpoints/action queues, but are not a
-hard quota or exact accounting of SQLite, crypto and transport internals.
+These estimates include bound pages, reads in progress and pending
+checkpoints, but are not a hard quota or exact accounting.
 
 ## Boundaries
 
-- Normalization, hashing and persistence reject reachable wormholes. Only explicit
-  exports such as packet bytes and checkpoint JSON produce persistable data.
+- Normalization, hashing and persistence reject reachable wormholes.
 - Native resources are unavailable during actor record/replay: native state and
   external effects have no replay encoding. Calls return a normal error.
 - Existing actor `SendCaps` transfers actor capabilities only. Keep a native Mesa
-  owner in a service actor and send it normal commands/results; generic native
-  capability transfer between actors is not added here.
+  owner in one actor and send it normal commands/results.
 - Input/reply encoding is limited to 16 MiB, nesting depth 64, one million input
-  values and 64 input handles. Engine/flow constructors add bounded resource
-  limits on top of libmesa validation. Large snapshots can remain native and be
-  inspected incrementally; a whole JSON export can exceed the reply limit.
+  values and 64 input handles. `Config` adds bounded resource limits on top of
+  libmesa validation.
 - Native errors are returned as diagnostic bars. Panics are caught at the Rust
   FFI boundary and affected input handles become poisoned; fatal allocation
-  failure is not recoverable. Calls are not transactions unless explicitly
-  using the storage transaction API.
-- File operations use the existing RPLAN file-root policy, including canonical
-  read/write paths. SQLite may create journal/WAL files next to the database.
-- Suite-c binding verifies cryptographic consistency, not external authority.
-  The engine uses upstream signed-public policy. This binding adds no private
-  payload encryption or authority service. Exporting ring seeds/shared secrets
-  explicitly creates ordinary PLAN bytes, whose lifetime follows PLAN.
+  failure is not recoverable.
+- `Persist`, `Remove` and `KeysImport` use the existing RPLAN file-root policy.
+- The bridge gives no key, no shared secret and no signature to the caller.
+  A seed goes from its file into the bridge. The engine signs the pages it
+  serves and nothing else.
+- Identity is what the caller tells the authority. Until a domain has a
+  verifier, the caller is the verifier of the domains it registers.
 
 ## Build and validation
 
 The default Make build links the bridge. Cargo and a compatible Rust toolchain
-are required; Cargo.lock pins dependencies and `vendor/libmesa` pins native code.
+are required; Cargo.lock pins dependencies, libmesa among them, and the first
+build fetches them.
 
 ```
 make BUILD_TYPE=debug
@@ -112,16 +107,15 @@ build directories when changing this compile-time option. Installation includes
 and the platform libraries listed in the Makefile.
 
 The C tests exercise ordinary and known-op dispatch, closed aliases, both GCs,
-normal-form rejection, every registered opcode, and a signed fragmented
-5,000-byte two-peer exchange through PLAN. Rust tests cover codecs, crypto/LSS,
-invalid inputs and FFI alias rejection, protocol transfer, durable storage
-recovery/fencing/transaction ownership, UDP/TCP and relay behavior. The networking
-tests require loopback socket access. Resource tests also verify finalization on
-collection, rollback and store destruction.
+normal-form rejection, every registered opcode, and the file root. The Rust
+tests run two and three worlds over loopback UDP: public and private pages, a
+poke, a page asked for by the wrong peer, a peer with no prefix, a packet of
+the old wire, a change of key, and restored authority and key files.
 
 ## Maintenance
 
-`include/ops.def` is append-only because opcode indices appear in compiled
-bytecode. `src/operations.rs` routes names to modules; both registries and this
-reference are checked by tests. Keep the internal FFI representation opaque;
+`include/ops.def` and `src/operations.rs` hold the same names; a test checks
+that, and that the reference has each of them. Compiled code names an
+operation by its name, and the runtime finds the number when it loads the
+code, so a name can be added or removed anywhere in the list. Keep the internal FFI representation opaque;
 changes to native Rust layouts do not change the PLAN representation.

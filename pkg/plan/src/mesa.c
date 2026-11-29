@@ -109,11 +109,12 @@ static pl_val failure(pl_thread* t, const char* message) {
   pl_vpush(t, 0);
   return row(t, base);
 }
-/* Store operations receive the same canonical path policy as file syscalls. */
+/* Operations that name a file receive the same canonical path policy as file
+ * syscalls. Each takes [path, rest]. */
 static bool encode_data(pl_thread* t, const char* op, pl_val data,
                         mesa_bytes* b) {
-  if (strcmp(op, "MesaStoreCreate") && strcmp(op, "MesaStoreOpen") &&
-      strcmp(op, "MesaStoreInspect"))
+  if (strcmp(op, "MesaPersist") && strcmp(op, "MesaKeysImport") &&
+      strcmp(op, "MesaRemove"))
     return encode(b, data, 0);
   if (pl_tag(data) != PL_TAG_APP || pl_app_head(pl_ptr(data)) != 0 ||
       pl_app_n(pl_ptr(data)) != 2)
@@ -135,8 +136,7 @@ static bool encode_data(pl_thread* t, const char* op, pl_val data,
   }
   in[n - 1] = 0;
   char* out = NULL;
-  bool ok =
-      pl_rplan_resolve_path(t, in, strcmp(op, "MesaStoreInspect") != 0, &out);
+  bool ok = pl_rplan_resolve_path(t, in, true, &out);
   free(in);
   if (!ok)
     return false;
@@ -179,11 +179,16 @@ pl_val pl_mesa_call(pl_thread* t, const char* name, pl_val handles,
     free(bytes.data);
     return failure(t, "invalid Mesa data, path, or size limit");
   }
-  /* The Rust call never enters PLAN; all input roots are retained below. */
+  /* The Rust call never enters PLAN; all input roots are retained below.
+   * So the store's collector may run while the call is in Rust. Without the
+   * park, an actor that waits in MesaWaitReadable or MesaResolve would keep
+   * the collector from running for as long as it waits. */
   size_t base = t->vsp;
   pl_vpush(t, handles);
   pl_vpush(t, data);
+  pl_store_mutator_park(pl_heap_store(t->heap));
   em_reply* reply = em_call(name, native, n, bytes.data, bytes.n);
+  pl_store_mutator_unpark(pl_heap_store(t->heap));
   free(bytes.data);
   for (size_t i = 0; i < n; i++) {
     pl_val v = pl_resolve(pl_app_args(pl_ptr(t->vstack[base]))[i]);
