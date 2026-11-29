@@ -687,7 +687,8 @@ TEST(op83, crypto_hash_known_answers) {
       test_crypto_bar(
           t,
           "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"));
-  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  pl_val out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
   t->vsp = base;
 
   pl_vpush(t, 0x61);
@@ -697,7 +698,8 @@ TEST(op83, crypto_hash_known_answers) {
       test_crypto_bar(
           t,
           "ea6fde9e840d240a4f5df3d85b5ad6183060057bd18dff9c453ba4061117f83b"));
-  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
   t->vsp = base;
 
   pl_vpush(t, 0);
@@ -707,7 +709,8 @@ TEST(op83, crypto_hash_known_answers) {
       test_crypto_bar(
           t,
           "6249da5c681dd8a542b8e38150a3026e02385d590a9dd94f4f83940fd856ee73"));
-  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
   t->vsp = base;
 
   uint8_t seq[100];
@@ -720,7 +723,8 @@ TEST(op83, crypto_hash_known_answers) {
       test_crypto_bar(
           t,
           "bce0aff19cf5aa6a7469a30d61d04e4376e4bbf6381052ee9e7f33925c954d52"));
-  ASSERT(pl_nat_eq(test_crypto(t, "Sha256", 2, base), t->vstack[base + 2]));
+  out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
   t->vsp = base;
 
   test_rt_free(&rt);
