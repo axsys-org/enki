@@ -209,7 +209,7 @@ main = do
      (strcat [times (Ifz nonce "" ",") (decimal (_0 sample))])
      (strcat [checks (Ifz nonce "" ",") 34 (_1 sample) 34]) (_1 sample))))))
 (define (bench-main args)
- (define installed (Seq (Save compileP6) (Install compileP6)))
+ (define installed (Install 6))
  (define frozen (Seq installed (Save (Pin {freeze}))))
  (Seq frozen
   (begin

@@ -149,7 +149,8 @@ TEST(plangrm, emitted_code_executes_on_frozen_laws) {
   pl_code* code = pl_bytecode_from_val(row);
   ASSERT_NOT_NULL(code);
   for (uint64_t i = 0; i < 100; ++i) {
-    pl_pin_set_code(pl_ptr(t->vstack[3]), NULL);
+    /* Suppress automatic native compilation for the reference execution. */
+    pl_pin_set_code(pl_ptr(t->vstack[3]), PL_CODE_NONE);
     pl_val expected = pl_whnf(t, pl_apply(t, t->vstack[3], i));
     pl_pin_set_code(pl_ptr(t->vstack[3]), code);
     ASSERT_EQ(pl_whnf(t, pl_apply(t, t->vstack[3], i)), expected);
@@ -285,7 +286,9 @@ TEST(plangrm, reference_corpus) {
               "native P6 failed on corpus law %u: status %d", i, status);
     want = pl_canonize(ax_allocator_system(), pl_app_args(pair)[2], NULL);
     got = pl_canonize(ax_allocator_system(), actual, NULL);
-    ASSERT_STR_EQ(got, want, "P6 law %u of %u differs", i, count);
+    ASSERT_STR_EQ(got, want,
+                  "P6 law %u of %u differs\nexpected: %s\nactual: %s", i, count,
+                  want, got);
     char* baseline = pl_canonize(ax_allocator_system(), expected, NULL);
     optimized += strcmp(got, baseline) != 0;
     free(baseline);

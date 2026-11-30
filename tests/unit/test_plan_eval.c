@@ -485,6 +485,67 @@ TEST(ops, install_rejects_compiler_self_replacement) {
   test_rt_free(&rt);
 }
 
+TEST(ops, native_default_and_explicit_compiler_selection) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  pl_val install = ax_s7('I', 'n', 's', 't', 'a', 'l', 'l');
+  ASSERT(rt.store->compiler_native);
+  ASSERT(rt.store->compiler_f);
+  ASSERT_NULL(rt.store->compiler_t); /* lazy allocation */
+  pl_vpush(t, test_law(t, 1, 0, 1));
+  pl_vpush(t, pl_pin(t, t->vstack[0]));
+  char error[192];
+  ASSERT(pl_store_save_root(rt.store, t->vstack[1], NULL, error, sizeof error));
+  ASSERT_EQ(pl_apply(t, t->vstack[1], 42), 42);
+  pl_code* native = pl_pin_code(pl_ptr(t->vstack[1]));
+  ASSERT_NOT_NULL(native);
+  ASSERT_FALSE(pl_store_use_native_compiler(rt.store));
+  ASSERT_EQ(pl_pin_code(pl_ptr(t->vstack[1])), native);
+  pl_val off[] = {0};
+  ASSERT_EQ(test_op66(t, install, 1, off), 1);
+  ASSERT_FALSE(rt.store->compiler_f);
+  ASSERT_NULL(pl_pin_code(pl_ptr(t->vstack[1])));
+  ASSERT_EQ(pl_apply(t, t->vstack[1], 42), 42);
+  /* A real custom compiler returning [PUSH_LIT, 99, RET]. */
+  pl_val words[] = {OP_PUSH_LIT, 99, OP_RET};
+  pl_vpush(t, test_app(t, 0, 3, words));
+  pl_vpush(t, test_app1(t, 0, t->vstack[2]));
+  pl_vpush(t, test_law(t, 1, 0, t->vstack[3]));
+  pl_vpush(t, pl_pin(t, t->vstack[4]));
+  ASSERT(pl_store_save_pin(rt.store, t->vstack[5], NULL, error, sizeof error));
+  pl_val custom[] = {t->vstack[5]};
+  ASSERT_EQ(test_op66(t, install, 1, custom), 1);
+  ASSERT_FALSE(rt.store->compiler_native);
+  /* This deliberately non-semantic test compiler cannot compile itself. */
+  pl_pin_set_code(pl_ptr(t->vstack[5]), PL_CODE_NONE);
+  ASSERT_EQ(pl_apply(t, t->vstack[1], 42), 99);
+  pl_val p6[] = {6};
+  ASSERT_EQ(test_op66(t, install, 1, p6), 1);
+  ASSERT(rt.store->compiler_native);
+  ASSERT_EQ(pl_apply(t, t->vstack[1], 42), 42);
+  test_rt_free(&rt);
+}
+
+TEST(ops, native_compile_limit_leaves_law_interpreted) {
+  test_rt rt = test_rt_new();
+  pl_vpush(rt.t, test_law(rt.t, 1000000, 0, 1));
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[0]));
+  char error[192];
+  ASSERT(
+      pl_store_save_root(rt.store, rt.t->vstack[1], NULL, error, sizeof error));
+  ASSERT_NULL(pl_store_code_demand(rt.store, rt.t->vstack[1]));
+  ASSERT_EQ(pl_pin_code_raw(pl_ptr(rt.t->vstack[1])), PL_CODE_NONE);
+  ASSERT_EQ(rt.store->compiler_t->vsp, 0);
+  ASSERT_EQ(rt.store->compiler_t->fsp, 0);
+  pl_vpush(rt.t, test_law(rt.t, 1, 0, 1));
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[2]));
+  ASSERT(
+      pl_store_save_pin(rt.store, rt.t->vstack[3], NULL, error, sizeof error));
+  ASSERT_EQ(pl_apply(rt.t, rt.t->vstack[3], 71), 71);
+  ASSERT_NOT_NULL(pl_pin_code(pl_ptr(rt.t->vstack[3])));
+  test_rt_free(&rt);
+}
+
 TEST(ops, untaken_branches_stay_lazy) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;

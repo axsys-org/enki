@@ -2,6 +2,78 @@
 
 These are actual measurements from this workspace, not illustrative values. Raw JSON files are retained locally under this directory and ignored by Git. This README is the checked-in summary.
 
+## origin/main versus HEAD and working tree (2026-11-29)
+
+Freshly fetched `origin/main` (`c046d9f`) was compared with exact committed
+`HEAD` (`d696949`) and, separately, the current working tree (uncommitted native-P6
+default and merged local compiler). Each revision uses its own Reaver dependency.
+These are branch-tip comparisons: origin/main has 16 commits absent from HEAD,
+and HEAD has 3 absent from origin/main. The isolated Up-sharing work is excluded.
+
+All seven PLAN workloads were run at small size, in JIT and interpreter modes.
+Three fresh processes per cell used three warmups and five measured calls, with
+versions interleaved and all timing serial. All builds used Clang 21.1.8, release
+O3/LTO, the same SLJIT, and MESA=0. **126/126 timed trials passed, with all 1,008
+checksums matching**, plus three separate correctness preflights.
+
+Warm JIT kernel medians in milliseconds:
+
+| Workload | origin/main | HEAD | Working tree |
+|---|---:|---:|---:|
+| ackermann | 0.950 | 0.734 | 0.704 |
+| mandelbrot | 185.587 | 108.474 | 93.822 |
+| binary-trees | 31.475 | 8.766 | 8.764 |
+| avl | 40.435 | 23.090 | 22.859 |
+| pipeline | 2.475 | 2.067 | 1.960 |
+| unify | 10.637 | 4.996 | 5.000 |
+| richards | 297.415 | 137.240 | 135.126 |
+
+Geometric-mean JIT speedup versus origin/main: **HEAD 1.86×; working tree 1.93×**.
+Interpreter speedups: **HEAD 1.32×; working tree 1.34×**.
+
+Whole-process results include source loading, compilation, freezing, setup and
+all kernel calls; the full report separates them from warm kernel measurements.
+Medium/large sizes and other language ports were not rerun for this Enki revision
+comparison. [Full results, variability, process memory and raw artifacts](origin-main-vs-head/REPORT.md)
+are retained locally.
+
+## P6 ax/main merge comparison (2026-11-29)
+
+All seven workloads and seven language ports were rerun at small size, with
+PLAN also in interpreter mode. The baseline is a fresh build of the compiler
+immediately before the `ax/main` merge, using the same current runtime and
+Clang 21.1.8 release/LTO toolchain. The isolated Up-sharing experiment is excluded.
+Before/after PLAN pairs were interleaved; all measurements ran serially.
+Three processes per cell used three warmups and five measurements each:
+**210/210 trials passed, with 1,680 matching checksums**.
+
+| Workload | JIT before ms | JIT merged ms | Time change |
+|---|---:|---:|---:|
+| ackermann | 0.742 | 0.709 | -4.4% |
+| mandelbrot | 96.459 | 94.607 | -1.9% |
+| binary-trees | 8.635 | 8.783 | +1.7% |
+| avl | 22.600 | 22.620 | +0.1% |
+| pipeline | 2.043 | 1.971 | -3.5% |
+| unify | 4.938 | 4.977 | +0.8% |
+| richards | 132.489 | 130.442 | -1.5% |
+
+Geometric-mean warm time changed by **-1.3% JIT / -1.8% interpreter**:
+essentially flat in these short runs. First JIT calls, including demand
+compilation with the disk cache disabled, took **4–20% longer**.
+
+Compiler measurements used three processes per version, each with one warmup
+and five measured passes. Summing only the **454 canonically identical input
+laws** shared by both corpora, native compilation rose from **1.699 s to
+2.593 s (+52.7%)** per pass; Reaver rose from **13.290 s to 14.115 s (+6.2%)**.
+All bootstrap and output comparisons passed. These are compilation costs,
+separate from warm execution times.
+
+[Full comparison and raw artifact index](p6-ax-main-merge/REPORT.md) are retained
+locally. Medium/large matrices were not rerun; this repeats the original
+small-size full-suite protocol. The historical measurements below are unchanged.
+
+## Original quick run
+
 Quick run started `2026-11-28T21:36:25.278063+00:00` on **Apple M5 Pro**, 18 logical CPUs, 48 GiB RAM, `macOS-26.3-arm64-arm-64bit-Mach-O`. Kernels were serial and single-threaded; runtime helper threads used defaults.
 
 Root revision: `d1aa11ad34dfcb3274a09869cca98bc024cc3098`; working tree dirty (including this new suite and pre-existing changes). Reaver revision: `01731e75477960a359c1bba66a2559bf3931b281`.
@@ -394,8 +466,8 @@ This matches the implementation: `whnf` (`pkg/plan/src/jit.c:519`) rejects every
 ### Next experiments suggested by this profile
 
 1. **Extend bounded native indirection handling to primitive inputs and projection results.** The 2.173M observed cases give a focused target, particularly `Ix`, `Eq` and `Ne`. Preserve the stricter rules for speculative thunk construction, exact evaluation/fuel behavior and fallback state.
-2. **Keep single-row construction and returns native.** There are 994,726 `MK_APP` exits and 1,031,462 return exits per simulation. `mk_Tasks` alone contributes 644,532 of each; `mk_Scheduler` adds 251,330 of each. Together they explain 90.1% of single-row construction exits. Current construction batching requires at least two allocations (`pkg/plan/src/batch.c:123`), and ordinary returns are not in the JIT allowlist.
-3. **Reduce general law-call and residual thunk boundaries.** About 1.650M tail-law applications and 313,291 direct law calls exit at unsupported native instructions. `k_task_put` creates a recursive-call thunk 479,693 times, and `mk_Tasks` exits on forcing its argument 479,769 times. These point to further compiler demand propagation and/or native law-call support. The separate JIT wrapper alone occupies 8.43% of the symbolized sample.
+1. **Keep single-row construction and returns native.** There are 994,726 `MK_APP` exits and 1,031,462 return exits per simulation. `mk_Tasks` alone contributes 644,532 of each; `mk_Scheduler` adds 251,330 of each. Together they explain 90.1% of single-row construction exits. Current construction batching requires at least two allocations (`pkg/plan/src/batch.c:123`), and ordinary returns are not in the JIT allowlist.
+1. **Reduce general law-call and residual thunk boundaries.** About 1.650M tail-law applications and 313,291 direct law calls exit at unsupported native instructions. `k_task_put` creates a recursive-call thunk 479,693 times, and `mk_Tasks` exits on forcing its argument 479,769 times. These point to further compiler demand propagation and/or native law-call support. The separate JIT wrapper alone occupies 8.43% of the symbolized sample.
 
 No further runtime/compiler optimization was implemented during profiling.
 
@@ -638,8 +710,8 @@ Thus **98.59% of supported primitive exits encounter actual pending evaluation**
 ### Next PLAN experiments
 
 1. **Native single-THKE allocation, including the allocation fallback after failed primitive speculation.** This targets the largest exit group while preserving lazy operands and current demand order. Existing multi-object batching does not cover these individual constructions.
-2. **Native exact-arity law calls and tail calls.** About 1.96M unsupported call exits remain per simulation; task-list traversal supplies particularly hot sites. The 7.60% standalone JIT wrapper sample also supports reducing transitions, although exit counts cannot predict the eventual speedup.
-3. **Improve callee demand analysis and propagation at call sites.** The recursive `k_task_put` → strict `mk_Tasks` pattern points to eliminating thunks and subsequent forcing. `mk_Tasks` currently exposes a strict-entry mask of `0x1`, even though its source forces both arguments; this needs investigation beyond simply consuming the existing signature. Any change must preserve evaluation order, exceptions and fuel checkpoints.
+1. **Native exact-arity law calls and tail calls.** About 1.96M unsupported call exits remain per simulation; task-list traversal supplies particularly hot sites. The 7.60% standalone JIT wrapper sample also supports reducing transitions, although exit counts cannot predict the eventual speedup.
+1. **Improve callee demand analysis and propagation at call sites.** The recursive `k_task_put` → strict `mk_Tasks` pattern points to eliminating thunks and subsequent forcing. `mk_Tasks` currently exposes a strict-entry mask of `0x1`, even though its source forces both arguments; this needs investigation beyond simply consuming the existing signature. Any change must preserve evaluation order, exceptions and fuel checkpoints.
 
 No new production optimization was implemented during this profiling task.
 

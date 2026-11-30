@@ -6,11 +6,17 @@
 #include "plan/build.h"
 #include "plan/nat.h"
 #include "plan/store.h"
+#include "plangrm_version.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #include "plangrm_passes.inc"
+
+const uint8_t* pl_plangrm_p6_identity(void) {
+  static const uint8_t identity[32] = PLANGRM_P6_IDENTITY;
+  return identity;
+}
 
 typedef uintptr_t nv;
 typedef struct nc nc;
@@ -553,6 +559,8 @@ static nv n_builtin_call(nc* c, unsigned id, const nv* a) {
     return NI(n_compare(c, a[0], a[1]) > 0);
   case NB_Ge:
     return NI(n_compare(c, a[0], a[1]) >= 0);
+  case NB_max:
+    return n_compare(c, a[0], a[1]) >= 0 ? a[0] : a[1];
   case NB_Cmp:
   case NB_cmp_total: {
     int cmp = n_compare(c, a[0], a[1]);
@@ -1185,19 +1193,10 @@ static nv n_pure_moves(nc* c, ne* e, const nv* a) {
 }
 
 static void n_native_helpers(nc* c) {
-  c->globals[NG_bst_insert] = n_function(c, n_bst_insert, NULL, 3);
-  c->globals[NG_bst_search] = n_function(c, n_bst_search, NULL, 2);
-  c->globals[NG_bst_has] = n_function(c, n_bst_has, NULL, 2);
-  c->globals[NG_bst_gut] = n_function(c, n_bst_gut, NULL, 3);
-  c->globals[NG_bst_ups] = n_function(c, n_bst_ups, NULL, 4);
-  c->globals[NG_set_member] = n_function(c, n_member, NULL, 2);
-  c->globals[NG_set_intersect] = n_function(c, n_intersect, NULL, 2);
-  c->globals[NG_set_null] = n_function(c, n_set_null, NULL, 1);
-  c->globals[NG_freeVars] = n_function(c, n_free_vars, NULL, 2);
-  c->globals[NG_mkProc] = n_function(c, n_mkproc, NULL, 2);
-  c->globals[NG_stmtKeys] = n_function(c, n_stmt_keys, NULL, 1);
-  c->globals[NG_nat_set] = n_function(c, n_nat_set, NULL, 1);
-  c->globals[NG_computePureMoves] = n_function(c, n_pure_moves, NULL, 1);
+#define PG6_NATIVE(index, fn, arity)                                           \
+  c->globals[index] = n_function(c, fn, NULL, arity);
+  PG6_NATIVE_GLOBALS(PG6_NATIVE)
+#undef PG6_NATIVE
 }
 
 pl_plangrm_status pl_plangrm_compile_p6(pl_thread* t, pl_val law, pl_val* out) {

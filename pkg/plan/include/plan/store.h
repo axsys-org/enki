@@ -100,6 +100,7 @@ typedef struct pl_store {
   pl_thread* compiler_t;
   pl_heap* compiler_h;
   bool compiler_f;
+  bool compiler_native;
 } pl_store;
 
 pl_store* pl_store_new(pl_store_backend backend);
@@ -330,6 +331,10 @@ void* pl_store_code_demand_callee(pl_store* s, pl_val pin);
 /* Install a compiler generation.  Returns false when the same hash is already
  * installed and no work was performed. */
 bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]);
+/* Native P6 is the default on new/reopened stores. Explicit PLAN compiler
+ * installation remains supported; these restore native P6 or disable code. */
+bool pl_store_use_native_compiler(pl_store* s);
+bool pl_store_disable_compiler(pl_store* s);
 
 /* Register a LAW PIN after its finalized hash becomes visible. */
 void pl_store_index_hashed_law(pl_store* s, pl_val pin);

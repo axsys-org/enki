@@ -136,7 +136,7 @@ class Harness(unittest.TestCase):
             names=set(re.findall(r'^\(define \(([^\s()]+)',source,re.M))-{'bench-main'}
             freeze=re.search(r'\(define frozen \(Seq installed \(Save \(Pin \[([^]]+)\]',source).group(1).split()
             self.assertEqual(names,set(freeze),b)
-            self.assertLess(source.index('(Install compileP6)'),source.index('(define frozen'))
+            self.assertLess(source.index('(Install 6)'),source.index('(define frozen'))
             self.assertIn('(Seq frozen',source)
             self.assertNotIn('(lambda',source)
             self.assertIn('(DeepSeq result (Now nonce))',source)
@@ -191,6 +191,19 @@ class Harness(unittest.TestCase):
             args=type('Args',(),dict(plan_bin=str(p),variants=['jit'],plan_build_mode='test'))()
             with self.assertRaises(run.AdapterError) as e:run.inspect_plan(args)
             self.assertEqual(e.exception.status,'stale_binary')
+    def test_stale_plangrm_source_rejected(self):
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);(root/'pkg').mkdir();compiler=root/'tools/plangrm';compiler.mkdir(parents=True)
+            for p in [root/'Makefile',*[compiler/name for name in ('generate.py','version.py','bst.rvr','plangrm.rvr')]]:
+                p.write_text('');os.utime(p,(1,1))
+            binary=root/'wisp';binary.write_text('PL_JIT_THRESHOLD');binary.chmod(0o755);os.utime(binary,(2,2))
+            args=type('Args',(),dict(plan_bin=str(binary),variants=['jit'],plan_build_mode='test'))()
+            with patch.object(run,'REPO',root):
+                run.inspect_plan(args)
+                os.utime(compiler/'plangrm.rvr',(3,3))
+                with self.assertRaises(run.AdapterError) as e:run.inspect_plan(args)
+                self.assertEqual(e.exception.status,'stale_binary')
     def test_missing_cells_not_zero(self):
         t=dict(benchmark='ackermann',size='small',language='c',variant='default',mode='in-memory-strict',iterations=1,warmup=0,status='missing_tool')
         stream=io.StringIO()

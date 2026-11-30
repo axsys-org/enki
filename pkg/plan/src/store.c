@@ -26,6 +26,7 @@
 #include "internal.h"
 #include "plan/build.h"
 #include "plan/nat.h"
+#include "plan/plangrm.h"
 #include "store_internal.h"
 #include "gc2_internal.h"
 
@@ -911,10 +912,15 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
     pl_store_register_canonical(s, pin);
   }
   pl_store_lock(s);
-  if (!s->compiler_f || s->compiler_t == NULL) {
+  if (!s->compiler_f) {
     pl_store_unlock(s);
     pl_store_save_unlock(s);
     return;
+  }
+  /* The default native compiler needs no machine until the first demand. */
+  if (s->compiler_t == NULL) {
+    s->compiler_h = pl_heap_new(((size_t)1 << 22), s);
+    s->compiler_t = pl_thread_new(s->compiler_h);
   }
   pl_hash key;
   memcpy(key.b, hash, sizeof(key.b));
@@ -934,6 +940,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
     return;
   }
   pl_thread* t = s->compiler_t;
+  bool native = s->compiler_native;
   uint8_t compiler_hash[32];
   memcpy(compiler_hash, s->compiler, 32);
   /* save_mu serializes this single PLAN machine and prevents replacement.
@@ -954,7 +961,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
   bool codecache = s->be.get != NULL && s->be.put != NULL;
   if (codecache) {
     uint8_t pre[68];
-    memcpy(pre, "plgc", 4);
+    memcpy(pre, native ? "plgn" : "plgc", 4);
     memcpy(pre + 4, compiler_hash, 32);
     memcpy(pre + 36, hash, 32);
     ax_sha256(pre, sizeof(pre), codecache_key);
@@ -1086,8 +1093,8 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
       }
     }
   }
-  /* the compiler is installed PLAN code: a compile failure must not
-   * take the runtime down — the law just stays interpreted */
+  /* Failures in loading, compilation, or normalization leave the law
+   * interpreted. PLAN compilers can also raise during evaluation. */
   pl_catch c;
   pl_catch_init(t, &c);
   if (pl_setjmp(c.jb) != 0) {
@@ -1101,7 +1108,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
   struct timespec compile_t0;
   clock_gettime(CLOCK_MONOTONIC, &compile_t0);
   code_compile_depth++;
-  pl_val compiler = pl_store_load(t, compiler_hash);
+  pl_val compiler = native ? 0 : pl_store_load(t, compiler_hash);
   pl_val fun = pl_store_load(t, hash);
   /* the law's name, for PL_CODE_STATS to say which laws the tier is slow on */
   char law_name[48] = {0};
@@ -1117,7 +1124,19 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
       law_name[i] = b >= 0x20 && b <= 0x7e ? (char)b : '?';
     }
   }
-  pl_val res = pl_apply(t, compiler, fun);
+  pl_val res;
+  if (native) {
+    pl_plangrm_status status = pl_plangrm_compile_p6(t, fun, &res);
+    if (status != PL_PLANGRM_OK) {
+      /* Resource limits or unsupported inputs leave this law interpreted. */
+      pl_catch_pop(t, &c);
+      code_compile_depth--;
+      pl_store_save_unlock(s);
+      return;
+    }
+  } else {
+    res = pl_apply(t, compiler, fun);
+  }
   /* Decoded OP_PUSH_LIT operands are retained in malloc-owned bytecode after
    * this compiler heap moves or is replaced.  Normalize and cross the explicit
    * store-lifetime boundary before the decoder borrows any pl_val pointers. */
@@ -1227,12 +1246,13 @@ static void pl_store_free_code(pl_store* s) {
   s->codes = NULL;
 }
 
-bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
+static bool pl_store_set_compiler(pl_store* s, const uint8_t hash[32],
+                                  bool native) {
   PL_STORE_PROFILE("store.compiler.install");
   pl_store_save_lock(s);
   pl_store_lock(s);
-  bool enabled = hash[0] ? memcmp(hash, hash + 1, 31) != 0 : true;
-  if (s->compiler_f == enabled &&
+  bool enabled = native || (hash[0] ? memcmp(hash, hash + 1, 31) != 0 : true);
+  if (s->compiler_f == enabled && s->compiler_native == native &&
       memcmp(s->compiler, hash, sizeof(s->compiler)) == 0) {
     pl_store_unlock(s);
     pl_store_save_unlock(s);
@@ -1249,9 +1269,10 @@ bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
     s->compiler_h = NULL;
   }
   __atomic_store_n(&s->compiler_f, enabled, __ATOMIC_RELEASE);
+  s->compiler_native = native;
   memcpy(s->compiler, hash, 32);
   bool install = s->compiler_f;
-  if (install) {
+  if (install && !native) {
     /* 32 MiB semispaces: compiles are short-lived allocations, and the
      * heap grows on demand; 512 MiB here was over half of a boot's RSS. */
     s->compiler_h = pl_heap_new(((size_t)1 << 22), s);
@@ -1263,14 +1284,28 @@ bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
    * (pl_store_code_demand), so an Install costs nothing for laws that never
    * run, and a warm code cache is decoded only for the laws that do. */
   if (install)
-    fprintf(stderr, "store: installing bytecode compiler\r\n");
+    fprintf(stderr, "store: installing %s bytecode compiler\r\n",
+            native ? "native P6" : "PLAN");
   return true;
 }
 
+bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
+  return pl_store_set_compiler(s, hash, false);
+}
+
+bool pl_store_use_native_compiler(pl_store* s) {
+  return pl_store_set_compiler(s, pl_plangrm_p6_identity(), true);
+}
+
+bool pl_store_disable_compiler(pl_store* s) {
+  uint8_t disabled[32];
+  memset(disabled, 0xff, sizeof(disabled));
+  return pl_store_set_compiler(s, disabled, false);
+}
+
 /* How many times a law is entered before it is compiled (PL_CODE_WARMUP,
- * default 1: on its first entry).  Compiling is itself a PLAN program run on
- * the law, far dearer than interpreting a law that runs a handful of times;
- * a start-up runs most of its laws once.  A law below the count runs
+ * default 1: on its first entry). Compilation can cost more than interpreting
+ * a law that runs only a handful of times. A law below the count runs
  * interpreted, which is the reference semantics, and its entries are counted
  * in its code slot. */
 static uintptr_t pl_code_warmup(void) {
@@ -1592,6 +1627,9 @@ pl_store* pl_store_new(pl_store_backend backend) {
             "store address exceeds 56 bits");
   s->intern = NULL;
   s->be = backend;
+  s->compiler_f = true;
+  s->compiler_native = true;
+  memcpy(s->compiler, pl_plangrm_p6_identity(), sizeof(s->compiler));
   return s;
 }
 

@@ -26,4 +26,7 @@ pl_plangrm_status pl_plangrm_compile(pl_thread* t, pl_val law, pl_val* out);
 /* Native optimizing P6 pipeline; same input/rooting contract as above. */
 pl_plangrm_status pl_plangrm_compile_p6(pl_thread* t, pl_val law, pl_val* out);
 
+/* Build-derived cache identity for the native P6 implementation and row ABI. */
+const uint8_t* pl_plangrm_p6_identity(void);
+
 #endif

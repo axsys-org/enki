@@ -90,6 +90,8 @@ def inspect_plan(args):
     path=Path(args.plan_bin).expanduser().resolve()
     if not path.is_file() or not os.access(path,os.X_OK):raise AdapterError('missing_tool',f'PLAN executable unavailable: {path}')
     sources=[p for p in (REPO/'pkg').rglob('*') if p.is_file() and p.suffix in ('.c','.h','.rs') and 'target' not in p.parts]+[REPO/'Makefile']
+    sources += [REPO/'tools/plangrm'/name for name in
+                ('generate.py','version.py','bst.rvr','plangrm.rvr')]
     latest=max(p.stat().st_mtime_ns for p in sources)
     if path.stat().st_mtime_ns<latest:
         raise AdapterError('stale_binary',f'{path} predates runtime source. Rebuild it; stale binaries are not benchmarked.')

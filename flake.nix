@@ -43,6 +43,7 @@
             ./Makefile
             ./pkg
             ./tests
+            ./tools
           ];
         };
 
@@ -309,6 +310,17 @@
           testChecks
           // {
             format = treefmtEval.config.build.check self;
+            plangrm-generated =
+              pkgs.runCommand "enki-plangrm-generated" {
+                nativeBuildInputs = [pkgs.gnumake pkgs.python3];
+              } ''
+                cp -R ${src} source
+                chmod -R u+w source
+                cd source
+                make check-plangrm-generated BUILD_DIR=build/plangrm-check MESA=0 SLJIT_DIR=
+                mkdir -p $out
+                cp build/plangrm-check/generated/plangrm_passes.inc $out/
+              '';
           };
 
         apps = {

@@ -355,6 +355,22 @@ $(BUILD_DIR)/pkg/plan/%.o: pkg/plan/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS_ALL) $(PLAN_INC) -Ipkg/plan/src $(CFLAGS_ALL) -c $< -o $@
 
+PLANGRM_PASS_INPUTS := tools/plangrm/generate.py tools/plangrm/bst.rvr tools/plangrm/plangrm.rvr
+$(BUILD_DIR)/generated/plangrm_passes.inc: $(PLANGRM_PASS_INPUTS)
+	python3 $< --output $@
+
+# Hash source inputs rather than build paths for a stable compiler identity.
+PLANGRM_VERSION_INPUTS := pkg/plan/src/plangrm_native.c $(PLANGRM_PASS_INPUTS) \
+	pkg/plan/src/nat.c pkg/plan/include/plan/plangrm.h pkg/plan/include/plan/bytecode.h \
+	pkg/plan/include/plan/value.h pkg/plan/include/plan/build.h
+$(BUILD_DIR)/generated/plangrm_version.h: tools/plangrm/version.py $(PLANGRM_VERSION_INPUTS)
+	python3 $< $@ $(PLANGRM_VERSION_INPUTS)
+
+$(BUILD_DIR)/pkg/plan/src/plangrm_native.o: pkg/plan/src/plangrm_native.c \
+	$(BUILD_DIR)/generated/plangrm_passes.inc $(BUILD_DIR)/generated/plangrm_version.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS_ALL) $(PLAN_INC) -Ipkg/plan/src -I$(BUILD_DIR)/generated $(CFLAGS_ALL) -c $< -o $@
+
 $(BUILD_DIR)/pkg/enki/%.o: pkg/enki/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS_ALL) $(ENKI_INC) $(CFLAGS_ALL) -c $< -o $@
@@ -441,8 +457,9 @@ test-unit: $(ACTIVE_UNIT_BINS) $(APP_BINS)
 test-property: $(PROPERTY_BINS)
 	@set -eu; for test_bin in $(PROPERTY_BINS); do "$$test_bin"; done
 
-check-plangrm-generated:
-	python3 tools/plangrm/generate.py --check
+check-plangrm-generated: $(BUILD_DIR)/generated/plangrm_passes.inc
+	python3 tools/plangrm/generate.py --output $< --check
+	python3 -B -m unittest discover -s tools/plangrm -p 'test_*.py'
 
 # Full reference corpus, workload kernels, and frozen-law execution; opt-in
 # because booting and running the reference P6 compiler takes appreciable time.

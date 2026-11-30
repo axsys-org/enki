@@ -3,8 +3,8 @@
 
 The small source subset is deliberately checked: unknown syntax or dependencies
 fail generation. Lexical closures and lazy bindings preserve the reference's
-sharing, demand order, and fresh-key supply. The checked-in C needs no Python or
-Reaver at build/runtime. Run --check to detect reference/source drift.
+sharing, demand order, and fresh-key supply. Make generates C in the build
+directory, including in Nix builds. There is no runtime Reaver dependency.
 """
 import argparse
 from dataclasses import dataclass
@@ -14,8 +14,8 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCES = [ROOT / "reaver/src/reaver/bst.rvr", ROOT / "reaver/src/reaver/plangrm.rvr"]
-OUTPUT = ROOT / "pkg/plan/src/plangrm_passes.inc"
+SOURCES = [ROOT / "tools/plangrm/bst.rvr", ROOT / "tools/plangrm/plangrm.rvr"]
+OUTPUT = ROOT / "build/generated/plangrm_passes.inc"
 
 
 class Row(list):
@@ -91,6 +91,17 @@ BUILTINS = {
     'find-idx': 2, 'fall': 2, 'max': 2, 'min': 2,
     'Memo': 2, 'Try': 2, 'error': 1,
 }
+# These bodies are implemented directly in plangrm_native.c. Keep their slots,
+# but do not translate the reference bodies or pull in their private helpers.
+NATIVE = {
+    'bst-insert': ('n_bst_insert', 3), 'bst-search': ('n_bst_search', 2),
+    'bst-has': ('n_bst_has', 2), 'bst-gut': ('n_bst_gut', 3),
+    'bst-ups': ('n_bst_ups', 4), 'set-member': ('n_member', 2),
+    'set-intersect': ('n_intersect', 2), 'set-null': ('n_set_null', 1),
+    'freeVars': ('n_free_vars', 2), 'mkProc': ('n_mkproc', 2),
+    'stmtKeys': ('n_stmt_keys', 1), 'nat-set': ('n_nat_set', 1),
+    'computePureMoves': ('n_pure_moves', 1),
+}
 
 
 def ident(name):
@@ -113,18 +124,24 @@ class Generator:
         # RowJet is the captured builtin, not the type constructor Row.
         self.defs.pop('RowJet')
         self.functions = []
-        self.protos = []
+        self.function_names = {}
         self.globals = {}
         self.pending = []
-        self.counter = 0
-        self.builtins = {}
 
     def function(self, lines, call=False):
-        name = f'pg6_f{self.counter}'
-        self.counter += 1
-        sig = f'static nv {name}(nc* c, ne* e' + (', const nv* a' if call else '') + ')'
-        self.protos.append(sig + ';')
-        self.functions.append(sig + ' {\n  (void)c;\n  (void)e;\n' + '\n'.join('  ' + x for x in lines) + '\n}')
+        # Share code, never closures or thunks: each call site still allocates
+        # its own environment and lazy state. Children are emitted first, so
+        # interning also folds identical subtrees and needs no forward decls.
+        key = (call, tuple(lines))
+        if key in self.function_names:
+            return self.function_names[key]
+        name = f'pg6_f{len(self.functions)}'
+        self.function_names[key] = name
+        if not call and len(lines) == 1 and lines[0].startswith('return '):
+            self.functions.append(f'PG6_EXPR({name}, {lines[0][7:-1]})')
+        else:
+            macro = 'PG6_CALL' if call else 'PG6_EVAL'
+            self.functions.append(f'{macro}({name},\n' + '\n'.join('  ' + x for x in lines) + '\n)')
         return name
 
     def binding(self, name, scopes):
@@ -152,7 +169,6 @@ class Generator:
                 self.pending.append(name)
             return f'c->globals[{self.globals[name]}]'
         if name in BUILTINS:
-            self.builtins[name] = BUILTINS[name]
             return f'n_builtin(c, NB_{ident(name)}, {BUILTINS[name]})'
         raise ValueError(f'unknown name {name}')
 
@@ -296,6 +312,11 @@ class Generator:
         initializers = []
         while self.pending:
             name = self.pending.pop(0)
+            if name in NATIVE:
+                fn, arity = NATIVE[name]
+                definition = self.defs[name]
+                assert definition[0] == 'lambda' and len(definition[1]) == arity, name
+                continue
             fn = self.expr(self.defs[name], [])
             initializers.append(f'  c->globals[{self.globals[name]}] = n_delay(c, {fn}, NULL); /* {name} */')
         digest = hashlib.sha256(b''.join(p.read_bytes() for p in SOURCES)).hexdigest()
@@ -306,21 +327,34 @@ class Generator:
             f'#define NGLOBALS {len(self.globals)}',
             *[f'#define NG_{ident(name)} {idx}' for name, idx in self.globals.items()],
             'enum { ' + ', '.join(f'NT_{ident(t)} = {i+1}' for i,t in enumerate(TAGS)) + ' };',
-            'enum { ' + ', '.join(f'NB_{ident(b)}' for b in sorted(self.builtins)) + ' };',
-            '#else', *self.protos, *self.functions,
-            'static void n_globals(nc* c) {', *initializers, '}', '#endif', ''])
+            'enum { ' + ', '.join(f'NB_{ident(b)}' for b in sorted(BUILTINS)) + ' };',
+            '#define PG6_NATIVE_GLOBALS(X) ' + ' '.join(
+                f'X({idx}, {NATIVE[name][0]}, {NATIVE[name][1]})'
+                for name, idx in self.globals.items() if name in NATIVE),
+            '#else',
+            '#define PG6_EVAL(name, ...) \\\n  static nv name(nc* c, ne* e) { (void)c; (void)e; __VA_ARGS__ }',
+            '#define PG6_CALL(name, ...) \\\n  static nv name(nc* c, ne* e, const nv* a) { (void)c; (void)e; __VA_ARGS__ }',
+            '#define PG6_EXPR(name, ...) PG6_EVAL(name, return __VA_ARGS__;)',
+            *self.functions,
+            'static void n_globals(nc* c) {', *initializers, '}',
+            '#undef PG6_EXPR', '#undef PG6_CALL', '#undef PG6_EVAL',
+            '#endif', ''])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=OUTPUT)
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
     generated = Generator().generate()
     if args.check:
-        if OUTPUT.read_text() != generated:
-            raise SystemExit('native PlanGrm passes are stale; run tools/plangrm/generate.py')
+        if args.output.read_text() != generated:
+            raise SystemExit(f'native PlanGrm passes are stale: {args.output}')
     else:
-        OUTPUT.write_text(generated)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = args.output.with_suffix('.tmp')
+        temporary.write_text(generated)
+        temporary.replace(args.output)
 
 
 if __name__ == '__main__':

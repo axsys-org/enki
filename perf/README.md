@@ -26,7 +26,7 @@ python3 run.py report results/run.json
 
 `PLAN_BIN` or `--plan-bin` must identify an explicitly chosen executable. There
 is no fallback to `result`, an old build directory, or a downloaded PLAN binary.
-The runner rejects binaries older than runtime source files or the Makefile,
+The runner rejects binaries older than runtime sources, P6 compiler sources, or the Makefile,
 checks for the JIT configuration strings when JIT is requested, and records
 path, SHA-256, source hash and the supplied `PLAN_BUILD_MODE` / `--plan-build-mode`.
 The mtime check is a guard, not a reproducible build attestation: it cannot prove
@@ -156,12 +156,12 @@ copied inside that root and read with relative paths, as `ReadFile` requires.
 
 Before setup or the first timer, the entrypoint executes, in order:
 
-1. `Save compileP6`, then `Install compileP6`.
+1. `Install 6` to select native P6.
 1. `Save (Pin [every kernel, constructor, setup and timing/helper function])`.
 1. Strict input preparation, then the first sample.
 
 `define` makes pinned functions. `Save` interns their complete reachable
-closures and compiles them with the installed compiler. The explicit function
+closures; native P6 attaches bytecode on demand. The explicit function
 root includes higher-order callback functions and every timed helper; there are
 no anonymous/local laws created in the measured kernels. Every build/run checks all definitions against the freeze root and rejects
 missing or unpinned local functions. A unit test also verifies the installation/

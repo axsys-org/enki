@@ -865,7 +865,8 @@ TEST(store, code_attaches_lazily_on_first_demand) {
   pl_hash law_key;
   memcpy(law_key.b, pl_pin_hash(pin), sizeof(law_key.b));
 
-  /* no compiler: nothing is claimed */
+  /* Disabling the default compiler leaves demands unclaimed. */
+  ASSERT(pl_store_disable_compiler(s));
   ASSERT_NULL(pl_store_code_demand(s, pin));
   ASSERT_NULL(pl_pin_code_raw(pl_ptr(pin)));
 

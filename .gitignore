@@ -1,4 +1,6 @@
 build/
+# P6 passes are generated under build/; ignore the former output path too.
+/pkg/plan/src/plangrm_passes.inc
 snap/
 compile_commands.json
 compile_commands.bear.json
