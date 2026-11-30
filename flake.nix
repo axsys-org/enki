@@ -46,10 +46,46 @@
           ];
         };
 
+        mesaBridge = pkgs.rustPlatform.buildRustPackage {
+          pname = "enki-mesa";
+          version = "0.1.0";
+          src = lib.cleanSourceWith {
+            src = ./pkg/mesa;
+            filter = path: type: baseNameOf path != "target";
+          };
+          cargoLock = {
+            lockFile = ./pkg/mesa/Cargo.lock;
+            # libmesa is a git dependency at one commit (pkg/mesa/Cargo.toml).
+            # Each of its crates has the hash of that one source.
+            outputHashes = lib.genAttrs (map (name: "mesa-${name}-0.0.1") [
+              "bytes"
+              "core"
+              "crypto"
+              "flow"
+              "identity"
+              "jael"
+              "keys"
+              "lss"
+              "noun"
+              "pki"
+              "transport"
+              "urbit"
+              "wire"
+            ]) (_: "sha256-V/VO1NBGbhX/VDQdA6EqrtD8ptYTEpZd5cSqohwFOn0=");
+          };
+          __darwinAllowLocalNetworking = true;
+          installPhase = ''
+            runHook preInstall
+            install -Dm644 target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/libenki_mesa.a $out/lib/libenki_mesa.a
+            runHook postInstall
+          '';
+        };
+
         treefmtEval = treefmt-nix.lib.evalModule pkgs {
           projectRootFile = "flake.nix";
           programs.clang-format.enable = true;
           programs.alejandra.enable = true;
+          programs.rustfmt.enable = true;
           programs.mdformat.enable = true;
           settings.formatter.clang-format.includes = [
             "*.c"
@@ -92,7 +128,7 @@
           selected = compilerFor buildType;
         in
           import ./nix/mkenki.nix {
-            inherit lib src sljit;
+            inherit lib src sljit mesaBridge;
             inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 secp256k1 python3 criterion;
             inherit (selected) stdenv compiler cc;
           };
@@ -225,16 +261,20 @@
 
           ENKI_REAVER_SRC_DIR = "${reaver}/src";
           ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
-          buildInputs = [
-            pkgs.curl
-            pkgs.gmp
-            pkgs.lmdb
-            pkgs.openssl
-            pkgs.libsodium
-            pkgs.libblake3
-            pkgs.secp256k1
-            pkgs.criterion
-          ];
+          buildInputs =
+            [
+              pkgs.curl
+              pkgs.gmp
+              pkgs.lmdb
+              pkgs.openssl
+              pkgs.libsodium
+              pkgs.libblake3
+              pkgs.secp256k1
+              pkgs.criterion
+            ]
+            # The Mesa library is Rust; on Darwin its standard library links
+            # libiconv, which the GCC used for coverage does not bring.
+            ++ lib.optionals stdenv.isDarwin [pkgs.libiconv];
           __darwinAllowLocalNetworking = true;
 
           dontConfigure = true;
@@ -242,7 +282,7 @@
           enableParallelBuilding = true;
           buildPhase = ''
             runHook preBuild
-            make coverage BUILD_TYPE=coverage CC=${(compilerFor "coverage").compiler}/bin/${(compilerFor "coverage").cc}
+            make coverage BUILD_TYPE=coverage CC=${(compilerFor "coverage").compiler}/bin/${(compilerFor "coverage").cc} MESA_LIB=${mesaBridge}/lib/libenki_mesa.a
             runHook postBuild
           '';
 
@@ -275,6 +315,7 @@
           enki-release = enkiReleaseNoPGO;
           wisp = wispPackage;
           assembler = assemblerPackage;
+          mesa = mesaBridge;
           enki-debug = mkenki "debug";
           enki-asan = mkenki "asan";
           enki-ubsan = mkenki "ubsan";
@@ -318,6 +359,9 @@
               pkgs.clang-tools
               pkgs.llvmPackages.llvm
               pkgs.bear
+              pkgs.rustc
+              pkgs.cargo
+              pkgs.rustfmt
               pkgs.gnumake
               pkgs.curl
               pkgs.gmp
