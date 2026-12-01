@@ -227,11 +227,13 @@ TEST(plangrm, p6_output_reserve_roots_moving_literals) {
   ASSERT_LT(fill, UINT32_MAX);
   pl_cell* pad = pl_bump(t, fill);
   pad[0] = pl_hdr_make(PL_K_PAD, 0, 0, (uint32_t)fill);
-  pl_val old = t->vstack[0], row;
+  pl_val row;
   t->result = 867;
   ASSERT_EQ(pl_plangrm_compile_p6(t, t->vstack[1], &row), PL_PLANGRM_OK);
   ASSERT_EQ(t->result, 867);
-  ASSERT(old != t->vstack[0]);
+  /* The pad was reclaimed. Stress GC can move the literal twice and
+   * return it to its original address. */
+  ASSERT_GT(pl_gc_headroom(t), remaining);
   ASSERT_EQ(t->vsp, 2);
   ASSERT_EQ(pl_app_args(pl_ptr(row))[1], t->vstack[0]);
   ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], 42);
