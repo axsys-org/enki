@@ -30,8 +30,8 @@ extern ax_fd_table ax_global_fd_table;
 size_t ax_fd_add(int fd);
 int ax_fd_get(size_t hdl);
 /* Atomically borrow a live descriptor until the matching ax_fd_release.
- * CloseFd invalidates the handle immediately but defers the OS close while
- * an in-flight blocking operation holds a borrow. */
+ * CloseFd invalidates the handle and shuts down a borrowed socket to wake
+ * blocked I/O. The last reference closes the underlying descriptor. */
 int ax_fd_acquire(size_t hdl, int* out_fd);
 int ax_fd_close(size_t hdl);
 int ax_fd_retain(size_t hdl);
