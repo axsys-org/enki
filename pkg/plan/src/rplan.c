@@ -600,11 +600,11 @@ static pl_val rp_folder_row(pl_thread* t, const rp_folder_item* items,
 
 /* List the next component of each descendant mount. Sibling mounts such as
  * /src/app and /src/lib contribute a single "src" entry to /. */
-static pl_val rp_virtual_folder(pl_thread* t, const char* path) {
+static bool rp_virtual_folder(pl_thread* t, const char* path, pl_val* out) {
   pl_file_mounts mounts = t->rplan_file_mounts;
   char* name = rp_virtual_path(path);
   if (!name)
-    return 0;
+    return false;
   rp_folder_item* items = calloc(mounts.count, sizeof(*items));
   ax_assume(items != NULL, "oom");
   size_t n = 0;
@@ -627,19 +627,19 @@ static pl_val rp_virtual_folder(pl_thread* t, const char* path) {
     }
   }
   free(name);
-  pl_val row = rp_folder_row(t, items, (uint32_t)n);
+  if (n > 0)
+    *out = rp_folder_row(t, items, (uint32_t)n);
   rp_folder_items_free(items, n);
-  return row;
+  return n > 0;
 }
 
-pl_val pl_rplan_read_folder(pl_thread* t, pl_val path_v) {
+bool pl_rplan_read_folder(pl_thread* t, pl_val path_v, pl_val* out) {
   char* arg_path = rp_nat_path(rp_want_nat(t, path_v));
   char* path = NULL;
   if (!pl_rplan_resolve_path(t, arg_path, false, &path)) {
-    pl_val row =
-        t->rplan_file_mounts.count ? rp_virtual_folder(t, arg_path) : 0;
+    bool ok = t->rplan_file_mounts.count && rp_virtual_folder(t, arg_path, out);
     free(arg_path);
-    return row;
+    return ok;
   }
   free(arg_path);
 
@@ -648,10 +648,10 @@ pl_val pl_rplan_read_folder(pl_thread* t, pl_val path_v) {
   bool ok = rp_folder_items_read(path, &items, &n);
   free(path);
   if (!ok)
-    return 0;
-  pl_val out = rp_folder_row(t, items, (uint32_t)n);
+    return false;
+  *out = rp_folder_row(t, items, (uint32_t)n);
   rp_folder_items_free(items, n);
-  return out;
+  return true;
 }
 
 pl_val pl_op82_write_file(pl_thread* t, size_t ab) {

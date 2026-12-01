@@ -39,8 +39,14 @@ wisp --file-mount /lib=./library --file-mount /app=./application DIR MODULE
 `ReadFile("lib/config")` and `ReadFile("/lib/config")` both read
 `./library/config`. `WriteFile` updates or creates the file in the matching
 directory. Its parent must already exist. Unmounted paths have no backing
-directory, and named-mount lookups reject `..` components. `ReadFolder` lists the virtual ancestors of mounts and the real
-entries inside each mount. Spawned actors inherit the same mounts.
+directory, and named-mount lookups reject `..` components. Spawned actors
+inherit the same mounts.
+
+`ReadFolder` lists the virtual ancestors of mounts and the real entries inside
+each mount. A successful scan of an empty directory returns an empty row. If
+the directory cannot be resolved or listed, the operation raises the PLAN
+exception `(ReadFolder path)`. A scanner can catch it with `Try` and retain
+its previous listing until a scan succeeds.
 
 Mount paths must be absolute and canonical. Equal paths and ancestor/descendant
 pairs are rejected in either argument order. Siblings such as `/src/lib` and

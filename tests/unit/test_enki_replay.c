@@ -1,6 +1,7 @@
 #include "plan/bat.h"
 #include "test.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -279,6 +280,90 @@ TEST(replay, readfolder_substitutes_without_directory) {
     er_scheduler_free(sys);
   }
   er_log_free(loaded);
+  test_rt_free(&rt);
+  ASSERT_EQ(unlink(logpath), 0);
+  ASSERT_EQ(rmdir(dir), 0);
+}
+
+/* Run Try on the actual op-83 request so a failed scan must travel back
+ * through the parked actor's exception handler. */
+static void check_mount_scan(er_scheduler* sys, bool succeeds) {
+  er_actor* a = er_scheduler_actor(sys);
+  pl_thread* t = er_actor_thread(a);
+  size_t base = t->vsp;
+  pl_val name = pl_nat_from_bytes(t, (const uint8_t*)"ReadFolder", 10);
+  pl_vpush(t, test_app1(t, name, ax_s4('/', 'a', 'p', 'p')));
+  pl_vpush(t, test_p83(t));
+  pl_val attempt =
+      test_app2(t, ax_s3('T', 'r', 'y'), t->vstack[base + 1], t->vstack[base]);
+  pl_vpush(t, code_lit(t, attempt));
+  pl_vpush(t, code_lit(t, test_p66(t)));
+  pl_val body = code_app(t, t->vstack[base + 3], t->vstack[base + 2]);
+  t->vsp = base;
+  er_actor_start(a, actor_fn(t, body));
+  ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
+  ASSERT_EQ(er_actor_state(a), ER_ACTOR_HALTED);
+  pl_cell* result = pl_as(PL_TAG_APP, er_actor_result(a));
+  ASSERT_NOT_NULL(result);
+  ASSERT_EQ(pl_app_n(result), 1);
+  ASSERT_EQ(pl_app_head(result), succeeds ? 0 : 1);
+  if (succeeds) {
+    ASSERT_EQ(pl_app_args(result)[0], 0);
+  } else {
+    pl_cell* request = pl_as(PL_TAG_APP, pl_app_args(result)[0]);
+    ASSERT_NOT_NULL(request);
+    ASSERT(nat_text_eq(pl_app_head(request), "ReadFolder"));
+    ASSERT_EQ(pl_app_n(request), 1);
+    ASSERT_EQ(pl_app_args(request)[0], ax_s4('/', 'a', 'p', 'p'));
+  }
+}
+
+TEST(replay, readfolder_distinguishes_empty_and_failed_mount_scans) {
+  char dir[] = "/tmp/enki-scan-XXXXXX";
+  ASSERT_NOT_NULL(mkdtemp(dir));
+  char root[PATH_MAX];
+  ASSERT_NOT_NULL(realpath(dir, root));
+  const pl_file_mount mount = {"/app", root};
+  er_config cfg = {.file_mounts = {&mount, 1}};
+  test_rt rt = test_rt_new();
+  er_log* log = er_log_new();
+  er_scheduler* sys = er_scheduler_new(rt.store, cfg);
+  er_scheduler_record(sys, log);
+  check_mount_scan(sys, true);
+  ASSERT_EQ(chmod(dir, 0000), 0);
+  bool read_denied = access(dir, R_OK) != 0;
+  if (read_denied) /* privileged test runners may still list the directory */
+    check_mount_scan(sys, false);
+  ASSERT_EQ(chmod(dir, 0700), 0);
+  ASSERT_EQ(rmdir(dir), 0);
+  check_mount_scan(sys, false);
+  /* Resolution succeeds, but the directory stream cannot be opened. */
+  FILE* file = fopen(dir, "wb");
+  ASSERT_NOT_NULL(file);
+  ASSERT_EQ(fclose(file), 0);
+  check_mount_scan(sys, false);
+  er_scheduler_free(sys);
+  ASSERT_EQ(unlink(dir), 0);
+
+  char logpath[] = "/tmp/enki-scan-log-XXXXXX";
+  int fd = mkstemp(logpath);
+  ASSERT(fd >= 0);
+  ASSERT_EQ(close(fd), 0);
+  ASSERT(er_log_write_file(log, logpath));
+  er_log_free(log);
+  log = er_log_read_file(logpath);
+  ASSERT_NOT_NULL(log);
+  ASSERT_EQ(mkdir(dir, 0700), 0);
+  sys = er_scheduler_new(rt.store, cfg);
+  er_scheduler_replay(sys, log);
+  check_mount_scan(sys, true);
+  if (read_denied)
+    check_mount_scan(sys, false);
+  check_mount_scan(sys, false);
+  check_mount_scan(sys, false);
+  ASSERT_EQ(er_scheduler_log_cursor(sys), read_denied ? 4 : 3);
+  er_scheduler_free(sys);
+  er_log_free(log);
   test_rt_free(&rt);
   ASSERT_EQ(unlink(logpath), 0);
   ASSERT_EQ(rmdir(dir), 0);

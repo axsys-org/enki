@@ -53,6 +53,7 @@ typedef enum {
 typedef enum {
   PL_RES_EVAL = 0, /* re-enter the machine EVALing t->resume_val */
   PL_RES_RETURN,   /* re-enter RETURNing t->resume_val to the top frame */
+  PL_RES_RAISE,    /* raise t->resume_val within the suspended computation */
   PL_RES_RUN,      /* re-enter compiled code at the top F_EXEC frame's
                       saved offset (BR/JMP back-edge and CALL yields) */
 } pl_resume_kind;
@@ -87,6 +88,8 @@ void pl_thread_abandon(pl_thread* t);
  * are the PL_RUN_BLOCKED producers; the parked request is the spine
  * [OpName, args…] with strict/host/deep arguments already prepared. */
 void pl_thread_deposit(pl_thread* t, pl_val response);
+/* Resume a blocked effect by raising its exception under the pending Try. */
+void pl_thread_deposit_exception(pl_thread* t, pl_val exception);
 
 /* Result of a completed run; valid until the next pl_thread_start or the
  * next outermost host entry (pl_whnf/pl_apply/pl_nf) on this thread. */
