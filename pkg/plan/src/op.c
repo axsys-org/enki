@@ -949,6 +949,19 @@ static pl_val op_equal(pl_thread* t, size_t ab) {
 
 static pl_val op_install(pl_thread* t, size_t ab) {
   pl_val a = pl_resolve(ARG(0));
+  pl_store* s = pl_heap_store(t->heap);
+  pl_store_lock(s);
+  bool replacing_self = t == s->compiler_t;
+  pl_store_unlock(s);
+  if (replacing_self)
+    pl_raise_msg(t, "Install: compiler cannot replace its own machine");
+  if (a == 6 || a == 0) {
+    if (a == 6)
+      (void)pl_store_use_native_compiler(s);
+    else
+      (void)pl_store_disable_compiler(s);
+    return 1;
+  }
   pl_cell* p = pl_as(PL_TAG_PIN, a);
   if (!p) {
     fprintf(stderr, "compiler not pin, ignoring\n");
@@ -957,12 +970,6 @@ static pl_val op_install(pl_thread* t, size_t ab) {
   const uint8_t* hash = pl_pin_hash(a);
   if (hash == NULL)
     pl_raise_msg(t, "Install: compiler PIN must be saved first");
-  pl_store* s = pl_heap_store(t->heap);
-  pl_store_lock(s);
-  bool replacing_self = t == s->compiler_t;
-  pl_store_unlock(s);
-  if (replacing_self)
-    pl_raise_msg(t, "Install: compiler cannot replace its own machine");
   (void)pl_store_put_compiler(s, hash);
   return 1;
 }

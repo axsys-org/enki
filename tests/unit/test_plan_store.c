@@ -865,7 +865,8 @@ TEST(store, code_attaches_lazily_on_first_demand) {
   pl_hash law_key;
   memcpy(law_key.b, pl_pin_hash(pin), sizeof(law_key.b));
 
-  /* no compiler: nothing is claimed */
+  /* Disabling the default compiler leaves demands unclaimed. */
+  ASSERT(pl_store_disable_compiler(s));
   ASSERT_NULL(pl_store_code_demand(s, pin));
   ASSERT_NULL(pl_pin_code_raw(pl_ptr(pin)));
 
@@ -1335,6 +1336,47 @@ static void put_object_record(const char* dir, const uint8_t hash[32],
 static void test_put64le(uint8_t bytes[8], uint64_t value) {
   for (unsigned i = 0; i < 8; i++)
     bytes[i] = (uint8_t)(value >> (8u * i));
+}
+
+TEST(store, legacy_nat_load_sizes_before_allocating) {
+  const uint64_t limbs[][2] = {
+      {0, 0}, {42, 0}, {UINT64_C(1) << 63, 0}, {17, 1}};
+  save_probe_backend* backend;
+  pl_store* s = save_probe_store(&backend);
+  pl_heap* h = pl_heap_new(1 << 16, s);
+  pl_thread* t = pl_thread_new(h);
+  for (size_t i = 0; i < sizeof(limbs) / sizeof(limbs[0]); i++) {
+    /* Legacy APP: a 24-byte zero-extended nat head, followed by argument 7.
+     * Normalizing the head must still consume its full encoded length. */
+    uint8_t wire[57] = {1}; /* canonical stream version */
+    wire[9] = 'a';
+    wire[10] = 1;
+    wire[14] = 'n';
+    test_put64le(wire + 15, 24);
+    test_put64le(wire + 23, limbs[i][0]);
+    test_put64le(wire + 31, limbs[i][1]);
+    wire[47] = 'n';
+    test_put64le(wire + 48, 1);
+    wire[56] = 7;
+    uint8_t hash[32];
+    ax_sha256(wire, sizeof(wire), hash);
+    ASSERT(save_probe_put(backend, hash, wire, sizeof(wire)));
+    pl_val pin = pl_store_load(t, hash);
+    pl_cell* app = pl_ptr(pl_pin_body(pl_ptr(pin)));
+    ASSERT_EQ(pl_app_args(app)[0], 7);
+    pl_val nat = pl_app_head(app);
+    if (i < 2) {
+      ASSERT_EQ(nat, limbs[i][0]);
+    } else {
+      ASSERT_EQ(pl_nat_limb_at(nat, 0), limbs[i][0]);
+      ASSERT_EQ(pl_nat_limb_at(nat, 1), limbs[i][1]);
+      ASSERT_EQ(pl_hdr_cells(pl_ptr(nat)[0]), PL_NAT_CELLS(i - 1));
+      ASSERT_EQ(pl_nat_limbs(pl_ptr(nat)), i - 1);
+    }
+  }
+  pl_thread_free(t);
+  pl_heap_free(h);
+  pl_store_free(s);
 }
 
 static size_t silo_last_txnid(const char* dir) {

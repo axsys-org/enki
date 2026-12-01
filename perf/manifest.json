@@ -1,0 +1,328 @@
+{
+  "schema_version": 1,
+  "fixture_version": 1,
+  "seed": 305419896,
+  "defaults": {
+    "timeout": 120,
+    "repeats": 5,
+    "warmup": 3,
+    "iterations": 5
+  },
+  "sizes": {
+    "small": {
+      "warmup": 3,
+      "iterations": 5
+    },
+    "medium": {
+      "warmup": 3,
+      "iterations": 5
+    },
+    "large": {
+      "warmup": 1,
+      "iterations": 1
+    }
+  },
+  "languages": {
+    "c": {
+      "version": [
+        "clang",
+        "--version"
+      ],
+      "build": [
+        "clang",
+        "-O3",
+        "-DNDEBUG",
+        "-std=c11",
+        "{source}",
+        "-o",
+        "{exe}"
+      ],
+      "launch": [
+        "{exe}"
+      ],
+      "variant": "default"
+    },
+    "ocaml": {
+      "version": [
+        "ocamlopt",
+        "-version"
+      ],
+      "build": [
+        "ocamlopt",
+        "-O3",
+        "-o",
+        "{exe}",
+        "{clock}",
+        "{source}"
+      ],
+      "launch": [
+        "{exe}"
+      ],
+      "variant": "default"
+    },
+    "haskell": {
+      "version": [
+        "ghc",
+        "--numeric-version"
+      ],
+      "build": [
+        "ghc",
+        "-O2",
+        "-rtsopts",
+        "-outputdir",
+        "{build}",
+        "{source}",
+        "-o",
+        "{exe}"
+      ],
+      "launch": [
+        "{exe}"
+      ],
+      "variant": "default"
+    },
+    "scheme": {
+      "version": [
+        "scheme",
+        "--version"
+      ],
+      "build": [
+        "scheme",
+        "--script",
+        "{compile_scheme}",
+        "{source}",
+        "{exe}"
+      ],
+      "launch": [
+        "scheme",
+        "--program",
+        "{exe}"
+      ],
+      "variant": "default"
+    },
+    "js": {
+      "version": [
+        "node",
+        "--version"
+      ],
+      "build": [],
+      "launch": [
+        "node",
+        "{source}"
+      ],
+      "variant": "default"
+    },
+    "python": {
+      "version": [
+        "python3",
+        "--version"
+      ],
+      "build": [],
+      "launch": [
+        "python3",
+        "{source}"
+      ],
+      "variant": "default"
+    },
+    "plan": {
+      "version": [],
+      "build": [],
+      "launch": [
+        "{plan_bin}",
+        "--file-root",
+        "{plan_source}",
+        "{plan_source}/plan",
+        "perf-bench",
+        "main"
+      ],
+      "variant": "jit"
+    }
+  },
+  "workloads": {
+    "ackermann": {
+      "entry": "ackermann",
+      "sizes": {
+        "small": {
+          "n": 5,
+          "argument": 5,
+          "expected": "253"
+        },
+        "medium": {
+          "n": 7,
+          "argument": 7,
+          "expected": "1021"
+        },
+        "large": {
+          "n": 9,
+          "argument": 9,
+          "expected": "4093"
+        }
+      }
+    },
+    "mandelbrot": {
+      "entry": "mandelbrot",
+      "sizes": {
+        "small": {
+          "width": 64,
+          "argument": 64,
+          "expected": "86498"
+        },
+        "medium": {
+          "width": 256,
+          "argument": 256,
+          "expected": "1376412"
+        },
+        "large": {
+          "width": 512,
+          "argument": 512,
+          "expected": "5503750"
+        }
+      }
+    },
+    "binary-trees": {
+      "entry": "binary_trees",
+      "sizes": {
+        "small": {
+          "depth": 10,
+          "argument": 10,
+          "expected": "4095,2047,31744,32512,32704,32752"
+        },
+        "medium": {
+          "depth": 14,
+          "argument": 14,
+          "expected": "65535,32767,507904,520192,523264,524032,524224,524272"
+        },
+        "large": {
+          "depth": 18,
+          "argument": 18,
+          "expected": "1048575,524287,8126464,8323072,8372224,8384512,8387584,8388352,8388544,8388592"
+        }
+      },
+      "representation": "Material leaf/internal records with common runtime binary-path stamp to prevent constant-leaf sharing; stamp ignored by checksum"
+    },
+    "avl": {
+      "entry": "avl",
+      "sizes": {
+        "small": {
+          "operations": 10000,
+          "argument": 10000,
+          "expected": "46402032,1702,56456144,3984080,12162576,22374105,26235523,32979153,36180685,40666406,43513824,47854703,48545415,50697183,52218853,52907422,53196363,54845451,56576273"
+        },
+        "medium": {
+          "operations": 100000,
+          "argument": 100000,
+          "expected": "465562658,16744,757643817,5561156,138487747,249741306,345368212,422906259,483531631,541849255,587599282,624791886,657030652,683935505,707974303,723979894,735562769,748059255,756821572"
+        },
+        "large": {
+          "operations": 1000000,
+          "argument": 1000000,
+          "expected": "4653763197,167816,26478375641,19079026,4806178396,8737802048,12081328796,14825233864,17081509873,18981119774,20550581968,21848246036,22918247671,23814841436,24582118872,25224645332,25734868338,26147584428,26478424686"
+        }
+      }
+    },
+    "pipeline": {
+      "entry": "pipeline",
+      "sizes": {
+        "small": {
+          "items": 10000,
+          "argument": 10000,
+          "expected": "75040000"
+        },
+        "medium": {
+          "items": 100000,
+          "argument": 100000,
+          "expected": "1551369600"
+        },
+        "large": {
+          "items": 1000000,
+          "argument": 1000000,
+          "expected": "16324875520"
+        }
+      },
+      "representation": "Materialized linked input; higher-order map/filter accumulate and reverse; strict fold"
+    },
+    "unify": {
+      "entry": "unify",
+      "sizes": {
+        "small": {
+          "batches": 1000,
+          "argument": 1000,
+          "expected": "501,499,714556704"
+        },
+        "medium": {
+          "batches": 10000,
+          "argument": 10000,
+          "expected": "5001,4999,942842725"
+        },
+        "large": {
+          "batches": 100000,
+          "argument": 100000,
+          "expected": "50001,49999,528668149"
+        }
+      },
+      "substitution": "Dense persistent linked table, O(id), one unused sentinel slot; no path compression"
+    },
+    "richards": {
+      "entry": "richards",
+      "sizes": {
+        "small": {
+          "repetitions": 1,
+          "argument": 1,
+          "expected": "1,23246,9297"
+        },
+        "medium": {
+          "repetitions": 10,
+          "argument": 10,
+          "expected": "10,232460,92970"
+        },
+        "large": {
+          "repetitions": 100,
+          "argument": 100,
+          "expected": "100,2324600,929700"
+        }
+      },
+      "representation": "Immutable task/packet records, persistent FIFO spines, six-way dispatch; canonical AWFY state transitions"
+    }
+  },
+  "plan": {
+    "variants": {
+      "jit": {
+        "PL_JIT": "1"
+      },
+      "interpreter": {
+        "PL_JIT": "0"
+      }
+    },
+    "compiler": "compileP6",
+    "freeze": "Save a pin containing every kernel, constructor and harness function, after Install compileP6 and before setup/timing",
+    "timer": "Now / CLOCK_REALTIME (monotonic kernel timer unavailable)",
+    "durable_avl": "unsupported: persistence exists, but reopened retained-root durability adapter is not implemented",
+    "lazy": "unsupported: primary source has explicit strict evaluation; no validated lazy differential adapter",
+    "counters": {
+      "jit_compiled": "SLJIT compiled code objects",
+      "jit_failed": "SLJIT failed compilations",
+      "jit_entries": "SLJIT native entries",
+      "jit_compile_ns": "SLJIT monotonic compilation nanoseconds",
+      "jit_code_bytes": "SLJIT generated code bytes"
+    }
+  },
+  "digest": "Preorder dereferenced term: h=(257*h+((kind+1)*65537+id)*17+arity)%1000000007, initial h=0. Variables in ascending id folded with h=(257*h+term_digest)%1000000007. Sum successful case digests modulo 1000000007; failures contribute no bindings.",
+  "upstream": {
+    "richards": {
+      "url": "https://github.com/smarr/are-we-fast-yet",
+      "revision": "f35aed0a61171594804a44efe9d75f1f35360700",
+      "path": "benchmarks/Python/richards.py",
+      "license": "See workloads/richards/upstream/LICENSE.txt and original source header (CC BY-NC-SA 1.0 notice retained).",
+      "source_sha256": "85fb861bcfabc107277bc70c583fe223589a4b7a8f322ee62d39bde86286556c",
+      "license_file": "workloads/richards/upstream/LICENSE.txt"
+    }
+  },
+  "representations": {
+    "c": "Typed immutable structs, intrusive RC, iterative reclamation",
+    "ocaml": "Native immutable variants, strict evaluation",
+    "haskell": "Strict ADTs, sequenced IO/evaluate construction and traversal",
+    "scheme": "Chez vectors, strict evaluation",
+    "js": "Class instances, strict evaluation",
+    "python": "Frozen slot dataclasses, recursion limit 20000",
+    "plan": "Pinned strict Reaver functions, rows/apps, compileP6 then Save entire closure"
+  }
+}

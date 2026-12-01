@@ -139,7 +139,7 @@ pl_val pl_nat_inc(pl_thread* t, pl_val* a) {
   mp_limb_t tmp;
   pl_limbs va = pl_limb_view(a, &tmp);
   out[la] = mpn_add_1(mpn_dst(out), va.p, la, 1);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -155,7 +155,7 @@ pl_val pl_nat_dec(pl_thread* t, pl_val* a) {
   mp_limb_t tmp;
   pl_limbs va = pl_limb_view(a, &tmp);
   mpn_sub_1(mpn_dst(out), va.p, la, 1);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -184,7 +184,7 @@ pl_val pl_nat_add(pl_thread* t, pl_val* a, pl_val* b) {
   out[va.n] = carry;
   for (size_t i = va.n + 1; i < lr; i++)
     out[i] = 0;
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -202,7 +202,7 @@ pl_val pl_nat_sub(pl_thread* t, pl_val* a, pl_val* b) {
   mp_limb_t ta, tb;
   pl_limbs va = pl_limb_view(a, &ta), vb = pl_limb_view(b, &tb);
   mpn_sub(mpn_dst(out), va.p, va.n, vb.p, vb.n);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -227,7 +227,7 @@ pl_val pl_nat_mul(pl_thread* t, pl_val* a, pl_val* b) {
     mpn_mul(mpn_dst(out), va.p, va.n, vb.p, vb.n);
   else
     mpn_mul(mpn_dst(out), vb.p, vb.n, va.p, va.n);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -256,8 +256,8 @@ static pl_val pl_nat_divmod(pl_thread* t, pl_val* a, pl_val* b, bool want_mod) {
   mp_limb_t ta, tb;
   pl_limbs va = pl_limb_view(a, &ta), vb = pl_limb_view(b, &tb);
   mpn_tdiv_qr(mpn_dst(qp), mpn_dst(rp), 0, va.p, va.n, vb.p, vb.n);
-  q = pl_nat_trim(q);
-  r = pl_nat_trim(r);
+  q = pl_nat_trim(t, q);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return want_mod ? r : q;
 }
@@ -292,7 +292,7 @@ pl_val pl_nat_lsh(pl_thread* t, pl_val* a, pl_val* sh) {
     out[limb_shift + va.n] =
         mpn_lshift(mpn_dst(out + limb_shift), va.p, va.n, (unsigned)bit_shift);
   }
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -316,7 +316,7 @@ pl_val pl_nat_rsh(pl_thread* t, pl_val* a, pl_val* sh) {
     memcpy(out, va.p + limb_shift, lr * 8);
   else
     mpn_rshift(mpn_dst(out), va.p + limb_shift, lr, (unsigned)bit_shift);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -333,7 +333,7 @@ pl_val pl_nat_bex(pl_thread* t, pl_val* bits) {
   pl_val r = pl_mk_nat_limbs(t, lr, &out);
   memset(out, 0, lr * 8);
   out[n / 64] = UINT64_C(1) << (n % 64);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -354,7 +354,7 @@ pl_val pl_nat_set_bit(pl_thread* t, pl_val* bit, pl_val* a) {
   memset(out, 0, lr * 8);
   memcpy(out, va.p, va.n * 8);
   out[i / 64] |= UINT64_C(1) << (i % 64);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -374,7 +374,7 @@ pl_val pl_nat_clear_bit(pl_thread* t, pl_val* bit, pl_val* a) {
   pl_limbs va = pl_limb_view(a, &ta);
   memcpy(out, va.p, va.n * 8);
   out[i / 64] &= ~(UINT64_C(1) << (i % 64));
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -397,7 +397,7 @@ pl_val pl_nat_trunc(pl_thread* t, pl_val* width, pl_val* a) {
   memcpy(out, va.p, lr * 8);
   if (w % 64 != 0)
     out[lr - 1] &= (UINT64_C(1) << (w % 64)) - 1;
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -429,7 +429,7 @@ pl_val pl_nat_load_var(pl_thread* t, pl_val* off, pl_val* width, pl_val* a) {
   pl_limbs va = pl_limb_view(a, &ta);
   out[lr - 1] = 0;
   memcpy(out, (const char*)va.p + o, n);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -452,7 +452,7 @@ pl_val pl_nat_store_byte(pl_thread* t, pl_val* idx, pl_val* byte, pl_val* a) {
   memset(out, 0, lr * 8);
   memcpy(out, va.p, va.n * 8);
   ((uint8_t*)out)[i] = b;
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -476,7 +476,7 @@ pl_val pl_nat_from_bytes(pl_thread* t, const uint8_t* b, size_t n) {
   pl_val r = pl_mk_nat_limbs(t, limbs, &out);
   out[limbs - 1] = 0;
   memcpy(out, b, n);
-  r = pl_nat_trim(r);
+  r = pl_nat_trim(t, r);
   PL_GC_ALLOW(t);
   return r;
 }
@@ -507,7 +507,7 @@ pl_val pl_nat_from_decimal(pl_thread* t, const char* s, size_t n, bool* ok) {
     memset(out, 0, limbs * 8);
     size_t written = 0;
     mpz_export(out, &written, -1, sizeof(uint64_t), 0, 0, z);
-    r = pl_nat_trim(r);
+    r = pl_nat_trim(t, r);
     PL_GC_ALLOW(t);
   }
   mpz_clear(z);

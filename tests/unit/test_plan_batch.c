@@ -170,6 +170,115 @@ TEST(batch, respects_targets_and_eager_shortcuts) {
 }
 
 #if defined(PL_SLJIT) && !defined(PL_GC_STRESS) && !defined(PL_CACHE_STATS)
+TEST(batch, native_single_rows_preserve_lazy_fields_and_guard_before_stores) {
+  if (getenv("PL_JIT") && strcmp(getenv("PL_JIT"), "1") != 0)
+    SKIP_TEST("native code disabled");
+  const unsigned sizes[] = {1, 2, 11, 32, 33};
+  for (unsigned si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+    test_rt rt = test_rt_new();
+    pl_thread* t = rt.t;
+    unsigned fields = sizes[si], count = fields + 1;
+    pl_val ops[80];
+    size_t n = 0;
+    for (unsigned k = 1; k <= count; k++) {
+      ops[n++] = OP_PUSH_VAR;
+      ops[n++] = k;
+    }
+    uint32_t build = (uint32_t)n;
+    ops[n++] = OP_MK_APP;
+    ops[n++] = fields;
+    uint32_t ret = (uint32_t)n;
+    ops[n++] = OP_RET;
+    pl_code* c = decode(t, ops, n);
+    ASSERT_NOT_NULL(c);
+    ASSERT_EQ(c->nbatches, 0); /* dynamic head, no batching dependency */
+    ASSERT_NOT_NULL(c->jit_ops);
+    pl_vpush(t, 0);  /* function head */
+    pl_vpush(t, 77); /* arbitrary direct-nat row head */
+    pl_vpush(t, test_p66(t));
+    pl_vpush(t, test_app1(t, ax_s5('T', 'h', 'r', 'o', 'w'), 99));
+    pl_gc_reserve(t, PL_THKE_CELLS(2));
+    pl_val lazy = pl_mk_thke(t, PL_BAN_PRIM, 2, &t->vstack[2]);
+    t->vsp = 2;
+    pl_vpush(t, lazy);
+    for (unsigned k = 1; k < fields; k++)
+      pl_vpush(t, t->vstack[2]);
+    size_t base = t->vsp;
+    pl_frame frame = {.kind = PL_F_EXECV,
+                      .code = c,
+                      .argc = count + 1,
+                      .argbase = (uint32_t)base};
+    pl_gc_reserve(t, PL_APP_CELLS(fields));
+    pl_cell* limit = t->heap->limit;
+    pl_cell* before = t->heap->free;
+    *before = UINT64_C(0x123456789abcdef0);
+    t->heap->limit = before;
+    for (unsigned warm = 0; warm < 128 && !pl_jit_compiled(c); warm++) {
+      t->vsp = base;
+      t->fuel = 100;
+      (void)pl_jit_run(t, &frame, 0);
+    }
+    ASSERT(pl_jit_compiled(c));
+    t->vsp = base;
+    t->fuel = 100;
+    ASSERT_EQ(pl_jit_run(t, &frame, 0), build);
+    ASSERT_EQ(t->heap->free, before);
+    ASSERT_EQ(*before, UINT64_C(0x123456789abcdef0));
+    ASSERT_EQ(t->vsp, base + count);
+    ASSERT_EQ(t->fuel, 100);
+    ASSERT_EQ(t->vstack[base], 77);
+    for (unsigned k = 1; k < count; k++)
+      ASSERT_EQ(t->vstack[base + k], t->vstack[2]);
+    t->heap->limit = limit;
+    if (fields > 32) {
+      t->vsp = base;
+      ASSERT_EQ(pl_jit_run(t, &frame, 0), build);
+      ASSERT_EQ(t->heap->free, before); /* bounded code size: large row in C */
+    } else {
+      t->vsp = base;
+      t->fuel = 1;
+      t->heap->limit = before + PL_APP_CELLS(fields);
+      ASSERT_EQ(pl_jit_run(t, &frame, 0),
+                ret); /* construction, then fuel exit */
+      ASSERT_EQ(t->heap->free,
+                t->heap->limit); /* exact-fit native allocation */
+      ASSERT_EQ(t->vsp, base + 1);
+      ASSERT_EQ(t->fuel, 1);
+      t->heap->limit = limit;
+      pl_gc_collect_now(t);
+      pl_cell* row = pl_as(PL_TAG_APP, t->vstack[base]);
+      ASSERT_NOT_NULL(row);
+      ASSERT_EQ(row[0], pl_hdr_make(PL_K_APP, 0, 0, PL_APP_CELLS(fields)));
+      ASSERT_EQ(pl_app_head(row), 77);
+      for (unsigned k = 0; k < fields; k++)
+        ASSERT_EQ(pl_app_args(row)[k], t->vstack[2]);
+      ASSERT_EQ(pl_hdr_kind(pl_ptr(t->vstack[2])[0]), PL_K_THKE);
+      before = t->heap->free;
+      t->fuel = 2;
+      ASSERT_EQ(pl_jit_run(t, &frame, ret), PL_JIT_RETURN);
+      ASSERT_EQ(t->fuel, 1);
+      ASSERT_EQ(t->heap->free, before);
+      /* Partial applications need arity metadata: leave their head intact. */
+      t->vsp = base;
+      t->vstack[1] = test_law(t, count + 2, 0, 0);
+      before = t->heap->free;
+      t->fuel = 100;
+      ASSERT_EQ(pl_jit_run(t, &frame, 0), build);
+      ASSERT_EQ(t->heap->free, before);
+      ASSERT_EQ(t->vsp, base + count);
+      ASSERT_EQ(t->vstack[base], t->vstack[1]);
+      ASSERT_EQ(t->fuel, 100);
+      /* A direct entry cannot consume fewer operands than the row needs. */
+      t->vsp = base + count - 1;
+      ASSERT_EQ(pl_jit_run(t, &frame, build), build);
+      ASSERT_EQ(t->heap->free, before);
+      ASSERT_EQ(t->vsp, base + count - 1);
+    }
+    pl_bytecode_free(c);
+    test_rt_free(&rt);
+  }
+}
+
 TEST(batch, native_guards_and_known_thunk_layout) {
   if (!batching_enabled() ||
       (getenv("PL_JIT") && strcmp(getenv("PL_JIT"), "1") != 0))
@@ -230,10 +339,10 @@ TEST(batch, native_guards_and_known_thunk_layout) {
   frame.argc = 2;
   /* An exact fit must work; this must execute the native stores. */
   t->heap->limit = before + c->batches[0].cells;
-  ASSERT_EQ(pl_jit_run(t, &frame, 0), c->batches[0].end);
+  ASSERT_EQ(pl_jit_run(t, &frame, 0), PL_JIT_RETURN);
   ASSERT_EQ(t->heap->free, t->heap->limit);
   ASSERT_EQ(t->vsp, 4);
-  ASSERT_EQ(t->fuel, 123);
+  ASSERT_EQ(t->fuel, 122);
   t->heap->limit = limit;
   pl_gc_collect_now(t);
   pl_val thunk = t->vstack[2];
@@ -275,7 +384,7 @@ static void* native_batch_worker(void* opaque) {
       continue;
     }
     ran++;
-    w->ok &= pc == w->code->batches[0].end && t->vsp == 2 && t->fuel == 100;
+    w->ok &= pc == PL_JIT_RETURN && t->vsp == 2 && t->fuel == 99;
     pl_gc_collect_now(t);
     pl_cell* row = pl_as(PL_TAG_APP, t->vstack[1]);
     pl_cell* partial = pl_as(PL_TAG_APP, t->vstack[0]);

@@ -37,20 +37,31 @@ pl_val pl_mk_nat_limbs(pl_thread* t, size_t limbs, uint64_t** out) {
   return pl_make(PL_TAG_NAT, p);
 }
 
-pl_val pl_nat_trim(pl_val v) {
+pl_val pl_nat_trim(pl_thread* t, pl_val v) {
   if (pl_is_nat63(v))
     return v;
-  pl_cell* p = pl_ptr(v);
+  /* Use the canonical address for comparison with the untagged frontier
+   * (pl_ptr preserves the top-byte tag on TBI hosts). */
+  pl_cell* p = (pl_cell*)pl_addr(v);
   ax_assume(pl_hdr_kind(p[0]) == PL_K_NAT, "trim of non-nat");
+  uint32_t allocated = pl_hdr_cells(p[0]);
   uint32_t used = pl_nat_limbs(p);
   uint64_t* limb = pl_nat_limb_ptr(p);
   while (used > 0 && limb[used - 1] == 0)
     used--;
   if (used == 0)
-    return 0;
-  if (used == 1 && limb[0] <= PL_NAT63_MAX)
-    return limb[0];
-  p[0] = pl_hdr_make(PL_K_NAT, PL_F_NORMAL, used, pl_hdr_cells(p[0]));
+    v = 0;
+  else if (used == 1 && limb[0] <= PL_NAT63_MAX)
+    v = limb[0];
+  uint32_t cells = pl_is_nat63(v) ? 0 : PL_NAT_CELLS(used);
+  if (cells != 0)
+    p[0] = pl_hdr_make(PL_K_NAT, PL_F_NORMAL, used, cells);
+  if (cells < allocated) {
+    if (p + allocated == t->heap->free)
+      t->heap->free = p + cells;
+    else
+      p[cells] = pl_hdr_make(PL_K_PAD, 0, 0, allocated - cells);
+  }
   return v;
 }
 

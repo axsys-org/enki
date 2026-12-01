@@ -15,6 +15,7 @@ int native_test_main(int argc, char** argv);
 #include <mach/mach_vm.h>
 #endif
 #include "test_plan.h"
+#include "plan/plangrm.h"
 #include "../../pkg/plan/src/store_internal.h"
 #include "axsys/ds.h"
 #include "axsys/sha256.h"
@@ -472,6 +473,58 @@ static void* demand_worker(void* ctx) {
   w->result = pl_store_code_demand(w->s, w->pin);
   return NULL;
 }
+TEST(native, default_p6_reopen_cache_namespace_and_literal_lifetime) {
+  ASSERT(rt.store->compiler_native);
+  ASSERT_NULL(rt.store->compiler_t);
+  pl_vpush(rt.t, test_app1(rt.t, 99, 42));
+  pl_vpush(rt.t, test_app1(rt.t, 0, rt.t->vstack[0]));
+  pl_vpush(rt.t, test_law(rt.t, 1, 7, rt.t->vstack[1]));
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[2]));
+  uint8_t hash[32], pre[68], key[32], rowhash[32];
+  char error[256];
+  ASSERT(
+      pl_store_save_root(rt.store, rt.t->vstack[3], hash, error, sizeof error));
+  pl_val law = pl_store_load(rt.t, hash);
+  pl_val result = pl_apply(rt.t, law, 0);
+  ASSERT_EQ(pl_app_args(pl_ptr(result))[0], 42);
+  ASSERT(pl_store_owns(rt.store, result));
+  pl_code* code = pl_pin_code(pl_ptr(law));
+  ASSERT_NOT_NULL(code);
+  pl_val words[] = {OP_PUSH_LIT, result, OP_RET};
+  pl_vpush(rt.t, test_app(rt.t, 0, 3, words));
+  pl_nf(rt.t, rt.t->vstack[4]);
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[4]));
+  ASSERT(pl_store_save_pin(rt.store, rt.t->vstack[5], rowhash, error,
+                           sizeof error));
+  memcpy(pre, "plgn", 4);
+  memcpy(pre + 4, pl_plangrm_p6_identity(), 32);
+  memcpy(pre + 36, hash, 32);
+  ax_sha256(pre, sizeof pre, key);
+  ASSERT(pl_store_backend_put(rt.store, key, rowhash, 32));
+  /* Retired code literals survive destruction of the compiler's GC1 heap. */
+  ASSERT(pl_store_disable_compiler(rt.store));
+  ASSERT_EQ(pl_app_args(pl_ptr(result))[0], 42);
+  ASSERT_EQ(rt.store->codes[0], code);
+  ASSERT(pl_store_save_root(rt.store, law, NULL, error, sizeof error));
+  close_rt();
+  reopen_rt();
+  ASSERT(rt.store->compiler_native);
+  ASSERT_NULL(rt.store->compiler_t);
+  law = pl_store_load(rt.t, hash);
+  ASSERT_NULL(pl_pin_code(pl_ptr(law)));
+  result = pl_apply(rt.t, law, 0);
+  ASSERT_EQ(pl_app_args(pl_ptr(result))[0], 42);
+  ASSERT_NOT_NULL(pl_pin_code(pl_ptr(law)));
+  /* A native cache hit needs no scratch/result allocations on GC1. */
+  ASSERT_EQ(rt.store->compiler_h->free, rt.store->compiler_h->from);
+  /* The same 32-byte identity in the PLAN namespace must miss. */
+  ASSERT(pl_store_put_compiler(rt.store, pl_plangrm_p6_identity()));
+  ASSERT_NULL(pl_store_code_demand(rt.store, law));
+  ASSERT(pl_store_use_native_compiler(rt.store));
+  ASSERT_NOT_NULL(pl_store_code_demand(rt.store, law));
+  ASSERT(pl_store_verify(rt.store, error, sizeof error), "%s", error);
+}
+
 TEST(native, lazy_law_registration_concurrent_demand_and_invalidation) {
   pl_vpush(rt.t, test_law(rt.t, 1, 7, 1));
   pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[0]));

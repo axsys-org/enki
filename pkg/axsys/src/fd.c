@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static pthread_mutex_t ax_fd_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -91,15 +92,15 @@ int ax_fd_close(size_t hdl) {
   }
   slot->live = false;
   ax_assume(slot->refs > 0, "live fd slot has no owner reference");
-  slot->refs--;
-  if (slot->refs != 0) {
-    pthread_mutex_unlock(&ax_fd_mu);
-    return 0; /* an in-flight syscall owns the deferred close */
-  }
+  bool borrowed = slot->refs > 1;
   int fd = slot->fd;
-  slot->closing = true;
   pthread_mutex_unlock(&ax_fd_mu);
-  return ax_fd_finish_close(hdl, fd);
+
+  /* Keep the owner's reference through shutdown so a borrower finishing
+   * concurrently cannot close and recycle fd underneath us. */
+  if (borrowed)
+    (void)shutdown(fd, SHUT_RDWR); /* Non-sockets retain deferred close. */
+  return ax_fd_release(hdl);
 }
 
 int ax_fd_retain(size_t hdl) {
