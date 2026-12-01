@@ -2731,14 +2731,14 @@ TEST(exec, numeric_exec_matches_generic) {
   const pl_op_t specialised[] = {OP_ADD,      OP_SUB,      OP_CMP,
                                  OP_TAIL_ADD, OP_TAIL_SUB, OP_TAIL_CMP};
   for (unsigned op = 0; op < 6; op++) {
+    test_rt rt = test_rt_new();
+    pl_thread* t = rt.t;
+    size_t base = t->vsp;
     for (unsigned input = 0; input < 11; input++) {
       for (unsigned fuel = 2; fuel <= 9; fuel++) {
         unsigned reference_yields = 0;
         uint64_t reference_result = 0;
         for (unsigned fast = 0; fast < 2; fast++) {
-          test_rt rt = test_rt_new();
-          pl_thread* t = rt.t;
-          size_t base = t->vsp;
           pl_vpush(t, pl_pin(t, 66));
           pl_val row[10] = {
               OP_PUSH_VAR,   1,     OP_PUSH_VAR,     2,
@@ -2819,10 +2819,11 @@ TEST(exec, numeric_exec_matches_generic) {
           ASSERT_EQ(t->fsp, fsp);
           pl_pin_set_code(pl_as(PL_TAG_PIN, t->vstack[base]), NULL);
           pl_bytecode_free(code);
-          test_rt_free(&rt);
+          t->vsp = base;
         }
       }
     }
+    test_rt_free(&rt);
   }
 }
 
