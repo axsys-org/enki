@@ -28,6 +28,27 @@ x/boot
 x/boot --reset
 ```
 
+## File sandbox mounts
+
+Give `wisp` a separate virtual path for each host directory:
+
+```sh
+wisp --file-mount /lib=./library --file-mount /app=./application DIR MODULE
+```
+
+`ReadFile("lib/config")` and `ReadFile("/lib/config")` both read
+`./library/config`. `WriteFile` updates or creates the file in the matching
+directory. Its parent must already exist. Unmounted paths have no backing
+directory, and named-mount lookups reject `..` components. `ReadFolder` lists the virtual ancestors of mounts and the real
+entries inside each mount. Spawned actors inherit the same mounts.
+
+Mount paths must be absolute and canonical. Equal paths and ancestor/descendant
+pairs are rejected in either argument order. Siblings such as `/src/lib` and
+`/src/app` are valid. Named mounts replace the default sandbox. For one host
+directory at the virtual root, the existing `--file-root DIR` option and
+`ENKI_WISP_FILE_ROOT` default still work. An explicit `--file-root` cannot
+be combined with named mounts.
+
 ## Native snapshots
 
 `wisp` stores snapshots in `snap/arena.dat`. The arena reopens at a fixed virtual

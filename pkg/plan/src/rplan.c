@@ -158,27 +158,74 @@ static bool rp_path_under_root(const char* root, const char* path) {
   return strncmp(path, root, rn) == 0 && (path[rn] == '\0' || path[rn] == '/');
 }
 
-static bool rp_resolve_read_path(pl_thread* t, const char* arg_path,
+/* Canonical virtual names have one leading slash. Never walk through ".."
+ * when selecting a mount, even if the resulting path would be inside it. */
+static char* rp_virtual_path(const char* path) {
+  char* name = malloc(strlen(path) + 2);
+  ax_assume(name != NULL, "oom");
+  size_t n = 0;
+  while (*path) {
+    if (*path == '/') {
+      path++;
+      continue;
+    }
+    size_t len = strcspn(path, "/");
+    if (len == 2 && memcmp(path, "..", 2) == 0) {
+      free(name);
+      return NULL;
+    }
+    if (len != 1 || *path != '.') {
+      name[n++] = '/';
+      memcpy(name + n, path, len);
+      n += len;
+    }
+    path += len;
+  }
+  if (!n)
+    name[n++] = '/';
+  name[n] = 0;
+  return name;
+}
+
+bool pl_rplan_mount_allowed(pl_file_mounts mounts, const char* prefix) {
+  char* name = rp_virtual_path(prefix);
+  bool valid = name && strcmp(prefix, name) == 0;
+  free(name);
+  for (size_t i = 0; valid && i < mounts.count; i++) {
+    const char* other = mounts.entries[i].prefix;
+    valid = !rp_path_under_root(other, prefix) &&
+            !rp_path_under_root(prefix, other);
+  }
+  return valid;
+}
+
+/* name is canonical. The suffix is relative to the selected physical root. */
+static const pl_file_mount*
+rp_find_mount(pl_file_mounts mounts, const char* name, const char** suffix) {
+  for (size_t i = mounts.count; i > 0; i--) {
+    const pl_file_mount* m = &mounts.entries[i - 1];
+    if (rp_path_under_root(m->prefix, name)) {
+      const char* rest = name + strlen(m->prefix);
+      *suffix = *rest == '/' ? rest + 1 : rest;
+      return m;
+    }
+  }
+  return NULL;
+}
+
+static bool rp_resolve_read_path(const char* root, const char* arg_path,
                                  char** out_path) {
-  if (t->rplan_file_root_c == NULL || t->rplan_file_root_c[0] == '\0') {
+  if (!root) {
     *out_path = rp_strdup(arg_path);
     return true;
   }
-
-  char* root = realpath(t->rplan_file_root_c, NULL);
-  if (root == NULL)
-    return false;
-
   char* joined = rp_join_path(root, arg_path);
   char* resolved = realpath(joined, NULL);
   free(joined);
-  if (resolved == NULL || !rp_path_under_root(root, resolved)) {
-    free(root);
+  if (!resolved || !rp_path_under_root(root, resolved)) {
     free(resolved);
     return false;
   }
-
-  free(root);
   *out_path = resolved;
   return true;
 }
@@ -200,33 +247,28 @@ static bool rp_split_write_path(const char* arg_path, char** out_dir,
   return ok;
 }
 
-static bool rp_resolve_write_path(pl_thread* t, const char* arg_path,
+static bool rp_resolve_write_path(const char* root, const char* arg_path,
                                   char** out_path) {
   char* dir_path = NULL;
   char* base_path = NULL;
   char* resolved_dir = NULL;
   char* candidate = NULL;
   char* resolved_target = NULL;
-  char* root = NULL;
   bool res = false;
 
   if (!rp_split_write_path(arg_path, &dir_path, &base_path))
     goto cleanup;
 
-  if (!rp_resolve_read_path(t, dir_path, &resolved_dir))
+  if (!rp_resolve_read_path(root, dir_path, &resolved_dir))
     goto cleanup;
 
   candidate = rp_join_path(resolved_dir, base_path);
-  if (t->rplan_file_root_c == NULL || t->rplan_file_root_c[0] == '\0') {
+  if (!root) {
     *out_path = candidate;
     candidate = NULL;
     res = true;
     goto cleanup;
   }
-
-  root = realpath(t->rplan_file_root_c, NULL);
-  if (root == NULL)
-    goto cleanup;
 
   errno = 0;
   resolved_target = realpath(candidate, NULL);
@@ -254,14 +296,32 @@ cleanup:
   free(resolved_dir);
   free(candidate);
   free(resolved_target);
-  free(root);
   return res;
 }
 
 bool pl_rplan_resolve_path(pl_thread* t, const char* path, bool writing,
                            char** out) {
-  return writing ? rp_resolve_write_path(t, path, out)
-                 : rp_resolve_read_path(t, path, out);
+  char* owned = NULL;
+  const char* root = NULL;
+  if (t->rplan_file_mounts.count) {
+    owned = rp_virtual_path(path);
+    const pl_file_mount* m =
+        owned ? rp_find_mount(t->rplan_file_mounts, owned, &path) : NULL;
+    if (!m || (writing && !*path)) {
+      free(owned);
+      return false;
+    }
+    root = m->root;
+  } else if (t->rplan_file_root_c && *t->rplan_file_root_c) {
+    owned = realpath(t->rplan_file_root_c, NULL);
+    if (!owned)
+      return false;
+    root = owned;
+  }
+  bool ok = writing ? rp_resolve_write_path(root, path, out)
+                    : rp_resolve_read_path(root, path, out);
+  free(owned);
+  return ok;
 }
 
 /* bytesBar: the data bytes followed by a 0x01 terminator. */
@@ -361,7 +421,7 @@ pl_val pl_op82_print(pl_thread* t, size_t ab) {
 pl_val pl_op82_read_file(pl_thread* t, size_t ab) {
   char* arg_path = rp_nat_path(rp_want_nat(t, ARG(0)));
   char* path = NULL;
-  if (!rp_resolve_read_path(t, arg_path, &path)) {
+  if (!pl_rplan_resolve_path(t, arg_path, false, &path)) {
     free(arg_path);
     return 0;
   }
@@ -394,7 +454,7 @@ pl_val pl_op82_read_file(pl_thread* t, size_t ab) {
 pl_val pl_rplan_read_bat(pl_thread* t, pl_val path_v) {
   char* arg = rp_nat_path(rp_want_nat(t, path_v));
   char* path = NULL;
-  bool resolved = rp_resolve_read_path(t, arg, &path);
+  bool resolved = pl_rplan_resolve_path(t, arg, false, &path);
   free(arg);
   if (!resolved)
     return 0;
@@ -538,12 +598,48 @@ static pl_val rp_folder_row(pl_thread* t, const rp_folder_item* items,
   return row;
 }
 
+/* List the next component of each descendant mount. Sibling mounts such as
+ * /src/app and /src/lib contribute a single "src" entry to /. */
+static pl_val rp_virtual_folder(pl_thread* t, const char* path) {
+  pl_file_mounts mounts = t->rplan_file_mounts;
+  char* name = rp_virtual_path(path);
+  if (!name)
+    return 0;
+  rp_folder_item* items = calloc(mounts.count, sizeof(*items));
+  ax_assume(items != NULL, "oom");
+  size_t n = 0;
+  for (size_t i = mounts.count; i > 0; i--) {
+    const char* prefix = mounts.entries[i - 1].prefix;
+    if (!rp_path_under_root(name, prefix) || strcmp(name, prefix) == 0)
+      continue;
+    const char* child = prefix + strlen(name);
+    if (*child == '/')
+      child++;
+    size_t len = strcspn(child, "/");
+    size_t j = 0;
+    while (j < n && (strlen(items[j].name) != len ||
+                     memcmp(items[j].name, child, len) != 0))
+      j++;
+    if (j == n) {
+      items[n].name = strndup(child, len);
+      ax_assume(items[n].name != NULL, "oom");
+      items[n++].is_folder = true;
+    }
+  }
+  free(name);
+  pl_val row = rp_folder_row(t, items, (uint32_t)n);
+  rp_folder_items_free(items, n);
+  return row;
+}
+
 pl_val pl_rplan_read_folder(pl_thread* t, pl_val path_v) {
   char* arg_path = rp_nat_path(rp_want_nat(t, path_v));
   char* path = NULL;
-  if (!rp_resolve_read_path(t, arg_path, &path)) {
+  if (!pl_rplan_resolve_path(t, arg_path, false, &path)) {
+    pl_val row =
+        t->rplan_file_mounts.count ? rp_virtual_folder(t, arg_path) : 0;
     free(arg_path);
-    return 0;
+    return row;
   }
   free(arg_path);
 
@@ -561,7 +657,7 @@ pl_val pl_rplan_read_folder(pl_thread* t, pl_val path_v) {
 pl_val pl_op82_write_file(pl_thread* t, size_t ab) {
   char* arg_path = rp_nat_path(rp_want_nat(t, ARG(0)));
   char* path = NULL;
-  bool res = rp_resolve_write_path(t, arg_path, &path);
+  bool res = pl_rplan_resolve_path(t, arg_path, true, &path);
   if (!res) {
     fprintf(stderr, "Failed to canonise %s\n", arg_path);
     free(arg_path);
@@ -590,7 +686,7 @@ pl_val pl_op82_write_file(pl_thread* t, size_t ab) {
 pl_val pl_op82_stamp(pl_thread* t, size_t ab) {
   char* arg_path = rp_nat_path(rp_want_nat(t, ARG(0)));
   char* path;
-  bool resolved = rp_resolve_read_path(t, arg_path, &path);
+  bool resolved = pl_rplan_resolve_path(t, arg_path, false, &path);
   free(arg_path);
   if (!resolved) {
     return 0;
@@ -1514,15 +1610,9 @@ static bool host_plain_path(const char* path) {
  * file root: 1 when it is there afterwards, else 0. The path is relative,
  * each part a plain name, and no link on the way is followed. A path that is
  * not plain makes nothing at all. A process with no file root makes none. */
-pl_val pl_op83_folder(pl_thread* t, size_t ab) {
-  t->effect_epoch++;
-  char* path = pl_nat_to_cstr(ax_allocator_system(), rp_want_nat(t, ARG(0)));
-  const char* root_c = t->rplan_file_root_c;
-  int at = host_plain_path(path) && root_c != NULL && root_c[0] != '\0'
-               ? open(root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-               : -1;
+static bool rp_make_folder(const char* root, char* part, int flags) {
+  int at = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | flags);
   bool ok = at >= 0;
-  char* part = path;
   while (ok && part != NULL && part[0] != '\0') {
     char* slash = strchr(part, '/');
     if (slash != NULL)
@@ -1540,8 +1630,36 @@ pl_val pl_op83_folder(pl_thread* t, size_t ab) {
   }
   if (at >= 0)
     (void)close(at);
-  if (path != NULL)
-    ax_free(ax_allocator_system(), path);
+  return ok;
+}
+
+pl_val pl_op83_folder(pl_thread* t, size_t ab) {
+  t->effect_epoch++;
+  char* path = pl_nat_to_cstr(ax_allocator_system(), rp_want_nat(t, ARG(0)));
+  if (!path)
+    return 0;
+  bool ok = false;
+  if (t->rplan_file_mounts.count) {
+    /* Folder accepts plain components only, also under a named mount. */
+    const char* relative = path + (*path == '/');
+    if (host_plain_path(relative) || strcmp(path, "/") == 0) {
+      char* name = rp_virtual_path(path);
+      const char* suffix;
+      const pl_file_mount* m =
+          rp_find_mount(t->rplan_file_mounts, name, &suffix);
+      if (m) {
+        ok = rp_make_folder(m->root, (char*)suffix, O_NOFOLLOW);
+      } else {
+        for (size_t i = 0; i < t->rplan_file_mounts.count && !ok; i++)
+          ok = rp_path_under_root(name, t->rplan_file_mounts.entries[i].prefix);
+      }
+      free(name);
+    }
+  } else if (host_plain_path(path) && t->rplan_file_root_c &&
+             *t->rplan_file_root_c) {
+    ok = rp_make_folder(t->rplan_file_root_c, path, 0);
+  }
+  ax_free(ax_allocator_system(), path);
   return ok ? 1 : 0;
 }
 

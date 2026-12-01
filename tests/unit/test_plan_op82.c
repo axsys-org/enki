@@ -1,5 +1,6 @@
 #include "test.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -215,6 +216,30 @@ TEST(op82, write_file_honors_file_root) {
       0);
   ASSERT(test_file_eq(secret, "secret"));
 
+  test_rt_free(&rt);
+}
+
+TEST(op82, named_mounts_confine_writes_to_the_selected_directory) {
+  char dir[] = "/tmp/enki-write-mount-XXXXXX";
+  ASSERT_NOT_NULL(mkdtemp(dir));
+  char root[PATH_MAX];
+  ASSERT_NOT_NULL(realpath(dir, root));
+  const pl_file_mount mount = {.prefix = "/app", .root = root};
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  t->rplan_file_mounts = (pl_file_mounts){&mount, 1};
+  static const uint8_t bar[] = "ok\001";
+  ASSERT_EQ(test_op82_write_file(t, "app/data", bar, sizeof(bar) - 1), 1);
+  const char* denied[] = {"/",    "/app",          "/application/data",
+                          "data", "/app/../other", "/app/missing/data"};
+  for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++)
+    ASSERT_EQ(test_op82_write_file(t, denied[i], bar, sizeof(bar) - 1), 0);
+  char file[256];
+  snprintf(file, sizeof(file), "%s/data", dir);
+  ASSERT(test_file_eq(file, "ok"));
+  ASSERT_EQ(unlink(file), 0);
+  ASSERT_EQ(rmdir(dir), 0);
   test_rt_free(&rt);
 }
 

@@ -144,6 +144,7 @@ er_actor* er_scheduler_actor(er_scheduler* sys) {
   pl_thread* t = pl_thread_new(heap);
   t->rplan_f = true; /* actors exist to perform effects */
   t->rplan_file_root_c = sys->cfg.file_root_c;
+  t->rplan_file_mounts = sys->cfg.file_mounts;
   return er_register(sys, heap, t, false);
 }
 

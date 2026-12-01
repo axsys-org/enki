@@ -1,4 +1,6 @@
 #include "test.h"
+#include "plan/rplan.h"
+#include <limits.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -193,6 +195,33 @@ static pl_cell* folder_entry(pl_val row, const char* name) {
       return entry;
   }
   return NULL;
+}
+
+TEST(actor, named_file_mounts_expose_virtual_parent_directories) {
+  test_rt rt = test_rt_new();
+  char dir[] = "/tmp/enki-virtual-folder-XXXXXX";
+  ASSERT_NOT_NULL(mkdtemp(dir));
+  char root_dir[PATH_MAX];
+  ASSERT_NOT_NULL(realpath(dir, root_dir));
+  const pl_file_mount entries[] = {
+      {"/src/lib", root_dir}, {"/src/app", root_dir}, {"/assets", root_dir}};
+  er_scheduler* sys =
+      er_scheduler_new(rt.store, (er_config){.file_mounts = {entries, 3}});
+  pl_thread* t = er_actor_thread(er_scheduler_actor(sys));
+  pl_val root = pl_rplan_read_folder(t, '/');
+  ASSERT_NOT_NULL(pl_as(PL_TAG_APP, root));
+  ASSERT_EQ(pl_app_n(pl_ptr(root)), 2);
+  ASSERT_NOT_NULL(folder_entry(root, "src"));
+  ASSERT_NOT_NULL(folder_entry(root, "assets"));
+  pl_val src = pl_rplan_read_folder(t, ax_s3('s', 'r', 'c'));
+  ASSERT_NOT_NULL(pl_as(PL_TAG_APP, src));
+  ASSERT_EQ(pl_app_n(pl_ptr(src)), 2);
+  ASSERT_NOT_NULL(folder_entry(src, "app"));
+  ASSERT_NOT_NULL(folder_entry(src, "lib"));
+  ASSERT_EQ(pl_rplan_read_folder(t, ax_s3('s', 'r', 'x')), 0);
+  ASSERT_EQ(rmdir(dir), 0);
+  er_scheduler_free(sys);
+  test_rt_free(&rt);
 }
 
 TEST(actor, readfolder_lists_entries_and_honors_file_root) {

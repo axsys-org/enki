@@ -26,8 +26,8 @@
 #include "plan/rplan.h"
 
 /*
- * wisp [--text-hash] [--file-root DIR] [--profile-json FILE]
- *      DIR MODULE [FUNCTION ARGS...]
+ * wisp [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...]
+ * [--profile-json FILE] DIR MODULE [FUNCTION ARGS...]
  *
  * Loads MODULE (and its @includes) from DIR, then optionally applies the
  * binding FUNCTION to a row of the remaining arguments.  Pins and the
@@ -571,11 +571,12 @@ static bool boot_parse_double(const char* s, double* out) {
 }
 
 static void boot_usage(const char* argv0_c) {
-  fprintf(stderr,
-          "usage: %s [--text-hash] [--file-root DIR] "
-          "[--wait-for-tracy[=SECONDS]] "
-          "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
-          argv0_c);
+  fprintf(
+      stderr,
+      "usage: %s [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...] "
+      "[--wait-for-tracy[=SECONDS]] "
+      "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
+      argv0_c);
 }
 
 static const char* boot_env_file_root(void) {
@@ -756,6 +757,8 @@ static int boot_bundle_run(int argc, char** argv, const en_bundle* bundle) {
   return status;
 }
 
+static int boot_from_files(int argc, char** argv, pl_file_mount* mounts);
+
 int main(int argc, char** argv) {
   en_bundle bundle;
   char bundle_err[256];
@@ -794,13 +797,46 @@ int main(int argc, char** argv) {
     return status;
   }
 
+  pl_file_mount* mounts = calloc((size_t)argc + 1, sizeof(*mounts));
+  ax_assume(mounts != NULL, "oom");
+  int status = boot_from_files(argc, argv, mounts);
+  for (size_t i = 0; mounts[i].root; i++)
+    free((void*)mounts[i].root);
+  free(mounts);
+  return status;
+}
+
+static bool boot_add_mount(pl_file_mount* entries, size_t count, char* spec) {
+  char* eq = strchr(spec, '=');
+  if (eq == NULL || !eq[1]) {
+    fprintf(stderr, "wisp: expected --file-mount /PATH=DIR\n");
+    return false;
+  }
+  *eq = 0;
+  if (!pl_rplan_mount_allowed((pl_file_mounts){entries, count}, spec)) {
+    fprintf(stderr, "wisp: invalid or overlapping file mount: %s\n", spec);
+    return false;
+  }
+  char* root = realpath(eq + 1, NULL);
+  struct stat st;
+  if (!root || stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    fprintf(stderr, "wisp: file mount is not a directory: %s\n", eq + 1);
+    free(root);
+    return false;
+  }
+  entries[count] = (pl_file_mount){.prefix = spec, .root = root};
+  return true;
+}
+
+static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
   boot_default_codecache();
   if (!boot_configure_tracy_quantum()) {
     fprintf(stderr, "wisp: cannot configure Tracy quantum: %s\n",
             strerror(errno));
     return 1;
   }
-  const char* file_root_c = boot_env_file_root();
+  const char* file_root_c = NULL;
+  size_t mount_count = 0;
   const char* profile_json_c = NULL;
   double tracy_wait_s = 0.0;
   bool text_hash_f = false;
@@ -815,20 +851,28 @@ int main(int argc, char** argv) {
       argi++;
       continue;
     }
-    if (strcmp(argv[argi], "--file-root") == 0) {
-      if (argi + 1 >= argc) {
+    bool mount =
+        strcmp(argv[argi], "--file-mount") == 0 ||
+        strncmp(argv[argi], "--file-mount=", sizeof("--file-mount=") - 1) == 0;
+    if (mount || strcmp(argv[argi], "--file-root") == 0 ||
+        strncmp(argv[argi], "--file-root=", sizeof("--file-root=") - 1) == 0) {
+      char* value = strchr(argv[argi++], '=');
+      if (value) {
+        value++;
+      } else if (argi < argc) {
+        value = argv[argi++];
+      }
+      if (!value || !*value) {
         boot_usage(argv[0]);
         return 2;
       }
-      file_root_c = argv[argi + 1];
-      argi += 2;
-      continue;
-    }
-    const char prefix_c[] = "--file-root=";
-    size_t prefix_s = sizeof(prefix_c) - 1;
-    if (strncmp(argv[argi], prefix_c, prefix_s) == 0) {
-      file_root_c = argv[argi] + prefix_s;
-      argi++;
+      if (mount) {
+        if (!boot_add_mount(mounts, mount_count, value))
+          return 2;
+        mount_count++;
+      } else {
+        file_root_c = value;
+      }
       continue;
     }
     if (strcmp(argv[argi], "--profile-json") == 0) {
@@ -881,10 +925,13 @@ int main(int argc, char** argv) {
     boot_usage(argv[0]);
     return 2;
   }
-  if (file_root_c[0] == '\0') {
-    boot_usage(argv[0]);
+  if (mount_count && file_root_c) {
+    fprintf(stderr, "wisp: --file-root and --file-mount overlap at /\n");
     return 2;
   }
+
+  if (!mount_count && !file_root_c)
+    file_root_c = boot_env_file_root();
 
   if (profile_json_c != NULL && !ax_profile_json_start(profile_json_c)) {
     fprintf(stderr, "wisp: cannot open profile JSON `%s`: %s\n", profile_json_c,
@@ -940,12 +987,15 @@ int main(int argc, char** argv) {
       fprintf(stderr, "wisp: failed to finalize profile JSON\n");
     return 1;
   }
+  pl_file_mounts file_mounts = {.entries = mounts, .count = mount_count};
   w->t->rplan_file_root_c = file_root_c;
+  w->t->rplan_file_mounts = file_mounts;
 
   /* the boot thread is the root actor (the reference withNewRts);
    * spawned actors inherit the ReadFile jail */
   er_scheduler* sched =
-      er_scheduler_new(store, (er_config){.file_root_c = file_root_c});
+      er_scheduler_new(store, (er_config){.file_root_c = file_root_c,
+                                          .file_mounts = file_mounts});
   w->sched = sched;
   w->self = er_scheduler_adopt(sched, w->t);
 

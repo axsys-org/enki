@@ -11,6 +11,9 @@
 #include "plan/heap.h"
 #include "plan/value.h"
 
+/* A mount prefix must be canonical, absolute, and disjoint from every entry. */
+bool pl_rplan_mount_allowed(pl_file_mounts mounts, const char* prefix);
+
 /* Set once before starting workers in a bundled Unix tool. */
 void pl_rplan_unix_tool(void);
 
@@ -21,7 +24,7 @@ void pl_rplan_unix_tool(void);
  *   (0 (0 is-folder folder-name) ...)
  *
  * `is-folder` is 1 for directories and 0 for every other entry.  Path
- * resolution observes t->rplan_file_root_c exactly as ReadFile does.
+ * resolution observes the same mounts or single root as ReadFile.
  */
 pl_val pl_rplan_read_folder(pl_thread* t, pl_val path);
 

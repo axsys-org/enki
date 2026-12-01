@@ -424,6 +424,51 @@ TEST(wisp_cli, read_file_honors_file_root) {
   ASSERT_NULL(strstr(out, "outside-secret"), "escaped file root: `%s`", out);
 }
 
+TEST(wisp_cli, disjoint_file_mounts_route_reads_and_writes) {
+  ASSERT_EQ(mkdir("lib", 0700), 0);
+  ASSERT_EQ(mkdir("app", 0700), 0);
+  ASSERT_EQ(mkdir("snap", 0700), 0);
+  FILE* source = fopen("lib/input", "w");
+  ASSERT_NOT_NULL(source);
+  fputs("from-lib", source);
+  ASSERT_EQ(fclose(source), 0);
+  source = fopen("app/input", "w");
+  ASSERT_NOT_NULL(source);
+  fputs("from-app", source);
+  ASSERT_EQ(fclose(source), 0);
+  FILE* module = fopen("snap/root.plan", "w");
+  ASSERT_NOT_NULL(module);
+  fputs("(#bind copy (#pin (#law \"copy\" (copy args) "
+        "((#pin \"R\") (\"WriteFile\" \"/app/output\" "
+        "((#pin \"R\") (\"ReadFile\" \"lib/input\")))))))\n",
+        module);
+  ASSERT_EQ(fclose(module), 0);
+
+  char cmd[1024], out[256];
+  snprintf(cmd, sizeof(cmd),
+           "%s --text-hash --file-mount /lib=lib "
+           "--file-mount=/app=app snap root copy",
+           wisp_bin());
+  int st = run_cmd(cmd, out, sizeof(out));
+  ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  ASSERT(file_contains("app/output", "from-lib"));
+  ASSERT_NEQ(access("lib/output", F_OK), 0);
+
+  const char* bad[] = {"--file-mount /a=lib --file-mount /a=app",
+                       "--file-mount /a=lib --file-mount /a/b=app",
+                       "--file-mount /a/b=lib --file-mount /a=app",
+                       "--file-mount /=lib --file-mount /app=app",
+                       "--file-root lib --file-mount /app=app",
+                       "--file-mount /a/../b=lib",
+                       "--file-mount /a=absent"};
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    snprintf(cmd, sizeof(cmd), "%s --text-hash %s snap root copy 2>&1",
+             wisp_bin(), bad[i]);
+    st = run_cmd(cmd, out, sizeof(out));
+    ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 2, "%s: %s", bad[i], out);
+  }
+}
+
 TEST(wisp_cli, boot_reset_imports_stdlib_primitives) {
   char dir[] = "/tmp/enki-boot-XXXXXX";
   ASSERT_NOT_NULL(mkdtemp(dir), "failed to make temp dir");
