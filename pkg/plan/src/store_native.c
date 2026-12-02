@@ -622,7 +622,7 @@ bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,
       uint32_t start = 1;
       if (!pl_is_nat63(p[1]) && pl_tag(p[1]) == PL_TAG_NAT) {
         if (ax_hmgeti(head_nats, p[1]) < 0) {
-          pl_val interned;
+          pl_val interned = 0;
           if (!nintern_nat(n, p[1], &interned, err, cap))
             goto done;
           ax_hmput(head_nats, p[1], interned);

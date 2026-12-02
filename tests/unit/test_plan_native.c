@@ -1320,10 +1320,11 @@ TEST(native, head_nat_interning_dedups_persists_and_verifies) {
   ASSERT_NEQ(head2, inline_arg);
   ASSERT(pl_nat_eq(head2, inline_arg));
   /* Mixed interned vs fresh GC1 nat equality. */
-  pl_val gc1_a = make_boxed_tag(tag_a);
-  pl_val gc1_b = make_boxed_tag(tag_b);
-  ASSERT(pl_nat_eq(head1, gc1_a));
-  ASSERT_FALSE(pl_nat_eq(head1, gc1_b));
+  pl_vpush(rt.t, make_boxed_tag(tag_a));
+  pl_vpush(rt.t, make_boxed_tag(tag_b));
+  ASSERT(pl_nat_eq(head1, rt.t->vstack[base]));
+  ASSERT_FALSE(pl_nat_eq(head1, rt.t->vstack[base + 1]));
+  rt.t->vsp = base;
   ASSERT_EQ(count_records_of_type(5), 2); /* exactly tag_a and tag_b */
 
   /* Re-staging an already-interned head as an APP head reuses N_NAT without
