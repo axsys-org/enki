@@ -11,6 +11,7 @@
  */
 static bool test_sign_fails;
 static bool test_bip340_sign_fails;
+static bool test_ed25519_scalarmult_fails;
 
 static int test_sign_detached(unsigned char* signature,
                               unsigned long long* signature_len,
@@ -21,6 +22,13 @@ static int test_sign_detached(unsigned char* signature,
     return -1;
   return crypto_sign_ed25519_detached(signature, signature_len, message,
                                       message_len, key);
+}
+
+static int test_ed25519_scalarmult_base_noclamp(unsigned char* q,
+                                                const unsigned char* n) {
+  if (test_ed25519_scalarmult_fails)
+    return -1;
+  return crypto_scalarmult_ed25519_base_noclamp(q, n);
 }
 
 static int
@@ -34,10 +42,13 @@ test_bip340_sign_custom(const secp256k1_context* ctx, unsigned char* sig64,
                                           extraparams);
 }
 
-#define crypto_sign_ed25519_detached     test_sign_detached
+#define crypto_sign_ed25519_detached test_sign_detached
+#define crypto_scalarmult_ed25519_base_noclamp                                 \
+  test_ed25519_scalarmult_base_noclamp
 #define secp256k1_schnorrsig_sign_custom test_bip340_sign_custom
 #include "../../pkg/plan/src/rplan.c"
 #undef secp256k1_schnorrsig_sign_custom
+#undef crypto_scalarmult_ed25519_base_noclamp
 #undef crypto_sign_ed25519_detached
 
 #include "test_plan_op83.c"
@@ -52,6 +63,7 @@ static void test_crypto_backend_restore(void) {
   }
   test_sign_fails = false;
   test_bip340_sign_fails = false;
+  test_ed25519_scalarmult_fails = false;
 }
 
 TEST_FIXTURE(crypto_failures, NULL, test_crypto_backend_restore)
@@ -139,6 +151,32 @@ TEST(crypto_failures, bip340_signing_failure_is_catchable) {
   test_bip340_sign_fails = false;
   /* Catching the failure leaves this thread usable for another signature. */
   ASSERT_EQ(pl_nat_byte_len(test_crypto(t, "Bip340Sign", 3, base)), 65);
+  t->vsp = base;
+  test_rt_free(&rt);
+}
+
+TEST(crypto_failures, ed25519_add_scalar_failure_is_catchable) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"));
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "0100000000000000000000000000000000000000000000000000000000000000"));
+
+  test_ed25519_scalarmult_fails = true;
+  test_crypto_rejection(t, "Ed25519AddScalarPub", 2, base,
+                        "Ed25519AddScalarPub: scalar multiplication failed");
+  test_ed25519_scalarmult_fails = false;
+  ASSERT_EQ(pl_nat_byte_len(test_crypto(t, "Ed25519AddScalarPub", 2, base)),
+            33);
   t->vsp = base;
   test_rt_free(&rt);
 }

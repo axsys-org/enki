@@ -1380,3 +1380,234 @@ TEST(op83, bip340_rejects_malformed_and_invalid_inputs) {
 
   test_rt_free(&rt);
 }
+
+TEST(op83, ed25519_add_scalar_vectors_and_verify) {
+  /* Independent vectors computed from zuse.hoon ++scap / ++scas on RFC 8032
+   * test 1 keypair (seed 9d61b19d...).  Covers zero scalar, scalar=1,
+   * bit-255-only (cleared for n, preserved in SHA-512 for ns1), all-0xff,
+   * exact group order L (reduces to 0 mod L), and an arbitrary scalar with
+   * bit 255 set.  Each tweaked (pub', sek') also signs "tweaked", verified via
+   * Ed25519Verify against pub'. */
+  const char* pub =
+      "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+  const char* sek =
+      "307c83864f2833cb427a2ef1c00a013cfdff2768d980c0a3a520f006904de94f"
+      "9b4f0afe280b746a778684e75442502057b7473a03f08f96f5a38e9287e01f8f";
+  const char* msg = "747765616b6564"; /* "tweaked" */
+  static const struct {
+    const char* sca;
+    const char* pub_out;
+    const char* sek_out;
+    const char* sig;
+  } vectors[] = {
+      {"0000000000000000000000000000000000000000000000000000000000000000",
+       "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+       "7c2cac12e69be96ae9065065462385e8fcff2768d980c0a3a520f006904de90f"
+       "29dc2068e1e80f76f5027a7cdec3d8f6bfa20c8fec6a796eebbe429f355c0ab9",
+       "50684d6b824b95ccb51abf0ddffc56b762354a1b9b1bcc42e504ab3fc5bee029"
+       "b8e2beeaa029915960dbe552b94eddff480bd6d0ed42455fdf5b0d1889437f0f"},
+      {"0100000000000000000000000000000000000000000000000000000000000000",
+       "ae8d21d1c64e2c6fec7956ed2587d5827060119fe93ea4ac3a9431a7d7c9c4e9",
+       "7d2cac12e69be96ae9065065462385e8fcff2768d980c0a3a520f006904de90f"
+       "f5b1eeeb52bd52e8f3bc28927f0d2d22678ef390a803630748eef46d8821c15f",
+       "3c4844ec0e7e2dec8221d80cced7071f40c55c3d5d621a069d3fc5030966826e"
+       "0c02cb07d2b02b3ba296dbf7fe58988e6fb83d25462d1fba15e7b4435d82640e"},
+      {"0000000000000000000000000000000000000000000000000000000000000080",
+       "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+       "7c2cac12e69be96ae9065065462385e8fcff2768d980c0a3a520f006904de90f"
+       "fd996001f649afdeda952874f8d18be5edfab6eb370bb84d163d4802ef1f7e4f",
+       "5989d4648868749c23c1e5498725f447be7752bc8398f9483d69212c7f9da411"
+       "e4b191460e60cf0b5bdb74a4a1f19fcb2ad1eb2bd8fa3d5d2a08c3a7702bf109"},
+      {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "55e46e711fa0aaa03e7bcfed45ebfdb0d0ab9a0eac90cfe5388dc2bf9555c9ab",
+       "138dfd2a138356aa3620934d51548d41fcff2768d980c0a3a520f006904de90f"
+       "d2bb897041d019af42c12f26377393f29d36099040fff78dee1230f3442c60d4",
+       "62573a430947fc51efc6980be5659f0cc4802da1d0ddb6b7e2ea695dcb0e2b02"
+       "66e5a214cee8531ca4b8d6b45e0b11d6df04422b7355a4d75a12d3c0731c900b"},
+      {"edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+       "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+       "7c2cac12e69be96ae9065065462385e8fcff2768d980c0a3a520f006904de90f"
+       "7519a6c86fe551f11a449686202fe4c3ec092d48fb18075da0b5cbe1effad99c",
+       "09b748de1d2caf6e5fb9a5a60b6e3d89308944ae2b6d49187e806b40c5e7e6e1"
+       "8745853b9298bb938e2b4ffb14807df7d70bb88783dc38c869172ec90d1d5605"},
+      {"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+       "2c9bf5c730d267bdc0aefbe68683c454c63fa5b3fa9292060e52e758048e959b",
+       "028438efb69136f20ee0cf57b9f93946fe226dcf622c8e93a743356e19f9b60f"
+       "c009909089a73a1c0dbaca959ac6d929a8dcc29b2a4dbb8a4fa2d851e8111903",
+       "590ba5ad0f37a66b671fd966de7679cd9377846d6a0b909e6c16d289dc5039a0"
+       "d07c8b96f7e4c9e0598ac5246dcac02bafd0581d6f96a8a08e1d340a0669b50f"},
+  };
+
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+    pl_vpush(t, test_crypto_bar(t, pub));                /* base + 0 */
+    pl_vpush(t, test_crypto_bar(t, vectors[i].sca));     /* base + 1 */
+    pl_vpush(t, test_crypto_bar(t, vectors[i].pub_out)); /* base + 2 */
+    pl_vpush(t, test_crypto_bar(t, sek));                /* base + 3 */
+    pl_vpush(t, test_crypto_bar(t, vectors[i].sek_out)); /* base + 4 */
+
+    pl_val p_out = test_crypto(t, "Ed25519AddScalarPub", 2, base);
+    ASSERT(pl_nat_eq(p_out, t->vstack[base + 2]));
+    ASSERT_EQ(pl_nat_byte_len(p_out), 33);
+
+    t->vstack[base + 0] = t->vstack[base + 3];
+    pl_val s_out = test_crypto(t, "Ed25519AddScalarSec", 2, base);
+    ASSERT(pl_nat_eq(s_out, t->vstack[base + 4]));
+    ASSERT_EQ(pl_nat_byte_len(s_out), 65);
+
+    /* Signature made with tweaked (pub', sek') verifies under pub'. */
+    t->vstack[base + 0] = t->vstack[base + 2];
+    t->vstack[base + 1] = test_crypto_bar(t, msg);
+    t->vstack[base + 2] = test_crypto_bar(t, vectors[i].sig);
+    ASSERT_EQ(test_crypto(t, "Ed25519Verify", 3, base), 1);
+
+    t->vsp = base;
+  }
+
+  /* Repeated tweaking composes: pub + 1*B + 1*B == pub + 2*B. */
+  const char* one =
+      "0100000000000000000000000000000000000000000000000000000000000000";
+  const char* two =
+      "0200000000000000000000000000000000000000000000000000000000000000";
+  pl_vpush(t, test_crypto_bar(t, pub));
+  pl_vpush(t, test_crypto_bar(t, one));
+  pl_val p1 = test_crypto(t, "Ed25519AddScalarPub", 2, base);
+  t->vstack[base + 0] = p1;
+  pl_val p11 = test_crypto(t, "Ed25519AddScalarPub", 2, base);
+  pl_vpush(t, p11); /* base + 2 */
+  t->vstack[base + 0] = test_crypto_bar(t, pub);
+  t->vstack[base + 1] = test_crypto_bar(t, two);
+  pl_val p2 = test_crypto(t, "Ed25519AddScalarPub", 2, base);
+  ASSERT(pl_nat_eq(p2, t->vstack[base + 2]));
+
+  /* Canceling a public key with -a mod L yields the identity point (0, 1),
+   * and adding 1 to the identity yields the basepoint B. */
+  const char* neg_a =
+      "71a7494a34c728edec95a73d98d6592c0300d897267f3f5c5adf0ff96fb21600";
+  const char* identity =
+      "0100000000000000000000000000000000000000000000000000000000000000";
+  const char* basepoint =
+      "5866666666666666666666666666666666666666666666666666666666666666";
+  t->vstack[base + 0] = test_crypto_bar(t, pub);
+  t->vstack[base + 1] = test_crypto_bar(t, neg_a);
+  t->vstack[base + 2] = test_crypto_bar(t, identity);
+  pl_val id_out = test_crypto(t, "Ed25519AddScalarPub", 2, base);
+  ASSERT(pl_nat_eq(id_out, t->vstack[base + 2]));
+  t->vstack[base + 0] = t->vstack[base + 2];
+  t->vstack[base + 1] = test_crypto_bar(t, one);
+  t->vstack[base + 2] = test_crypto_bar(t, basepoint);
+  pl_val b_out = test_crypto(t, "Ed25519AddScalarPub", 2, base);
+  ASSERT(pl_nat_eq(b_out, t->vstack[base + 2]));
+
+  /* Canceling sek with -a mod L zeroes the lower 32 scalar bytes (ns0 == 0). */
+  t->vstack[base + 0] = test_crypto_bar(t, sek);
+  t->vstack[base + 1] = test_crypto_bar(t, neg_a);
+  pl_val s_zero = test_crypto(t, "Ed25519AddScalarSec", 2, base);
+  ASSERT_EQ(pl_nat_byte_len(s_zero), 65);
+  for (size_t j = 0; j < 32; j++)
+    ASSERT_EQ(pl_nat_byte_at(s_zero, j), 0);
+
+  t->vsp = base;
+  test_rt_free(&rt);
+}
+
+TEST(op83, ed25519_add_scalar_rejects_malformed_and_invalid_inputs) {
+  const char* valid_pub =
+      "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+  const char* valid_sek =
+      "307c83864f2833cb427a2ef1c00a013cfdff2768d980c0a3a520f006904de94f"
+      "9b4f0afe280b746a778684e75442502057b7473a03f08f96f5a38e9287e01f8f";
+  const char* zero32 =
+      "0000000000000000000000000000000000000000000000000000000000000000";
+  const char* one32 =
+      "0100000000000000000000000000000000000000000000000000000000000000";
+  /* y = 2 is not a valid compressed Ed25519 point (x^2 is non-residue). */
+  const char* bad_pub_off_curve =
+      "0200000000000000000000000000000000000000000000000000000000000000";
+  /* y = 2^255 - 19 (non-canonical y == p). */
+  const char* bad_pub_noncanon =
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f";
+  /* x == 0 with negative sign bit (y == 1 and y == p - 1 with bit 255 set). */
+  const char* bad_pub_neg_zero_1 =
+      "0100000000000000000000000000000000000000000000000000000000000080";
+  const char* bad_pub_neg_zero_pm1 =
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+  const char* pub_msg =
+      "Ed25519AddScalarPub: expected a 32-byte public key bar and 32-byte "
+      "scalar bar";
+  const char* sec_msg =
+      "Ed25519AddScalarSec: expected a 64-byte secret key bar and 32-byte "
+      "scalar bar";
+
+  /* Malformed bars and non-nats in each argument position. */
+  for (size_t arg = 0; arg < 2; arg++) {
+    for (size_t bad = 0; bad < 4; bad++) {
+      test_rt rt = test_rt_new();
+      pl_thread* t = rt.t;
+      t->rplan_f = true;
+      size_t base = t->vsp;
+      pl_val malformed[] = {0, 2, 0x0261};
+
+      pl_vpush(t, test_crypto_bar(t, valid_pub));
+      pl_vpush(t, test_crypto_bar(t, zero32));
+      t->vstack[base + arg] = bad < 3 ? malformed[bad] : test_app1(t, 0, 1);
+      test_crypto_rejection(t, "Ed25519AddScalarPub", 2, base, pub_msg);
+
+      t->vstack[base + 0] = test_crypto_bar(t, valid_sek);
+      t->vstack[base + 1] = test_crypto_bar(t, zero32);
+      t->vstack[base + arg] = bad < 3 ? malformed[bad] : test_app1(t, 0, 1);
+      test_crypto_rejection(t, "Ed25519AddScalarSec", 2, base, sec_msg);
+
+      t->vsp = base;
+      test_rt_free(&rt);
+    }
+  }
+
+  /* Wrong bar lengths (including swapped 32-byte / 64-byte keys). */
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  const size_t bad_32[] = {0, 31, 33, 64};
+  for (size_t i = 0; i < sizeof(bad_32) / sizeof(bad_32[0]); i++) {
+    uint8_t b[65] = {0};
+    b[bad_32[i]] = 1;
+    pl_vpush(t, pl_nat_from_bytes(t, b, bad_32[i] + 1));
+    pl_vpush(t, test_crypto_bar(t, zero32));
+    test_crypto_rejection(t, "Ed25519AddScalarPub", 2, base, pub_msg);
+    t->vstack[base + 1] = t->vstack[base + 0];
+    t->vstack[base + 0] = test_crypto_bar(t, valid_pub);
+    test_crypto_rejection(t, "Ed25519AddScalarPub", 2, base, pub_msg);
+    t->vstack[base + 0] = test_crypto_bar(t, valid_sek);
+    test_crypto_rejection(t, "Ed25519AddScalarSec", 2, base, sec_msg);
+    t->vsp = base;
+  }
+  const size_t bad_64[] = {0, 32, 63, 65};
+  for (size_t i = 0; i < sizeof(bad_64) / sizeof(bad_64[0]); i++) {
+    uint8_t b[66] = {0};
+    b[bad_64[i]] = 1;
+    pl_vpush(t, pl_nat_from_bytes(t, b, bad_64[i] + 1));
+    pl_vpush(t, test_crypto_bar(t, zero32));
+    test_crypto_rejection(t, "Ed25519AddScalarSec", 2, base, sec_msg);
+    t->vsp = base;
+  }
+
+  /* Invalid public keys are rejected for both zero and non-zero scalars. */
+  const char* bad_pubs[] = {bad_pub_off_curve, bad_pub_noncanon,
+                            bad_pub_neg_zero_1, bad_pub_neg_zero_pm1};
+  const char* test_scas[] = {zero32, one32};
+  for (size_t i = 0; i < sizeof(bad_pubs) / sizeof(bad_pubs[0]); i++) {
+    for (size_t j = 0; j < sizeof(test_scas) / sizeof(test_scas[0]); j++) {
+      pl_vpush(t, test_crypto_bar(t, bad_pubs[i]));
+      pl_vpush(t, test_crypto_bar(t, test_scas[j]));
+      test_crypto_rejection(t, "Ed25519AddScalarPub", 2, base,
+                            "Ed25519AddScalarPub: invalid public key");
+      t->vsp = base;
+    }
+  }
+
+  test_rt_free(&rt);
+}
