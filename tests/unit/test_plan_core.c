@@ -43,15 +43,117 @@ TEST(value, nat_trim_canonicalizes) {
   pl_thread* t = rt.t;
 
   pl_gc_reserve(t, PL_NAT_CELLS(3));
+  pl_cell* start = t->heap->free;
   uint64_t* limbs;
   pl_val v = pl_mk_nat_limbs(t, 3, &limbs);
   limbs[0] = 42;
   limbs[1] = 0;
   limbs[2] = 0;
-  v = pl_nat_trim(v);
+  v = pl_nat_trim(t, v);
   ASSERT_EQ(v, 42); /* trims to a direct nat */
+  ASSERT(t->heap->free == start);
 
   test_rt_free(&rt);
+}
+
+TEST(value, nat_trim_rewinds_boxed_tail) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  pl_gc_reserve(t, PL_NAT_CELLS(3) + PL_NAT_CELLS(1));
+  pl_cell* start = t->heap->free;
+  uint64_t* limbs;
+  pl_val v = pl_mk_nat_limbs(t, 3, &limbs);
+  limbs[0] = 17;
+  limbs[1] = 1;
+  limbs[2] = 0;
+  ASSERT_EQ(pl_nat_trim(t, v), v);
+  ASSERT_EQ(pl_hdr_cells(start[0]), PL_NAT_CELLS(2));
+  ASSERT_EQ(pl_nat_limbs(start), 2);
+  ASSERT(t->heap->free == start + PL_NAT_CELLS(2));
+
+  /* Repeated trimming is a no-op, and the next allocation uses the tail. */
+  ASSERT_EQ(pl_nat_trim(t, v), v);
+  pl_cell* tail = t->heap->free;
+  pl_vpush(t, v);
+  pl_val next = pl_mk_nat_u64(t, UINT64_MAX);
+  ASSERT_EQ(pl_addr(next), (uintptr_t)tail);
+  ASSERT_EQ(pl_nat_limb_at(t->vstack[0], 0), 17);
+  ASSERT_EQ(pl_nat_limb_at(t->vstack[0], 1), 1);
+  test_rt_free(&rt);
+}
+
+TEST(value, nat_trim_zero_reclaims_whole_allocation) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  pl_gc_reserve(t, PL_NAT_CELLS(3));
+  pl_cell* start = t->heap->free;
+  uint64_t* limbs;
+  pl_val v = pl_mk_nat_limbs(t, 3, &limbs);
+  memset(limbs, 0, 3 * sizeof(*limbs));
+  ASSERT_EQ(pl_nat_trim(t, v), 0);
+  ASSERT(t->heap->free == start);
+  test_rt_free(&rt);
+}
+
+TEST(value, nat_trim_padding_preserves_next_object_and_collects) {
+  /* Include the header-only case as well as a multi-cell padding object. */
+  for (uint32_t spare = 1; spare <= 3; spare += 2) {
+    test_rt rt = test_rt_new();
+    pl_thread* t = rt.t;
+    pl_gc_reserve(t, PL_NAT_CELLS(1 + spare) + PL_NAT_CELLS(1));
+    pl_cell* start = t->heap->free;
+    uint64_t* limbs;
+    pl_val v = pl_mk_nat_limbs(t, 1 + spare, &limbs);
+    limbs[0] = UINT64_C(1) << 63;
+    memset(limbs + 1, 0, spare * sizeof(*limbs));
+    pl_val next = pl_mk_nat_u64(t, UINT64_MAX);
+    pl_cell* end = t->heap->free;
+    ASSERT_EQ(pl_nat_trim(t, v), v);
+    ASSERT(t->heap->free == end);
+    ASSERT_EQ(pl_hdr_cells(start[0]), PL_NAT_CELLS(1));
+    ASSERT_EQ(pl_nat_limbs(start), 1);
+    pl_cell* pad = start + pl_hdr_cells(start[0]);
+    ASSERT_EQ(pl_hdr_kind(pad[0]), PL_K_PAD);
+    ASSERT_EQ(pl_hdr_cells(pad[0]), spare);
+    ASSERT_EQ((uintptr_t)(pad + pl_hdr_cells(pad[0])), pl_addr(next));
+    ASSERT_EQ(pl_nat_u64_clamp(next), UINT64_MAX);
+
+    pl_vpush(t, v);
+    pl_vpush(t, next);
+    pl_vpush(t, v); /* aliases must still forward correctly */
+    pl_gc_collect_now(t);
+    ASSERT_EQ(pl_gc_live_cells(rt.heap), 2 * PL_NAT_CELLS(1));
+    ASSERT_EQ(pl_nat_u64_clamp(t->vstack[0]), UINT64_C(1) << 63);
+    ASSERT_EQ(pl_nat_u64_clamp(t->vstack[1]), UINT64_MAX);
+    ASSERT_EQ(t->vstack[0], t->vstack[2]);
+    test_rt_free(&rt);
+  }
+}
+
+TEST(value, nat_trim_direct_pads_whole_older_allocation) {
+  const uint64_t values[] = {0, 42};
+  for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+    test_rt rt = test_rt_new();
+    pl_thread* t = rt.t;
+    pl_gc_reserve(t, PL_NAT_CELLS(3) + PL_NAT_CELLS(1));
+    pl_cell* start = t->heap->free;
+    uint64_t* limbs;
+    pl_val v = pl_mk_nat_limbs(t, 3, &limbs);
+    limbs[0] = values[i];
+    limbs[1] = limbs[2] = 0;
+    pl_val next = pl_mk_nat_u64(t, UINT64_MAX);
+    pl_cell* end = t->heap->free;
+    ASSERT_EQ(pl_nat_trim(t, v), values[i]);
+    ASSERT(t->heap->free == end);
+    ASSERT_EQ(pl_hdr_kind(start[0]), PL_K_PAD);
+    ASSERT_EQ(pl_hdr_cells(start[0]), PL_NAT_CELLS(3));
+    ASSERT_EQ((uintptr_t)(start + pl_hdr_cells(start[0])), pl_addr(next));
+    pl_vpush(t, next);
+    pl_gc_collect_now(t);
+    ASSERT_EQ(pl_gc_live_cells(rt.heap), PL_NAT_CELLS(1));
+    ASSERT_EQ(pl_nat_u64_clamp(t->vstack[0]), UINT64_MAX);
+    test_rt_free(&rt);
+  }
 }
 
 TEST(value, app_need_cache) {
@@ -148,13 +250,38 @@ TEST(nat, divmod_bignum) {
   pl_val big = pl_mk_nat_limbs(t, 2, &limbs);
   limbs[0] = 5;
   limbs[1] = 1;
-  t->vstack[a] = pl_nat_trim(big);
+  t->vstack[a] = pl_nat_trim(t, big);
   pl_val q = pl_nat_div(t, &t->vstack[a], &t->vstack[a + 1]);
   pl_vpush(t, q);
   pl_val m = pl_nat_mod(t, &t->vstack[a], &t->vstack[a + 1]);
   /* 2^64+5 = 18446744073709551621 = 3*6148914691236517207 + 0 */
   ASSERT_EQ(pl_nat_u64_clamp(t->vstack[a + 2]), UINT64_C(6148914691236517207));
   ASSERT_EQ(m, 0);
+  test_rt_free(&rt);
+}
+
+TEST(nat, divmod_trims_quotient_before_remainder) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  pl_gc_reserve(t, PL_NAT_CELLS(3));
+  uint64_t* limbs;
+  pl_val big = pl_mk_nat_limbs(t, 3, &limbs);
+  limbs[0] = limbs[1] = 0;
+  limbs[2] = 1; /* 2^128 / 2 = 2^127, remainder zero */
+  pl_vpush(t, pl_nat_trim(t, big));
+  pl_vpush(t, 2);
+  pl_val q = pl_nat_div(t, &t->vstack[0], &t->vstack[1]);
+  pl_vpush(t, q);
+  ASSERT_EQ(pl_hdr_cells(pl_ptr(q)[0]), PL_NAT_CELLS(2));
+  ASSERT_EQ(pl_nat_limb_at(q, 0), 0);
+  ASSERT_EQ(pl_nat_limb_at(q, 1), UINT64_C(1) << 63);
+  pl_cell* pad = pl_ptr(q) + PL_NAT_CELLS(2);
+  ASSERT_EQ(pl_hdr_kind(pad[0]), PL_K_PAD);
+  ASSERT_EQ(pl_hdr_cells(pad[0]), 1);
+  ASSERT_EQ(pl_nat_mod(t, &t->vstack[0], &t->vstack[1]), 0);
+  pl_gc_collect_now(t);
+  ASSERT_EQ(pl_gc_live_cells(rt.heap), PL_NAT_CELLS(3) + PL_NAT_CELLS(2));
+  ASSERT_EQ(pl_nat_limb_at(t->vstack[2], 1), UINT64_C(1) << 63);
   test_rt_free(&rt);
 }
 
@@ -201,7 +328,7 @@ TEST(nat, load_var_big_subject) {
   pl_val big = pl_mk_nat_limbs(t, 2, &limbs);
   limbs[0] = UINT64_C(0x1122334455667788);
   limbs[1] = UINT64_C(0x99AABBCCDDEEFF00);
-  t->vstack[a + 2] = pl_nat_trim(big);
+  t->vstack[a + 2] = pl_nat_trim(t, big);
 
   /* unaligned read across the limb boundary: bytes 7..8 = {0x11, 0x00} */
   t->vstack[a] = 7;
@@ -530,7 +657,7 @@ TEST(value, show_big_nat_decimal_owns_its_digits) {
   pl_val v = pl_mk_nat_limbs(t, 2, &limbs);
   limbs[0] = 0;
   limbs[1] = 1; /* 2^64 */
-  v = pl_nat_trim(v);
+  v = pl_nat_trim(t, v);
 
   char* s = pl_show(ax_allocator_system(), v, NULL);
   ASSERT_STR_EQ(s, "18446744073709551616");

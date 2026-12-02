@@ -3,6 +3,7 @@
   stdenv,
   src,
   sljit,
+  mesaBridge,
   gnumake,
   curl,
   gmp,
@@ -10,6 +11,9 @@
   openssl,
   libsodium,
   libblake3,
+  secp256k1,
+  python3,
+  criterion,
   compiler,
   cc,
   extraNativeBuildInputs ? [],
@@ -23,10 +27,13 @@
 stdenv.mkDerivation {
   inherit pname src;
   version = "0.1.0";
+  # Inherited by overridden install/coverage phases and recursive Make calls.
+  MESA_LIB = "${mesaBridge}/lib/libenki_mesa.a";
 
   nativeBuildInputs =
     [
       gnumake
+      python3
     ]
     ++ extraNativeBuildInputs;
 
@@ -37,6 +44,8 @@ stdenv.mkDerivation {
     openssl
     libsodium
     libblake3
+    secp256k1
+    criterion
   ];
 
   dontConfigure = true;

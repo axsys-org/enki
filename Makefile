@@ -131,11 +131,18 @@ endif
 
 APP_DIR := pkg/enki/app
 APP_SRCS := $(wildcard $(APP_DIR)/*.c)
-APP_BINS := $(patsubst $(APP_DIR)/%.c,$(BUILD_DIR)/bin/%,$(APP_SRCS))
+APP_BINS := $(patsubst $(APP_DIR)/%.c,$(BUILD_DIR)/bin/%,$(APP_SRCS)) $(BUILD_DIR)/bin/enki
+
+ifeq ($(UNAME_S),Darwin)
+BUNDLE_PLACEHOLDER := $(BUILD_DIR)/payload-placeholder
+BUNDLE_DEPS := $(BUNDLE_PLACEHOLDER) pkg/enki/check-layout.sh
+BUNDLE_LDFLAGS := -Wl,-sectcreate,__ENKI,__payload,$(BUNDLE_PLACEHOLDER) -Wl,-segprot,__ENKI,r,r
+BUNDLE_CHECK = /bin/sh pkg/enki/check-layout.sh $@
+endif
 
 CPPFLAGS_ALL := $(BASE_CPPFLAGS) $(CPPFLAGS)
 CFLAGS_ALL := $(BASE_CFLAGS) $(WARN_CFLAGS) $(BUILD_CFLAGS_$(BUILD_TYPE)) $(CFLAGS)
-LDFLAGS_ALL := $(BUILD_LDFLAGS_$(BUILD_TYPE)) $(LDFLAGS) -pthread $(HOST_LDFLAGS) -lgmp -llmdb -lcrypto -lcurl -lsodium -lblake3
+LDFLAGS_ALL := $(BUILD_LDFLAGS_$(BUILD_TYPE)) $(LDFLAGS) -pthread $(HOST_LDFLAGS) -lgmp -llmdb -lcrypto -lcurl -lsodium -lblake3 -lsecp256k1
 
 ifeq ($(PROFILE),tracy)
 CPPFLAGS_ALL += -I/opt/homebrew/opt/tracy/include/tracy
@@ -147,6 +154,22 @@ endif
 # (notably main) with the same names but different control flow. Keep PGO in
 # the runtime libraries without applying application profiles to test drivers.
 TEST_CFLAGS_ALL = $(filter-out -fprofile-instr-use=%,$(CFLAGS_ALL))
+# The pinned Rust bridge is part of the default runtime. MESA=0 retains the
+# opcode table but reports an unavailable error, for C-only tooling builds.
+MESA ?= 1
+CARGO ?= cargo
+MESA_TARGET_DIR ?= $(abspath build/mesa)
+MESA_LIB ?= $(MESA_TARGET_DIR)/release/libenki_mesa.a
+ifeq ($(MESA),1)
+CPPFLAGS_ALL += -DPL_MESA
+LDFLAGS_ALL += $(MESA_LIB) -ldl -lm
+ifeq ($(UNAME_S),Darwin)
+LDFLAGS_ALL += -liconv
+else ifeq ($(UNAME_S),Linux)
+LDFLAGS_ALL += -lrt -lutil
+endif
+endif
+
 TEST_LDFLAGS_ALL = $(filter-out -fprofile-instr-use=%,$(LDFLAGS_ALL))
 
 AXSYS_SRCS := $(wildcard pkg/axsys/src/*.c)
@@ -206,6 +229,9 @@ LIB_AXSYS := $(BUILD_DIR)/lib/libaxsys.a
 LIB_PLAN := $(BUILD_DIR)/lib/libplan.a
 LIB_ENKI := $(BUILD_DIR)/lib/libenki.a
 LIBS := $(LIB_AXSYS) $(LIB_PLAN) $(LIB_ENKI)
+ifeq ($(MESA),1)
+LIBS += $(MESA_LIB)
+endif
 
 ifeq ($(BUILD_TYPE),tsan)
 ACTIVE_UNIT_BINS := $(UNIT_BINS) $(TSAN_UNIT_BINS)
@@ -252,7 +278,7 @@ LCOV_IGNORE_ERRORS ?= --ignore-errors inconsistent,inconsistent,mismatch,mismatc
 LCOV_NORMALIZE_AWK = function emit(tag, count, i) { printf "%s%s", tag, field[1]; for (i = 2; i <= count; i++) printf ",%s", field[i]; printf "\n" } /^SF:/ { prefix = "SF:" source_root "/"; if (index($$0, prefix) == 1) print "SF:" substr($$0, length(prefix) + 1); else print; next } /^DA:/ { count = split(substr($$0, 4), field, ","); field[2] = field[2] == "0" ? "0" : "1"; emit("DA:", count); next } /^FNA:/ { count = split(substr($$0, 5), field, ","); field[2] = field[2] == "0" ? "0" : "1"; emit("FNA:", count); next } /^BRDA:/ { count = split(substr($$0, 6), field, ","); if (field[4] != "-") field[4] = field[4] == "0" ? "0" : "1"; emit("BRDA:", count); next } { print }
 LCOV_NORMALIZE_HTML_AWK = function replace(line, position) { while ((position = index(line, source_root)) != 0) line = substr(line, 1, position - 1) "." substr(line, position + length(source_root)); return line } { print replace($$0) }
 
-.PHONY: all lib bin install print-build-dir test test-binaries test-unit test-property fuzz fuzz-bin perf-binaries pgo \
+.PHONY: all lib bin install print-build-dir test test-binaries test-unit test-property test-plangrm check-plangrm-generated fuzz fuzz-bin perf-binaries pgo \
 	pgo-profile coverage tidy check-layering format format-check compile-commands nix-ci linux-check \
 	linux-shell clean distclean
 
@@ -266,7 +292,7 @@ nix-ci:
 
 linux-check:
 	@$(DOCKER) volume create $(LINUX_NIX_VOLUME) >/dev/null
-	$(DOCKER) run --rm --platform $(LINUX_PLATFORM) \
+	git ls-files --cached -z | $(DOCKER) run --rm --interactive --platform $(LINUX_PLATFORM) \
 		--volume $(LINUX_NIX_VOLUME):/nix \
 		--volume $(CURDIR):/source:ro \
 		--env 'NIX_CONFIG=filter-syscalls = false' \
@@ -285,6 +311,17 @@ linux-shell:
 		nix --extra-experimental-features 'nix-command flakes' develop path:/src
 
 bin: $(APP_BINS)
+
+ifeq ($(UNAME_S),Darwin)
+$(BUNDLE_PLACEHOLDER):
+	@mkdir -p $(dir $@)
+	printf 'ENKI-NO\n' > $@
+endif
+
+$(BUILD_DIR)/bin/enki $(BUILD_DIR)/bin/wisp: $(APP_DIR)/wisp.c $(LIBS) $(BUNDLE_DEPS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS_ALL) $(ENKI_INC) $(CFLAGS_ALL) $< $(LIB_ENKI) $(LIB_PLAN) $(LIB_AXSYS) $(LDFLAGS_ALL) $(BUNDLE_LDFLAGS) -o $@
+	$(BUNDLE_CHECK)
 
 $(BUILD_DIR)/bin/%: $(APP_DIR)/%.c $(LIBS)
 	@mkdir -p $(dir $@)
@@ -318,6 +355,22 @@ $(BUILD_DIR)/pkg/plan/%.o: pkg/plan/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS_ALL) $(PLAN_INC) -Ipkg/plan/src $(CFLAGS_ALL) -c $< -o $@
 
+PLANGRM_PASS_INPUTS := tools/plangrm/generate.py tools/plangrm/bst.rvr tools/plangrm/plangrm.rvr
+$(BUILD_DIR)/generated/plangrm_passes.inc: $(PLANGRM_PASS_INPUTS)
+	python3 $< --output $@
+
+# Hash source inputs rather than build paths for a stable compiler identity.
+PLANGRM_VERSION_INPUTS := pkg/plan/src/plangrm_native.c $(PLANGRM_PASS_INPUTS) \
+	pkg/plan/src/nat.c pkg/plan/include/plan/plangrm.h pkg/plan/include/plan/bytecode.h \
+	pkg/plan/include/plan/value.h pkg/plan/include/plan/build.h
+$(BUILD_DIR)/generated/plangrm_version.h: tools/plangrm/version.py $(PLANGRM_VERSION_INPUTS)
+	python3 $< $@ $(PLANGRM_VERSION_INPUTS)
+
+$(BUILD_DIR)/pkg/plan/src/plangrm_native.o: pkg/plan/src/plangrm_native.c \
+	$(BUILD_DIR)/generated/plangrm_passes.inc $(BUILD_DIR)/generated/plangrm_version.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS_ALL) $(PLAN_INC) -Ipkg/plan/src -I$(BUILD_DIR)/generated $(CFLAGS_ALL) -c $< -o $@
+
 $(BUILD_DIR)/pkg/enki/%.o: pkg/enki/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS_ALL) $(ENKI_INC) $(CFLAGS_ALL) -c $< -o $@
@@ -330,6 +383,12 @@ $(BUILD_DIR)/tests/unit/%: tests/unit/%.c tests/support/test.h \
 		tests/support/greatest.h $(LIBS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS_ALL) $(ENKI_INC) $(TEST_CFLAGS_ALL) $< $(LIB_ENKI) $(LIB_PLAN) $(LIB_AXSYS) $(TEST_LDFLAGS_ALL) -o $@
+
+# Deterministically pause the adopted-root deadlock handoff in actor tests.
+# GNU ld wrapping affects only this test executable, not runtime libraries.
+ifeq ($(UNAME_S),Linux)
+$(BUILD_DIR)/tests/unit/test_enki_actor: TEST_LDFLAGS_ALL += -Wl,--wrap=pl_store_mutator_enter
+endif
 
 $(BUILD_DIR)/tests/property/%: tests/property/%.c $(LIBS) $(THEFT_OBJS)
 	@mkdir -p $(dir $@)
@@ -354,6 +413,9 @@ install: lib bin
 	install -m 0644 $(LIB_AXSYS) $(PREFIX)/lib/libaxsys.a
 	install -m 0644 $(LIB_PLAN) $(PREFIX)/lib/libplan.a
 	install -m 0644 $(LIB_ENKI) $(PREFIX)/lib/libenki.a
+ifeq ($(MESA),1)
+	install -m 0644 $(MESA_LIB) $(PREFIX)/lib/libenki_mesa.a
+endif
 	install -m 0644 pkg/axsys/include/axsys/*.h $(PREFIX)/include/axsys/
 	install -m 0644 pkg/plan/include/plan/*.h $(PREFIX)/include/plan/
 	install -m 0644 pkg/enki/include/enki/*.h $(PREFIX)/include/enki/
@@ -362,7 +424,30 @@ install: lib bin
 
 test-binaries: $(ACTIVE_UNIT_BINS) $(PROPERTY_BINS)
 
-test: check-layering test-unit test-property
+test: check-layering test-unit test-property test-bundle test-bundle-criterion
+
+.PHONY: test-bundle test-bundle-suite
+test-bundle-suite: test-bundle test-bundle-criterion $(BUILD_DIR)/tests/unit/test_enki_bundle $(BUILD_DIR)/tests/property/test_bundle_properties
+	$(BUILD_DIR)/tests/unit/test_enki_bundle
+	$(BUILD_DIR)/tests/property/test_bundle_properties
+
+.PHONY: test-bundle-criterion
+ifeq ($(BUILD_TYPE),tsan)
+# Criterion/BoxFort reserves an inheritable arena that collides with TSan's
+# shadow mapping. The identical test source runs in the native harness here.
+test-bundle-criterion:
+	@echo "TSan: bundle cases run in the native harness (Criterion arena conflicts with TSan)"
+else
+test-bundle-criterion: $(BUILD_DIR)/tests/criterion/test_enki_bundle
+	$(BUILD_DIR)/tests/criterion/test_enki_bundle
+endif
+
+$(BUILD_DIR)/tests/criterion/test_enki_bundle: tests/unit/test_enki_bundle.c tests/support/test_bundle.h $(LIBS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS_ALL) $(ENKI_INC) $(TEST_CFLAGS_ALL) -DENKI_BUNDLE_CRITERION $< $(LIB_ENKI) $(LIB_PLAN) $(LIB_AXSYS) $(TEST_LDFLAGS_ALL) -lcriterion -o $@
+
+test-bundle: $(APP_BINS)
+	python3 tests/integration/bundle.py $(BUILD_DIR)/bin
 
 test-unit: $(ACTIVE_UNIT_BINS) $(APP_BINS)
 	@set -eu; for test_bin in $(ACTIVE_UNIT_BINS); do \
@@ -371,6 +456,15 @@ test-unit: $(ACTIVE_UNIT_BINS) $(APP_BINS)
 
 test-property: $(PROPERTY_BINS)
 	@set -eu; for test_bin in $(PROPERTY_BINS); do "$$test_bin"; done
+
+check-plangrm-generated: $(BUILD_DIR)/generated/plangrm_passes.inc
+	python3 tools/plangrm/generate.py --output $< --check
+	python3 -B -m unittest discover -s tools/plangrm -p 'test_*.py'
+
+# Full reference corpus, workload kernels, and frozen-law execution; opt-in
+# because booting and running the reference P6 compiler takes appreciable time.
+test-plangrm: check-plangrm-generated $(BUILD_DIR)/bin/wisp $(BUILD_DIR)/tests/unit/test_plan_plangrm
+	python3 tests/integration/plangrm.py $(BUILD_DIR)/bin/wisp $(BUILD_DIR)/tests/unit/test_plan_plangrm
 
 # Layering check (R1-R3): grep #include lines against the dependency
 # matrix.  axsys must not include plan/ or enki/; plan must not include
@@ -449,3 +543,11 @@ distclean:
 # without these includes a header edit leaves stale test and app binaries.
 -include $(UNIT_BINS:=.d) $(TSAN_UNIT_BINS:=.d) $(PROPERTY_BINS:=.d)
 -include $(APP_BINS:=.d) $(PERF_BINS:=.d) $(FUZZ_BINS:=.d)
+
+MESA_SOURCES := $(wildcard pkg/mesa/src/*.rs pkg/mesa/Cargo.*)
+$(MESA_TARGET_DIR)/release/libenki_mesa.a: $(MESA_SOURCES)
+	CC="$(CC)" CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$(CC)" CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$(CC)" $(CARGO) build --manifest-path pkg/mesa/Cargo.toml --locked --release --target-dir $(MESA_TARGET_DIR)
+
+.PHONY: test-mesa
+test-mesa:
+	CC="$(CC)" CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$(CC)" CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$(CC)" $(CARGO) test --manifest-path pkg/mesa/Cargo.toml --locked --target-dir $(MESA_TARGET_DIR)

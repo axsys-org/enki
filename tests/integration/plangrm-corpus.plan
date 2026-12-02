@@ -1,0 +1,12 @@
+@reaver
+
+;; Persist [law, reference bytecode] pairs in an isolated native store. Saving
+;; normalizes the whole graph; the C differential never evaluates its inputs.
+(define (main args)
+  (define @[cache uniq glo mod expr]
+    (reval EMPTY-CACHE 0 INITIAL-UNIQUE EMPTY-ENVIRONMENT
+      (0 "#bind" "pgd" (0 "#module" "plangrm-corpus"))))
+  (define @[cache2 uniq2 glo2 fixture expr2]
+    (reval cache 0 uniq glo
+      (0 "#in" "pgd" "fixture")))
+  (Save (Pin (fixture 0))))

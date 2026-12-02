@@ -25,7 +25,10 @@
 #include "axsys/util.h"
 #include "internal.h"
 #include "plan/build.h"
+#include "plan/nat.h"
+#include "plan/plangrm.h"
 #include "store_internal.h"
+#include "gc2_internal.h"
 
 /* Default reserved (overcommitted) size of the store region. */
 #ifndef PL_STORE_REGION_BYTES
@@ -341,8 +344,34 @@ static uint64_t plgc_min_ns(void) {
   return v;
 }
 
+/* What the code tier cost this process (PL_CODE_STATS, written at each
+ * Save): laws compiled and the time that took, and laws whose code came from
+ * this snapshot's cache or the machine's. */
+static _Atomic uint64_t code_compiled, code_compile_ns, code_from_snap,
+    code_from_machine;
+/* Decoding a law's code can demand a callee's: only the outermost compile
+ * on a thread is timed, so the total is not counted twice. */
+static _Thread_local int code_compile_depth;
+static bool pl_code_stats_on(void) {
+  static int on = -1;
+  if (on < 0)
+    on = getenv("PL_CODE_STATS") != NULL;
+  return on;
+}
+static void pl_code_stats_report(void) {
+  if (pl_code_stats_on())
+    fprintf(stderr,
+            "code tier: compiled %" PRIu64 " laws in %" PRIu64
+            " ms; served %" PRIu64 " from the snapshot, %" PRIu64
+            " from the machine cache\n",
+            atomic_load(&code_compiled),
+            atomic_load(&code_compile_ns) / 1000000u,
+            atomic_load(&code_from_snap), atomic_load(&code_from_machine));
+}
+
 /* Derived cache persistence is best-effort, but may only sync at Save. */
 void pl_store_cache_checkpoint(void) {
+  pl_code_stats_report();
   pthread_mutex_lock(&plgc_mu);
   /* A lock that stays busy defers the flush; the rows stay staged. */
   if (ax_hmlen(plgc_staged) != 0 && plgc_open(true) && plgc_lock(LOCK_EX)) {
@@ -533,24 +562,31 @@ void pl_store_save_unlock(pl_store* s) {
 
 /* ── Region allocation ─────────────────────────────────────────────────── */
 
-pl_cell* pl_store_alloc(pl_store* s, size_t cells) {
+pl_cell* pl_store_try_alloc(pl_store* s, size_t cells) {
   pl_store_lock(s);
-  void* p = ax_arena_alloc_aligned(s->region, cells * sizeof(pl_cell), 8);
-  ax_assume(p != NULL, "store region exhausted");
+  pl_cell* p = pl_gc2_alloc(s, cells);
   pl_store_unlock(s);
   return p;
 }
 
+pl_cell* pl_store_alloc(pl_store* s, size_t cells) {
+  pl_cell* p = pl_store_try_alloc(s, cells);
+  ax_assume(p != NULL, "gc2 exhausted (request collection at a safe boundary)");
+  return p;
+}
+
+/* Opaque rollback tokens, not byte offsets. Callers retain mu across the
+ * transaction, so rollback cannot invalidate another builder's allocations. */
 size_t pl_store_mark(pl_store* s) {
   pl_store_lock(s);
-  size_t mark = s->region->off_o;
+  size_t mark = pl_gc2_checkpoint(s);
   pl_store_unlock(s);
   return mark;
 }
 
 void pl_store_release(pl_store* s, size_t mark) {
   pl_store_lock(s);
-  s->region->off_o = mark;
+  pl_gc2_rollback(s, mark);
   pl_store_unlock(s);
 }
 
@@ -876,10 +912,15 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
     pl_store_register_canonical(s, pin);
   }
   pl_store_lock(s);
-  if (!s->compiler_f || s->compiler_t == NULL) {
+  if (!s->compiler_f) {
     pl_store_unlock(s);
     pl_store_save_unlock(s);
     return;
+  }
+  /* The default native compiler needs no machine until the first demand. */
+  if (s->compiler_t == NULL) {
+    s->compiler_h = pl_heap_new(((size_t)1 << 22), s);
+    s->compiler_t = pl_thread_new(s->compiler_h);
   }
   pl_hash key;
   memcpy(key.b, hash, sizeof(key.b));
@@ -899,6 +940,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
     return;
   }
   pl_thread* t = s->compiler_t;
+  bool native = s->compiler_native;
   uint8_t compiler_hash[32];
   memcpy(compiler_hash, s->compiler, 32);
   /* save_mu serializes this single PLAN machine and prevents replacement.
@@ -919,7 +961,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
   bool codecache = s->be.get != NULL && s->be.put != NULL;
   if (codecache) {
     uint8_t pre[68];
-    memcpy(pre, "plgc", 4);
+    memcpy(pre, native ? "plgn" : "plgc", 4);
     memcpy(pre + 4, compiler_hash, 32);
     memcpy(pre + 36, hash, 32);
     ax_sha256(pre, sizeof(pre), codecache_key);
@@ -962,6 +1004,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
             /* an undecodable cached row (unknown-op wrapper) also
              * counts: the compile would reproduce it exactly */
             served = true;
+            atomic_fetch_add(&code_from_snap, 1);
             /* migrate snap-local entries machine-wide so older snaps'
              * work survives their deletion */
             if (s->format == PL_STORE_FORMAT_NATIVE_V1)
@@ -1040,6 +1083,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
             pl_store_unlock(s);
           }
           served = true;
+          atomic_fetch_add(&code_from_machine, 1);
         }
       }
       free(gb);
@@ -1049,22 +1093,50 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
       }
     }
   }
-  /* the compiler is installed PLAN code: a compile failure must not
-   * take the runtime down — the law just stays interpreted */
+  /* Failures in loading, compilation, or normalization leave the law
+   * interpreted. PLAN compilers can also raise during evaluation. */
   pl_catch c;
   pl_catch_init(t, &c);
   if (pl_setjmp(c.jb) != 0) {
     pl_catch_unwind(t, &c);
     fprintf(stderr, "bytecode compile raised: %s\n",
             t->exn_msg != NULL ? t->exn_msg : "PLAN exn");
+    code_compile_depth--;
     pl_store_save_unlock(s);
     return;
   }
   struct timespec compile_t0;
   clock_gettime(CLOCK_MONOTONIC, &compile_t0);
-  pl_val compiler = pl_store_load(t, compiler_hash);
+  code_compile_depth++;
+  pl_val compiler = native ? 0 : pl_store_load(t, compiler_hash);
   pl_val fun = pl_store_load(t, hash);
-  pl_val res = pl_apply(t, compiler, fun);
+  /* the law's name, for PL_CODE_STATS to say which laws the tier is slow on */
+  char law_name[48] = {0};
+  if (pl_code_stats_on()) {
+    pl_cell* fp = pl_as(PL_TAG_PIN, fun);
+    pl_val body = fp != NULL ? pl_pin_body(fp) : 0;
+    pl_val name = !pl_is_nat63(body) && pl_tag(body) == PL_TAG_LAW
+                      ? pl_law_name(pl_ptr(body))
+                      : 0;
+    size_t n = pl_is_nat(name) ? pl_nat_byte_len(name) : 0;
+    for (size_t i = 0; i < n && i + 1 < sizeof(law_name); i++) {
+      uint8_t b = pl_nat_byte_at(name, i);
+      law_name[i] = b >= 0x20 && b <= 0x7e ? (char)b : '?';
+    }
+  }
+  pl_val res;
+  if (native) {
+    pl_plangrm_status status = pl_plangrm_compile_p6(t, fun, &res);
+    if (status != PL_PLANGRM_OK) {
+      /* Resource limits or unsupported inputs leave this law interpreted. */
+      pl_catch_pop(t, &c);
+      code_compile_depth--;
+      pl_store_save_unlock(s);
+      return;
+    }
+  } else {
+    res = pl_apply(t, compiler, fun);
+  }
   /* Decoded OP_PUSH_LIT operands are retained in malloc-owned bytecode after
    * this compiler heap moves or is replaced.  Normalize and cross the explicit
    * store-lifetime boundary before the decoder borrows any pl_val pointers. */
@@ -1100,6 +1172,13 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
   uint64_t compile_ns =
       (uint64_t)(compile_t1.tv_sec - compile_t0.tv_sec) * 1000000000u +
       (uint64_t)(compile_t1.tv_nsec - compile_t0.tv_nsec);
+  atomic_fetch_add(&code_compiled, 1);
+  if (--code_compile_depth == 0) {
+    atomic_fetch_add(&code_compile_ns, compile_ns);
+    if (pl_code_stats_on() && compile_ns >= 500000000u)
+      fprintf(stderr, "code tier: %" PRIu64 " ms on law %s\n",
+              compile_ns / 1000000u, law_name);
+  }
   /* Admission threshold: caching also serializes a row pin, retains
    * staging memory, and adds work to the next Save, so rows that
    * recompile faster than PL_CODECACHE_MIN_MS (default 1 ms) are not
@@ -1167,12 +1246,13 @@ static void pl_store_free_code(pl_store* s) {
   s->codes = NULL;
 }
 
-bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
+static bool pl_store_set_compiler(pl_store* s, const uint8_t hash[32],
+                                  bool native) {
   PL_STORE_PROFILE("store.compiler.install");
   pl_store_save_lock(s);
   pl_store_lock(s);
-  bool enabled = hash[0] ? memcmp(hash, hash + 1, 31) != 0 : true;
-  if (s->compiler_f == enabled &&
+  bool enabled = native || (hash[0] ? memcmp(hash, hash + 1, 31) != 0 : true);
+  if (s->compiler_f == enabled && s->compiler_native == native &&
       memcmp(s->compiler, hash, sizeof(s->compiler)) == 0) {
     pl_store_unlock(s);
     pl_store_save_unlock(s);
@@ -1189,9 +1269,10 @@ bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
     s->compiler_h = NULL;
   }
   __atomic_store_n(&s->compiler_f, enabled, __ATOMIC_RELEASE);
+  s->compiler_native = native;
   memcpy(s->compiler, hash, 32);
   bool install = s->compiler_f;
-  if (install) {
+  if (install && !native) {
     /* 32 MiB semispaces: compiles are short-lived allocations, and the
      * heap grows on demand; 512 MiB here was over half of a boot's RSS. */
     s->compiler_h = pl_heap_new(((size_t)1 << 22), s);
@@ -1203,11 +1284,44 @@ bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
    * (pl_store_code_demand), so an Install costs nothing for laws that never
    * run, and a warm code cache is decoded only for the laws that do. */
   if (install)
-    fprintf(stderr, "store: installing bytecode compiler\r\n");
+    fprintf(stderr, "store: installing %s bytecode compiler\r\n",
+            native ? "native P6" : "PLAN");
   return true;
 }
 
-void* pl_store_code_demand(pl_store* s, pl_val pin) {
+bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]) {
+  return pl_store_set_compiler(s, hash, false);
+}
+
+bool pl_store_use_native_compiler(pl_store* s) {
+  return pl_store_set_compiler(s, pl_plangrm_p6_identity(), true);
+}
+
+bool pl_store_disable_compiler(pl_store* s) {
+  uint8_t disabled[32];
+  memset(disabled, 0xff, sizeof(disabled));
+  return pl_store_set_compiler(s, disabled, false);
+}
+
+/* How many times a law is entered before it is compiled (PL_CODE_WARMUP,
+ * default 1: on its first entry). Compilation can cost more than interpreting
+ * a law that runs only a handful of times. A law below the count runs
+ * interpreted, which is the reference semantics, and its entries are counted
+ * in its code slot. */
+static uintptr_t pl_code_warmup(void) {
+  static _Atomic uintptr_t cached = 0;
+  uintptr_t v = atomic_load_explicit(&cached, memory_order_relaxed);
+  if (v == 0) {
+    const char* e = getenv("PL_CODE_WARMUP");
+    unsigned long n = e != NULL && e[0] != '\0' ? strtoul(e, NULL, 10) : 1;
+    uintptr_t most = (uintptr_t)PL_CODE_WARM_MAX - (uintptr_t)PL_CODE_PENDING;
+    v = n < 1 ? 1 : n > most ? most : (uintptr_t)n;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+  }
+  return v;
+}
+
+static void* pl_store_code_demand_as(pl_store* s, pl_val pin, bool entered) {
   if (s == NULL)
     return NULL;
   pl_cell* p = pl_pin_resolved(pl_ptr(pin));
@@ -1215,20 +1329,41 @@ void* pl_store_code_demand(pl_store* s, pl_val pin) {
     return NULL; /* unsaved: nothing to compile under */
   if (!__atomic_load_n(&s->compiler_f, __ATOMIC_ACQUIRE))
     return NULL;
+  pl_cell* slot = pl_pin_code_slot(p);
+  uintptr_t warmup = pl_code_warmup();
+  pl_cell seen = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if ((uintptr_t)seen > (uintptr_t)PL_CODE_WARM_MAX)
+      return (void*)(uintptr_t)seen; /* attached */
+    if (seen == (pl_cell)(uintptr_t)PL_CODE_NONE ||
+        seen == (pl_cell)(uintptr_t)PL_CODE_PENDING)
+      return NULL; /* known uncompilable, or pending on another thread */
+    uintptr_t entries =
+        seen == 0 ? 0 : (uintptr_t)seen - (uintptr_t)PL_CODE_PENDING;
+    if (entered) {
+      /* this entry counts; below the warm-up the law stays interpreted */
+      if (entries + 1 < warmup) {
+        if (__atomic_compare_exchange_n(
+                slot, &seen,
+                (pl_cell)((uintptr_t)PL_CODE_PENDING + entries + 1), false,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+          return NULL;
+        continue;
+      }
+    } else if (warmup > 1 && entries == 0) {
+      /* asked on behalf of a caller being compiled: a callee that has never
+       * run is not compiled for it */
+      return NULL;
+    }
+    if (__atomic_compare_exchange_n(slot, &seen,
+                                    (pl_cell)(uintptr_t)PL_CODE_PENDING, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      break;
+  }
   /* Native dependencies are traversed directly without a load/register
-   * sweep. Register this law only when execution first demands its code. */
+   * sweep. Register this law only when execution demands its code. */
   if (s->format == PL_STORE_FORMAT_NATIVE_V1)
     pl_store_register_canonical(s, pl_make(PL_TAG_PIN, p));
-  pl_cell* slot = pl_pin_code_slot(p);
-  pl_cell expect = 0;
-  if (!__atomic_compare_exchange_n(slot, &expect,
-                                   (pl_cell)(uintptr_t)PL_CODE_PENDING, false,
-                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    /* attached, pending on another thread, or known uncompilable */
-    return (uintptr_t)expect > (uintptr_t)PL_CODE_PENDING
-               ? (void*)(uintptr_t)expect
-               : NULL;
-  }
   pl_store_put_code(s, pl_pin_hash_bytes(p));
   pl_cell after = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
   if (after == (pl_cell)(uintptr_t)PL_CODE_PENDING) {
@@ -1239,8 +1374,17 @@ void* pl_store_code_demand(pl_store* s, pl_val pin) {
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     return NULL;
   }
-  return (uintptr_t)after > (uintptr_t)PL_CODE_PENDING ? (void*)(uintptr_t)after
-                                                       : NULL;
+  return (uintptr_t)after > (uintptr_t)PL_CODE_WARM_MAX
+             ? (void*)(uintptr_t)after
+             : NULL;
+}
+
+void* pl_store_code_demand(pl_store* s, pl_val pin) {
+  return pl_store_code_demand_as(s, pin, true);
+}
+
+void* pl_store_code_demand_callee(pl_store* s, pl_val pin) {
+  return pl_store_code_demand_as(s, pin, false);
 }
 
 /* ── Store-resident value construction (no GC interaction) ─────────────── */
@@ -1290,8 +1434,8 @@ void pl_store_register_canonical(pl_store* s, pl_val pin) {
   pl_store_unlock(s);
 }
 
-pl_val pl_store_mk_pin(pl_store* s, const uint8_t* hash, pl_val body,
-                       uint32_t npins, const pl_val* subpins) {
+pl_val pl_store_try_mk_pin(pl_store* s, const uint8_t* hash, pl_val body,
+                           uint32_t npins, const pl_val* subpins) {
   if (s->format == PL_STORE_FORMAT_NATIVE_V1) {
     pl_val pin = 0;
     char err[192];
@@ -1310,7 +1454,9 @@ pl_val pl_store_mk_pin(pl_store* s, const uint8_t* hash, pl_val body,
             "canonical PIN exceeds the direct PIN-table limit");
   ax_assume(pl_is_nat63(body) || pl_store_owns(s, body),
             "canonical PIN body is not closed");
-  pl_cell* p = pl_store_alloc(s, PL_PIN_CELLS(npins));
+  pl_cell* p = pl_store_try_alloc(s, PL_PIN_CELLS(npins));
+  if (p == NULL)
+    return 0;
   p[0] = pl_hdr_make(PL_K_PIN, PL_F_NORMAL | PL_F_PIN_HASHED, npins,
                      PL_PIN_CELLS(npins));
   memcpy(p + 1, hash, 32);
@@ -1324,6 +1470,13 @@ pl_val pl_store_mk_pin(pl_store* s, const uint8_t* hash, pl_val body,
               "canonical PIN table retained a moving PIN");
   pl_store_register_canonical(s, pin);
   return pin;
+}
+
+pl_val pl_store_mk_pin(pl_store* s, const uint8_t* hash, pl_val body,
+                       uint32_t npins, const pl_val* subpins) {
+  pl_val out = pl_store_try_mk_pin(s, hash, body, npins, subpins);
+  ax_assume(out != 0, "gc2 exhausted constructing canonical PIN");
+  return out;
 }
 
 bool pl_pin_is_hashed(pl_val pin) {
@@ -1399,6 +1552,62 @@ pl_val pl_store_ix1_expr(pl_store* s) {
   return s->ix1_expr;
 }
 
+/* Called with the world stopped and store.mu held. Code generations and
+ * their lock-free law tables retain their existing store lifetime for now.
+ * Their literal graphs must survive even when their original PIN dies. */
+void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
+                       void (*visit_code)(const pl_code*, void*), void* ctx) {
+  visit(&s->ix0_expr, ctx);
+  visit(&s->ix1_expr, ctx);
+  for (ptrdiff_t i = 0; i < ax_arrlen(s->codes); i++)
+    visit_code(s->codes[i], ctx);
+  for (ptrdiff_t i = -1; i < ax_arrlen(s->lawblk_retired); i++) {
+    pl_lawblk_table* tb = i < 0 ? s->lawblk : s->lawblk_retired[i];
+    if (!tb)
+      continue;
+    for (size_t k = 0; k < tb->cap; k++) {
+      if (!tb->slots[k].law)
+        continue;
+      visit(&tb->slots[k].law, ctx);
+      visit_code(tb->slots[k].code, ctx);
+    }
+  }
+  /* Native images are terminals, but their process-local code slots aren't. */
+  for (ptrdiff_t i = 0; i < ax_arrlen(s->pins); i++) {
+    uintptr_t p = pl_addr(s->pins[i]);
+    if (p >= s->native_lo && p < s->native_hi)
+      visit_code(pl_pin_code(pl_ptr(s->pins[i])), ctx);
+  }
+}
+
+void pl_store_gc_weak(pl_store* s) {
+  for (ptrdiff_t i = ax_hmlen(s->intern); i-- > 0;)
+    if (!pl_gc2_live(s, s->intern[i].value)) {
+      pl_hash key = s->intern[i].key;
+      (void)ax_hmdel(s->intern, key);
+    }
+  ptrdiff_t n = 0;
+  for (ptrdiff_t i = 0; i < ax_arrlen(s->pins); i++)
+    if (pl_gc2_live(s, s->pins[i]))
+      s->pins[n++] = s->pins[i];
+  if (s->pins)
+    ax_arrsetlen(s->pins, n);
+  for (ptrdiff_t i = ax_hmlen(s->code_targets); i-- > 0;) {
+    pl_val* vals = s->code_targets[i].value;
+    n = 0;
+    for (ptrdiff_t k = 0; k < ax_arrlen(vals); k++)
+      if (pl_gc2_live(s, vals[k]))
+        vals[n++] = vals[k];
+    if (n) {
+      ax_arrsetlen(vals, n);
+    } else {
+      ax_arrfree(vals);
+      pl_hash key = s->code_targets[i].key;
+      (void)ax_hmdel(s->code_targets, key);
+    }
+  }
+}
+
 /* ── Store lifecycle ───────────────────────────────────────────────────── */
 
 pl_store* pl_store_new(pl_store_backend backend) {
@@ -1413,14 +1622,14 @@ pl_store* pl_store_new(pl_store_backend backend) {
             "save pthread_mutex_init");
   ax_assume(pthread_mutex_init(&s->mu, &attr) == 0, "pthread_mutex_init");
   pthread_mutexattr_destroy(&attr);
-  s->region = ax_arena_create_overcommit(PL_STORE_REGION_BYTES);
-  ax_assume(s->region != NULL, "store region reservation failed");
-  s->lo = (uint8_t*)s->region;
-  s->hi = (uint8_t*)ax_arena_end(s->region);
+  pl_gc2_init(s, PL_STORE_REGION_BYTES);
   ax_assume(((uintptr_t)s->hi & ~PL_ADDR_MASK) == 0,
             "store address exceeds 56 bits");
   s->intern = NULL;
   s->be = backend;
+  s->compiler_f = true;
+  s->compiler_native = true;
+  memcpy(s->compiler, pl_plangrm_p6_identity(), sizeof(s->compiler));
   return s;
 }
 
@@ -1446,7 +1655,7 @@ void pl_store_free(pl_store* s) {
   ax_arrfree(s->loading);
   if (s->be.close != NULL)
     s->be.close(s->be.ctx);
-  ax_arena_destroy(s->region);
+  pl_gc2_destroy(s);
   pthread_mutex_destroy(&s->mu);
   pthread_mutex_destroy(&s->save_mu);
   free(s);

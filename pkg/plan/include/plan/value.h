@@ -37,7 +37,7 @@ typedef uint64_t pl_cell;
 #define PL_TAG_LAW   UINT64_C(0x83)
 #define PL_TAG_PIN   UINT64_C(0x84)
 #define PL_TAG_ENV   UINT64_C(0x85)
-#define PL_TAG_DEFER UINT64_C(0x86) /* THUNK | BLACKHOLE | IND */
+#define PL_TAG_DEFER UINT64_C(0x86) /* THUNK | BLACKHOLE | IND | WORMHOLE */
 
 /* Object kinds (authoritative, stored in the header). */
 typedef enum {
@@ -48,9 +48,11 @@ typedef enum {
   PL_K_THUNK,
   PL_K_ENV,
   PL_K_IND,
-  PL_K_BH,   /* TODO move (BH, IND) to newstyle thunks */
-  PL_K_FWD,  /* forwarding pointer, exists only during collection */
-  PL_K_THKE, /* newstyle thunks, variably sized */
+  PL_K_BH,       /* TODO move (BH, IND) to newstyle thunks */
+  PL_K_FWD,      /* forwarding pointer, exists only during collection */
+  PL_K_THKE,     /* newstyle thunks, variably sized */
+  PL_K_WORMHOLE, /* permanent blackhole with opaque host bytes */
+  PL_K_PAD,      /* unused heap cells; header only, cells >= 1, never a value */
 } pl_kind;
 
 /* executioner types for newstyle thunks */
@@ -197,7 +199,10 @@ static inline uint64_t pl_tag_for_kind(pl_kind k) {
 #define PL_IND_CELLS        2u
 #define PL_THKE_CELLS(n)    (2u + (uint32_t)(n))
 
-/* K_NAT { hdr(meta=used limbs); limb[..] } — mpn limbs, little-endian. */
+/* K_NAT { hdr(meta=used limbs, cells=1+used); limb[..] } — mpn limbs,
+ * little-endian. Builders may temporarily allocate extra limbs until trim.
+ * K_PAD { hdr(cells=skip); unused[..] } — skip includes the header itself,
+ * so a one-cell tail needs only its header. No references may point here. */
 static inline uint32_t pl_nat_limbs(pl_cell* p) {
   return pl_hdr_meta(p[0]);
 }
@@ -296,6 +301,11 @@ static inline pl_val pl_pin_body(pl_cell* p) {
   ((void*)(uintptr_t)1) /* a compile was attempted; nothing to attach */
 #define PL_CODE_PENDING                                                        \
   ((void*)(uintptr_t)2) /* a compile is in progress on some thread */
+/* Values above PL_CODE_PENDING up to PL_CODE_WARM_MAX count the entries of a
+ * law that is still interpreted (pl_store_code_demand): PL_CODE_PENDING + n
+ * after n entries.  No code object lives that low, so anything above
+ * PL_CODE_WARM_MAX is a pl_code*. */
+#define PL_CODE_WARM_MAX ((void*)(uintptr_t)4095)
 
 /* Native PIN cell 6 is an immutable dense ID. Code pointers never enter the
  * image. The side mapping is published before the store can be used and is
@@ -323,7 +333,7 @@ static inline void* pl_pin_code_raw(pl_cell* p) {
 /* Attached code, or NULL (including the sentinel states). */
 static inline void* pl_pin_code(pl_cell* p) {
   void* code = pl_pin_code_raw(p);
-  return (uintptr_t)code > (uintptr_t)PL_CODE_PENDING ? code : NULL;
+  return (uintptr_t)code > (uintptr_t)PL_CODE_WARM_MAX ? code : NULL;
 }
 static inline void pl_pin_set_code(pl_cell* p, void* code) {
   p = pl_pin_resolved(p);
@@ -382,6 +392,25 @@ static inline pl_val pl_resolve(pl_val v) {
          pl_hdr_kind(*pl_ptr(v)) == PL_K_IND)
     v = pl_ind_target(pl_ptr(v));
   return v;
+}
+
+/* WORMHOLE { hdr; byte length; host type identity; bytes[ceil(n/8)] }.
+ * Wrapper and buffer live together in non-moving gc2. Their addresses stay
+ * valid while the value is rooted and its store lives. Bytes and type are
+ * opaque to GC: embedded managed pointers are neither traced nor updated.
+ * No finalizer: ownership of resources named by these bytes stays with host.
+ */
+static inline bool pl_is_wormhole(pl_val v) {
+  return pl_tag(v) == PL_TAG_DEFER && pl_hdr_kind(*pl_ptr(v)) == PL_K_WORMHOLE;
+}
+static inline size_t pl_wormhole_size(pl_val v) {
+  ax_assume(pl_is_wormhole(v), "wormhole size on another kind");
+  return (size_t)pl_ptr(v)[1];
+}
+static inline void* pl_wormhole_data(pl_val v, const void* type) {
+  if (!pl_is_wormhole(v) || pl_ptr(v)[2] != (pl_cell)(uintptr_t)type)
+    return NULL;
+  return pl_ptr(v) + 3;
 }
 
 /* ── Convenience predicates (WHNF inputs) ──────────────────────────────── */

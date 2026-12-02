@@ -637,15 +637,10 @@ static pl_cell* decode_alloc(silo_dec* d, uint64_t cells) {
     silo_error(d->err, d->err_cap, "decoded object cell count overflow");
     return NULL;
   }
-  size_t bytes = (size_t)cells * sizeof(pl_cell);
-  size_t mark = pl_store_mark(d->store);
-  if (mark > d->store->region->cap_s ||
-      bytes > d->store->region->cap_s - mark) {
-    silo_error(d->err, d->err_cap,
-               "decoded object exceeds remaining store-region capacity");
-    return NULL;
-  }
-  return pl_store_alloc(d->store, (size_t)cells);
+  pl_cell* out = pl_store_try_alloc(d->store, (size_t)cells);
+  if (!out)
+    silo_error(d->err, d->err_cap, "decoded object exceeds gc2 capacity");
+  return out;
 }
 
 static bool dread(silo_dec* d, void* bytes, size_t len) {
@@ -678,6 +673,8 @@ static bool decode_header(silo_dec* d) {
     return false;
   if (count > PL_SILO_MAX_PIN_COUNT || count > SIZE_MAX / sizeof(pl_hash))
     return silo_error(d->err, d->err_cap, "Silo pin count exceeds limit");
+  if (count > (d->r->len - d->r->pos) / sizeof(pl_hash))
+    return silo_error(d->err, d->err_cap, "truncated Silo pin table");
   if (d->capture_header) {
     d->scan->pins =
         calloc((size_t)count ? (size_t)count : 1, sizeof(*d->scan->pins));
@@ -1235,6 +1232,8 @@ static bool decode_node(silo_dec* d, uint32_t depth, pl_val* out,
     if (!decode_node(d, depth + 1, &body, &body_info))
       return false;
     info->kind = SILO_NODE_LAW;
+    if (!d->build && d->scan != NULL)
+      d->scan->has_law = true;
     if (d->build) {
       pl_cell* p = decode_alloc(d, PL_LAW_CELLS);
       if (p == NULL)

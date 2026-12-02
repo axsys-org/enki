@@ -4,6 +4,8 @@
 
 #include "axsys/assume.h"
 #include "plan/nat.h"
+#include "store_internal.h"
+#include "gc2_internal.h"
 
 /* gcc -O3's inliner chains the pl_as-returned-NULL fact into
  * pl_arity's APP case and reports an impossible null dereference
@@ -35,20 +37,31 @@ pl_val pl_mk_nat_limbs(pl_thread* t, size_t limbs, uint64_t** out) {
   return pl_make(PL_TAG_NAT, p);
 }
 
-pl_val pl_nat_trim(pl_val v) {
+pl_val pl_nat_trim(pl_thread* t, pl_val v) {
   if (pl_is_nat63(v))
     return v;
-  pl_cell* p = pl_ptr(v);
+  /* Use the canonical address for comparison with the untagged frontier
+   * (pl_ptr preserves the top-byte tag on TBI hosts). */
+  pl_cell* p = (pl_cell*)pl_addr(v);
   ax_assume(pl_hdr_kind(p[0]) == PL_K_NAT, "trim of non-nat");
+  uint32_t allocated = pl_hdr_cells(p[0]);
   uint32_t used = pl_nat_limbs(p);
   uint64_t* limb = pl_nat_limb_ptr(p);
   while (used > 0 && limb[used - 1] == 0)
     used--;
   if (used == 0)
-    return 0;
-  if (used == 1 && limb[0] <= PL_NAT63_MAX)
-    return limb[0];
-  p[0] = pl_hdr_make(PL_K_NAT, PL_F_NORMAL, used, pl_hdr_cells(p[0]));
+    v = 0;
+  else if (used == 1 && limb[0] <= PL_NAT63_MAX)
+    v = limb[0];
+  uint32_t cells = pl_is_nat63(v) ? 0 : PL_NAT_CELLS(used);
+  if (cells != 0)
+    p[0] = pl_hdr_make(PL_K_NAT, PL_F_NORMAL, used, cells);
+  if (cells < allocated) {
+    if (p + allocated == t->heap->free)
+      t->heap->free = p + cells;
+    else
+      p[cells] = pl_hdr_make(PL_K_PAD, 0, 0, allocated - cells);
+  }
   return v;
 }
 
@@ -157,4 +170,35 @@ pl_val pl_nf_field(pl_val v, uint32_t i) {
   default:
     ax_abort("pl_nf_field on tag 0x%llx", (unsigned long long)pl_tag(v));
   }
+}
+
+size_t pl_wormhole_cells(size_t n) {
+  if (n > ((uint64_t)UINT32_MAX - 3) * sizeof(pl_cell))
+    return 0;
+  return 3 + n / sizeof(pl_cell) + (n % sizeof(pl_cell) != 0);
+}
+
+pl_val pl_mk_wormhole(pl_thread* t, const void* type, const void* bytes,
+                      size_t n) {
+  size_t cells = pl_wormhole_cells(n);
+  pl_check(cells != 0 && (n == 0 || bytes != NULL), "invalid wormhole buffer");
+  pl_store* store = pl_heap_store(t->heap);
+  pl_check(store != NULL, "wormholes require a gc2 store");
+  pl_cell* p = pl_store_alloc(store, cells);
+  pl_cache_stat_alloc(t, PL_K_WORMHOLE, cells);
+  p[0] = pl_hdr_make(PL_K_WORMHOLE, 0, 0, (uint32_t)cells);
+  p[1] = n;
+  p[2] = (pl_cell)(uintptr_t)type;
+  if (n != 0) {
+    p[cells - 1] = 0;
+    memcpy(p + 3, bytes, n);
+  }
+  return pl_make(PL_TAG_DEFER, p);
+}
+
+pl_val pl_mk_resource(pl_thread* t, const void* type, const void* bytes,
+                      size_t n, void (*drop)(void*), void* context) {
+  pl_val v = pl_mk_wormhole(t, type, bytes, n);
+  pl_gc2_set_finalizer(pl_heap_store(t->heap), v, drop, context);
+  return v;
 }

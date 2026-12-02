@@ -11,6 +11,9 @@
 #include "plan/heap.h"
 #include "plan/value.h"
 
+/* Set once before starting workers in a bundled Unix tool. */
+void pl_rplan_unix_tool(void);
+
 /*
  * List a folder visible to `t`.  `path` must be a nat path.  The result is
  * zero on failure (and for an empty folder), otherwise
@@ -23,6 +26,11 @@
 pl_val pl_rplan_read_folder(pl_thread* t, pl_val path);
 
 /* Read a binary file as a balanced BAT, zero on failure. Same jail. */
+/* Native adapters share the ReadFile/WriteFile path policy. Caller frees out.
+ */
+bool pl_rplan_resolve_path(pl_thread* t, const char* path, bool writing,
+                           char** out);
+
 pl_val pl_rplan_read_bat(pl_thread* t, pl_val path);
 
 #endif

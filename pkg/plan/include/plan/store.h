@@ -5,10 +5,10 @@
  * Pins and the content-addressed store.
  *
  * Two tiers behind one interface:
- *   - the store region: a non-moving arena holding pinned closures in
+ *   - the store region: a collected, non-moving heap holding pinned closures in
  *     object format, directly traversable by the evaluator.  Store-region
- *     objects reference only store-region objects (the closure
- *     invariant); the collector treats store addresses as terminal.
+ *     objects reference only store-region or native-image objects (the
+ *     closure invariant); GC1 treats store addresses as terminal.
  *   - the persistence backend: content-addressed byte storage keyed by
  *     pin hash. The native backend maps persistent objects directly; Silo,
  *     LMDB and memory backends remain available for regression coverage.
@@ -18,7 +18,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "axsys/arena.h"
 #include "plan/heap.h"
 #include "plan/value.h"
 #include "plan/bytecode.h"
@@ -31,6 +30,7 @@ typedef enum pl_store_format {
   PL_STORE_FORMAT_LEGACY_V1 = 0,
   PL_STORE_FORMAT_SILO_V1 = 1,
   PL_STORE_FORMAT_NATIVE_V1 = 2,
+  PL_STORE_FORMAT_BUNDLE_V1 = 3,
 } pl_store_format;
 
 typedef struct pl_store_backend {
@@ -73,7 +73,8 @@ typedef struct pl_store {
    * this before `mu` on paths that need both locks. */
   pthread_mutex_t save_mu;
   pthread_mutex_t mu;
-  ax_arena* region;
+  struct pl_gc2* gc2;
+  pl_heap* heaps; /* registered gc1 heaps; protected by mu */
   uint8_t* lo;
   uint8_t* hi;
   uintptr_t native_lo, native_hi;
@@ -99,6 +100,7 @@ typedef struct pl_store {
   pl_thread* compiler_t;
   pl_heap* compiler_h;
   bool compiler_f;
+  bool compiler_native;
 } pl_store;
 
 pl_store* pl_store_new(pl_store_backend backend);
@@ -108,6 +110,14 @@ const pl_lawblk* pl_store_lawblk(pl_store* s, pl_val law);
  * this whenever it publishes code; exposed for code attached by hand. */
 void pl_store_register_lawblks(pl_store* s, const pl_code* code);
 pl_store* pl_store_new_mem(void);
+/* A bundle is a canonical Silo row of bars, each containing a canonical
+ * pin stream in dependency order (entry last). Output uses malloc/free.
+ * Import validates the complete closure before publishing a read-only store. */
+bool pl_store_bundle_encode(pl_val entry, uint8_t** bytes, size_t* len,
+                            char* err, size_t err_cap);
+pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
+                              const uint8_t entry_hash[32], pl_val* entry,
+                              char* err, size_t err_cap);
 /* NULL on failure (path must be an existing directory). */
 pl_store* pl_store_new_lmdb(const char* path, size_t map_size);
 /* Canonical Silo streams in pins.pack. Ice stages index entries locally;
@@ -129,7 +139,60 @@ bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
                         size_t cap);
 void pl_store_free(pl_store* s);
 
-/* Address-range test used by the collector (store vals are terminal).  The
+/* GC2: non-moving, STW mark / concurrent sweep. Heap root sources are
+ * included automatically. Register host values that survive a collection;
+ * intern/code-target registries are weak, not lifetime handles.
+ *
+ * Any host accessing a store shared with running executors must bracket the
+ * WHOLE operation (including construction and publication of its roots) in
+ * enter/leave. Scopes nest per store. Call mutator_blocking before waiting
+ * for another mutator; never call collect/poll inside a scope. The actor
+ * executors supply their own scopes.
+ * No collection occurs merely because an allocator was called. poll is a
+ * safe-boundary operation; collect requests a synchronous mark handshake.
+ * Root callbacks run stopped and must not allocate, enter, or modify roots.
+ * All attached heaps must be idle outside a scope. Registration and teardown
+ * must also occur within a scope when another thread can collect. */
+void pl_store_mutator_enter(pl_store* s);
+void pl_store_mutator_leave(pl_store* s);
+/* Before a potentially blocking host effect: defer collection until this
+ * outermost scope exits. Existing waiters reopen the gate so other actors
+ * can finish the effect. No-op when there is no enclosing scope. */
+void pl_store_mutator_blocking(pl_store* s);
+/* Around the syscall alone of a blocking host effect (accept, read into a
+ * malloc buffer, write from rooted bytes, sleep, curl's poll): nothing in the
+ * heap or the store is touched until unpark, so the collector may mark
+ * without this mutator, and unpark waits out a mark in progress.  A blocking
+ * scope that is parked no longer defers collection: without this a server,
+ * always parked in Accept somewhere, never collected the store again.
+ * No-op outside a scope. */
+void pl_store_mutator_park(pl_store* s);
+void pl_store_mutator_unpark(pl_store* s);
+void pl_store_gc_add_roots(pl_store* s, pl_root_source fn, void* ctx);
+void pl_store_gc_del_roots(pl_store* s, pl_root_source fn, void* ctx);
+void pl_store_gc_request(pl_store* s);
+bool pl_store_gc_poll(pl_store* s);
+void pl_store_gc_collect(pl_store* s);
+/* Finalizers run outside allocator locks, on the calling thread. They must
+ * release native resources only: no PLAN access, callbacks, or resurrection.
+ * poll/wait and store teardown drain the queue; explicit draining is allowed.
+ */
+void pl_store_gc_run_finalizers(pl_store* s);
+/* Update estimated foreign bytes retained by a resource wormhole. */
+void pl_store_gc_charge(pl_store* s, pl_val resource, size_t bytes);
+void pl_store_gc_wait(pl_store* s); /* wait for concurrent sweep */
+/* Allocation budget between cycles; 0 disables automatic requests. Explicit
+ * requests still work. Default: 64 MiB, or the last live size if larger. */
+void pl_store_gc_set_threshold(pl_store* s, size_t bytes);
+typedef struct pl_gc2_stats {
+  size_t capacity_bytes, allocated_bytes, live_bytes, span_bytes;
+  size_t external_bytes; /* includes pending native finalizers */
+  uint64_t collections, reclaimed_bytes;
+  bool sweeping;
+} pl_gc2_stats;
+pl_gc2_stats pl_store_gc_stats(pl_store* s);
+
+/* Address-range test used by GC1 (store vals are terminal to GC1). The
  * region bounds are immutable after construction, and this runs for every
  * non-immediate edge visited by GC. */
 static inline bool pl_store_owns(const pl_store* s, pl_val v) {
@@ -260,10 +323,18 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]);
  * law interpreted meanwhile.  Unsaved laws (heap proxies) return NULL.
  */
 void* pl_store_code_demand(pl_store* s, pl_val pin);
+/* The same, asked while another law's code is being decoded and wants this
+ * one's strictness: nothing is counted, and under a warm-up (PL_CODE_WARMUP
+ * above 1) a law that has never been entered is left alone. */
+void* pl_store_code_demand_callee(pl_store* s, pl_val pin);
 
 /* Install a compiler generation.  Returns false when the same hash is already
  * installed and no work was performed. */
 bool pl_store_put_compiler(pl_store* s, const uint8_t hash[32]);
+/* Native P6 is the default on new/reopened stores. Explicit PLAN compiler
+ * installation remains supported; these restore native P6 or disable code. */
+bool pl_store_use_native_compiler(pl_store* s);
+bool pl_store_disable_compiler(pl_store* s);
 
 /* Register a LAW PIN after its finalized hash becomes visible. */
 void pl_store_index_hashed_law(pl_store* s, pl_val pin);

@@ -1,4 +1,9 @@
+int store_test_main(int argc, char** argv);
+#define main store_test_main
 #include "test.h"
+#undef main
+#include <limits.h>
+#include <spawn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <lmdb.h>
@@ -19,6 +24,9 @@
 #include "plan/canon.h"
 #include "../../pkg/plan/src/store_internal.h"
 #include "test_plan.h"
+
+extern char** environ;
+static char store_binary[PATH_MAX];
 
 typedef struct store_lock_probe {
   pl_store* store;
@@ -857,7 +865,8 @@ TEST(store, code_attaches_lazily_on_first_demand) {
   pl_hash law_key;
   memcpy(law_key.b, pl_pin_hash(pin), sizeof(law_key.b));
 
-  /* no compiler: nothing is claimed */
+  /* Disabling the default compiler leaves demands unclaimed. */
+  ASSERT(pl_store_disable_compiler(s));
   ASSERT_NULL(pl_store_code_demand(s, pin));
   ASSERT_NULL(pl_pin_code_raw(pl_ptr(pin)));
 
@@ -1327,6 +1336,47 @@ static void put_object_record(const char* dir, const uint8_t hash[32],
 static void test_put64le(uint8_t bytes[8], uint64_t value) {
   for (unsigned i = 0; i < 8; i++)
     bytes[i] = (uint8_t)(value >> (8u * i));
+}
+
+TEST(store, legacy_nat_load_sizes_before_allocating) {
+  const uint64_t limbs[][2] = {
+      {0, 0}, {42, 0}, {UINT64_C(1) << 63, 0}, {17, 1}};
+  save_probe_backend* backend;
+  pl_store* s = save_probe_store(&backend);
+  pl_heap* h = pl_heap_new(1 << 16, s);
+  pl_thread* t = pl_thread_new(h);
+  for (size_t i = 0; i < sizeof(limbs) / sizeof(limbs[0]); i++) {
+    /* Legacy APP: a 24-byte zero-extended nat head, followed by argument 7.
+     * Normalizing the head must still consume its full encoded length. */
+    uint8_t wire[57] = {1}; /* canonical stream version */
+    wire[9] = 'a';
+    wire[10] = 1;
+    wire[14] = 'n';
+    test_put64le(wire + 15, 24);
+    test_put64le(wire + 23, limbs[i][0]);
+    test_put64le(wire + 31, limbs[i][1]);
+    wire[47] = 'n';
+    test_put64le(wire + 48, 1);
+    wire[56] = 7;
+    uint8_t hash[32];
+    ax_sha256(wire, sizeof(wire), hash);
+    ASSERT(save_probe_put(backend, hash, wire, sizeof(wire)));
+    pl_val pin = pl_store_load(t, hash);
+    pl_cell* app = pl_ptr(pl_pin_body(pl_ptr(pin)));
+    ASSERT_EQ(pl_app_args(app)[0], 7);
+    pl_val nat = pl_app_head(app);
+    if (i < 2) {
+      ASSERT_EQ(nat, limbs[i][0]);
+    } else {
+      ASSERT_EQ(pl_nat_limb_at(nat, 0), limbs[i][0]);
+      ASSERT_EQ(pl_nat_limb_at(nat, 1), limbs[i][1]);
+      ASSERT_EQ(pl_hdr_cells(pl_ptr(nat)[0]), PL_NAT_CELLS(i - 1));
+      ASSERT_EQ(pl_nat_limbs(pl_ptr(nat)), i - 1);
+    }
+  }
+  pl_thread_free(t);
+  pl_heap_free(h);
+  pl_store_free(s);
 }
 
 static size_t silo_last_txnid(const char* dir) {
@@ -1999,17 +2049,23 @@ TEST(store, silo_serializes_concurrent_process_writers) {
   ASSERT_EQ(pipe(result[1]), 0);
   pid_t children[2];
   for (unsigned i = 0; i < 2; i++) {
-    children[i] = fork();
-    ASSERT_NEQ(children[i], -1);
-    if (children[i] == 0) {
-      (void)close(result[i][0]);
-      uint8_t hash[32];
-      silo_pin_nat(dir, 100 + i, hash);
-      bool ok =
-          write(result[i][1], hash, sizeof(hash)) == (ssize_t)sizeof(hash);
-      (void)close(result[i][1]);
-      _exit(ok ? 0 : 1);
+    char value[32];
+    snprintf(value, sizeof(value), "%u", 100 + i);
+    char* args[] = {store_binary, "--silo-writer", dir, value, NULL};
+    posix_spawn_file_actions_t actions;
+    ASSERT_EQ(posix_spawn_file_actions_init(&actions), 0);
+    ASSERT_EQ(
+        posix_spawn_file_actions_adddup2(&actions, result[i][1], STDOUT_FILENO),
+        0);
+    for (unsigned j = 0; j < 2; j++) {
+      ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, result[j][0]), 0);
+      if (j >= i)
+        ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, result[j][1]), 0);
     }
+    ASSERT_EQ(
+        posix_spawn(&children[i], store_binary, &actions, NULL, args, environ),
+        0);
+    ASSERT_EQ(posix_spawn_file_actions_destroy(&actions), 0);
     (void)close(result[i][1]);
   }
 
@@ -2298,4 +2354,28 @@ TEST(store, silo_object_info_reports_stream_and_subpins) {
   pl_heap_free(h);
   pl_store_free(s);
   cleanup_store_dir(dir, true);
+}
+
+int main(int argc, char** argv) {
+  if (argc == 4 && strcmp(argv[1], "--silo-writer") == 0) {
+    alarm(ENKI_TEST_TIMEOUT_SECONDS);
+    pl_store* store = pl_store_new_silo(argv[2], 1 << 20);
+    if (store == NULL)
+      return 1;
+    pl_heap* heap = pl_heap_new(1 << 16, store);
+    pl_thread* t = pl_thread_new(heap);
+    pl_vpush(t, pl_pin(t, strtoull(argv[3], NULL, 10)));
+    uint8_t hash[32];
+    char err[192];
+    bool ok = pl_store_save_root(store, t->vstack[0], hash, err, sizeof(err));
+    pl_thread_free(t);
+    pl_heap_free(heap);
+    pl_store_free(store);
+    if (ok)
+      ok = write(STDOUT_FILENO, hash, sizeof(hash)) == (ssize_t)sizeof(hash);
+    return ok ? 0 : 1;
+  }
+  if (realpath(argv[0], store_binary) == NULL)
+    return 99;
+  return store_test_main(argc, argv);
 }

@@ -19,23 +19,27 @@ static pl_cache_stats pl_cache_stats_total;
 static uint64_t pl_cache_stats_threads;
 
 static const char* const pl_cache_kind_names[PL_CACHE_KIND_CAP] = {
-    [PL_K_NAT] = "NAT",   [PL_K_APP] = "APP",     [PL_K_LAW] = "LAW",
-    [PL_K_PIN] = "PIN",   [PL_K_THUNK] = "THUNK", [PL_K_ENV] = "ENV",
-    [PL_K_IND] = "IND",   [PL_K_BH] = "BH",       [PL_K_FWD] = "FWD",
-    [PL_K_THKE] = "THKE",
+    [PL_K_NAT] = "NAT",           [PL_K_APP] = "APP",
+    [PL_K_LAW] = "LAW",           [PL_K_PIN] = "PIN",
+    [PL_K_THUNK] = "THUNK",       [PL_K_ENV] = "ENV",
+    [PL_K_IND] = "IND",           [PL_K_BH] = "BH",
+    [PL_K_FWD] = "FWD",           [PL_K_THKE] = "THKE",
+    [PL_K_WORMHOLE] = "WORMHOLE", [PL_K_PAD] = "PAD",
 };
 
 static const char* const pl_cache_frame_names[PL_CACHE_FRAME_CAP] = {
-    [PL_F_UPDATE] = "UPDATE", [PL_F_APPLY] = "APPLY",
-    [PL_F_SEQ] = "SEQ",       [PL_F_KAL] = "KAL",
-    [PL_F_KAPP] = "KAPP",     [PL_F_OPENT] = "OPENT",
-    [PL_F_OPARG] = "OPARG",   [PL_F_OPDEEP] = "OPDEEP",
-    [PL_F_NF] = "NF",         [PL_F_NFOBJ] = "NFOBJ",
-    [PL_F_EXEC] = "EXEC",     [PL_F_EXECV] = "EXECV",
-    [PL_F_UPD] = "UPD",       [PL_F_TRY] = "TRY",
-    [PL_F_JUDGE] = "JUDGE",   [PL_F_NIL] = "NIL",
-    [PL_F_PROF] = "PROF",     [PL_F_APPLYN] = "APPLYN",
-    [PL_F_MEMO] = "MEMO",
+    [PL_F_UPDATE] = "UPDATE",   [PL_F_APPLY] = "APPLY",
+    [PL_F_SEQ] = "SEQ",         [PL_F_KAL] = "KAL",
+    [PL_F_KAPP] = "KAPP",       [PL_F_OPENT] = "OPENT",
+    [PL_F_OPARG] = "OPARG",     [PL_F_OPDEEP] = "OPDEEP",
+    [PL_F_NF] = "NF",           [PL_F_NFOBJ] = "NFOBJ",
+    [PL_F_EXEC] = "EXEC",       [PL_F_EXECV] = "EXECV",
+    [PL_F_HOST] = "HOST",       [PL_F_STRICT] = "STRICT",
+    [PL_F_OPHOST] = "OPHOST",   [PL_F_CAPS] = "CAPS",
+    [PL_F_CAPITEM] = "CAPITEM", [PL_F_UPD] = "UPD",
+    [PL_F_TRY] = "TRY",         [PL_F_JUDGE] = "JUDGE",
+    [PL_F_NIL] = "NIL",         [PL_F_PROF] = "PROF",
+    [PL_F_APPLYN] = "APPLYN",   [PL_F_MEMO] = "MEMO",
 };
 
 static const char* const pl_cache_move_names[PL_CACHE_MOVE_COUNT] = {
@@ -202,6 +206,24 @@ static pl_cell* pl_space_alloc(size_t cells) {
   ax_assume(((uintptr_t)p & 7u) == 0, "semispace not 8-aligned");
   ax_assume(((uintptr_t)(p + cells) & ~PL_ADDR_MASK) == 0,
             "heap address exceeds 56 bits");
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  /* A semispace is discarded after every collection (pl_space_discard), so
+   * each cycle touches the whole of it again.  With 4 KiB pages that is one
+   * fault for every 4 KiB allocated: a third of a build's time was spent in
+   * the kernel's fault path.  Ask for huge pages where the space is large
+   * enough to hold them; the kernel honours it where transparent huge pages
+   * are set to madvise or always and ignores it otherwise.  PL_HEAP_HUGE=0
+   * leaves the space on small pages. */
+  static _Atomic int cached = -1;
+  int huge = atomic_load_explicit(&cached, memory_order_relaxed);
+  if (huge < 0) {
+    const char* v = getenv("PL_HEAP_HUGE");
+    huge = v == NULL || strcmp(v, "0") != 0;
+    atomic_store_explicit(&cached, huge, memory_order_relaxed);
+  }
+  if (huge && cells * sizeof(pl_cell) >= ((size_t)4 << 20))
+    (void)madvise(p, cells * sizeof(pl_cell), MADV_HUGEPAGE);
+#endif
   return p;
 }
 
@@ -235,12 +257,29 @@ pl_heap* pl_heap_new(size_t cells, pl_store* store) {
   h->free = h->from;
   h->limit = h->from + cells;
   h->store = store;
+  if (store != NULL) {
+    pthread_mutex_lock(&store->mu);
+    h->gc2_next = store->heaps;
+    store->heaps = h;
+    pthread_mutex_unlock(&store->mu);
+  }
   return h;
 }
 
 void pl_heap_free(pl_heap* h) {
   if (h == NULL)
     return;
+  ax_assume(h->threads == NULL, "free heap before its threads");
+  if (h->store != NULL) {
+    pthread_mutex_lock(&h->store->mu);
+    pl_heap** at = &h->store->heaps;
+    while (*at != h) {
+      ax_assume(*at != NULL, "unregistered heap");
+      at = &(*at)->gc2_next;
+    }
+    *at = h->gc2_next;
+    pthread_mutex_unlock(&h->store->mu);
+  }
   pl_space_free(h->from, h->cells);
   pl_space_free(h->to, h->cells);
   free(h->roots);
@@ -351,6 +390,7 @@ static pl_val pl_forward(pl_gc_ctx* gc, pl_val v) {
 #endif
     pl_cell hdr = p[0];
     pl_kind kind = pl_hdr_kind(hdr);
+    assert(kind != PL_K_PAD); /* Padding is never a reachable value. */
     if (kind == PL_K_FWD)
       return (pl_val)p[1];
     if (kind == PL_K_IND) {
@@ -399,7 +439,9 @@ static void pl_cheney_scan(pl_gc_ctx* gc) {
     uint32_t cells = pl_hdr_cells(hdr);
     uint32_t first = 0, count = 0;
     switch (kind) {
+    case PL_K_PAD: /* Header-only padding has no edges, even at one cell. */
     case PL_K_NAT:
+    case PL_K_WORMHOLE: /* host bytes are not PLAN edges */
       break;
     case PL_K_APP:
     case PL_K_ENV:
@@ -460,6 +502,46 @@ static void pl_cheney_scan(pl_gc_ctx* gc) {
   }
 }
 
+static void pl_thread_roots(pl_root_visit visit, void* gc_ctx, void* src_ctx);
+
+static pl_val pl_live_update_target(pl_gc_ctx* gc, pl_val value) {
+  if (value == 0)
+    return 0;
+  if (gc->h->store != NULL && pl_store_owns(gc->h->store, value))
+    return value;
+  pl_cell* p = pl_ptr(value);
+  return pl_hdr_kind(p[0]) == PL_K_FWD ? (pl_val)p[1] : 0;
+}
+
+static void pl_collect_update_targets(pl_gc_ctx* gc, pl_thread* t) {
+  size_t out = 0;
+  for (size_t i = 0; i < t->fsp; i++) {
+    pl_frame* fr = &t->fstack[i];
+    if (fr->kind != PL_F_UPD)
+      continue;
+    uint32_t previous_count = fr->argc;
+    size_t previous_base = fr->argbase;
+    pl_val first = pl_live_update_target(gc, fr->a);
+    uint32_t count = first != 0;
+    size_t start = out;
+    for (uint32_t j = 1; j < previous_count; j++) {
+      pl_val value =
+          pl_live_update_target(gc, t->ustack[previous_base + j - 1]);
+      if (value == 0)
+        continue;
+      if (count == 0)
+        first = value;
+      else
+        t->ustack[out++] = value;
+      count++;
+    }
+    fr->a = first;
+    fr->argbase = (uint32_t)start;
+    fr->argc = count;
+  }
+  t->usp = out;
+}
+
 static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
 #ifndef PL_CACHE_STATS
   (void)t;
@@ -480,7 +562,14 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
 #endif
   for (size_t i = 0; i < h->nroots; i++)
     h->roots[i].fn(pl_gc_visit, &gc, h->roots[i].ctx);
+  for (pl_thread* th = h->threads; th; th = th->gc2_next) {
+    /* Identity cache entries are weak; semispace reuse must not hit them. */
+    memset(th->op_memo, 0, sizeof(th->op_memo));
+  }
   pl_cheney_scan(&gc);
+  for (size_t i = 0; i < h->nroots; i++)
+    if (h->roots[i].fn == pl_thread_roots)
+      pl_collect_update_targets(&gc, h->roots[i].ctx);
   h->live_cells = (size_t)(gc.target_free - target);
   h->free = gc.target_free;
 }
@@ -595,15 +684,12 @@ static void pl_thread_roots(pl_root_visit visit, void* gc_ctx, void* src_ctx) {
   for (size_t i = 0; i < t->vsp; i++)
     if (!pl_is_nat63(t->vstack[i]))
       visit(&t->vstack[i], gc_ctx);
-  for (size_t i = 0; i < t->usp; i++)
-    if (!pl_is_nat63(t->ustack[i]))
-      visit(&t->ustack[i], gc_ctx);
   for (size_t i = 0; i < t->fsp; i++) {
 #ifdef PL_CACHE_STATS
     if ((unsigned)t->fstack[i].kind < PL_CACHE_FRAME_CAP)
       t->cache_stats.gc_frame_kinds[t->fstack[i].kind]++;
 #endif
-    if (!pl_is_nat63(t->fstack[i].a))
+    if (t->fstack[i].kind != PL_F_UPD && !pl_is_nat63(t->fstack[i].a))
       visit(&t->fstack[i].a, gc_ctx);
     if (!pl_is_nat63(t->fstack[i].b))
       visit(&t->fstack[i].b, gc_ctx);
@@ -635,6 +721,8 @@ pl_thread* pl_thread_new(pl_heap* h) {
       atomic_fetch_add_explicit(&pl_next_profile_lane, 1, memory_order_relaxed);
   ax_assume(t->profile_lane != 0, "profile lane id exhausted");
   pl_gc_add_root_source(h, pl_thread_roots, t);
+  t->gc2_next = h->threads;
+  h->threads = t;
   return t;
 }
 
@@ -646,6 +734,12 @@ void pl_thread_free(pl_thread* t) {
   pl_cache_stats_merge(&t->cache_stats);
 #endif
   pl_gc_del_root_source(t->heap, pl_thread_roots, t);
+  pl_thread** at = &t->heap->threads;
+  while (*at != t) {
+    ax_assume(*at != NULL, "unregistered thread");
+    at = &(*at)->gc2_next;
+  }
+  *at = t->gc2_next;
   free(t->vstack);
   free(t->fstack);
   free(t->ustack);

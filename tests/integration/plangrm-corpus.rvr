@@ -1,0 +1,79 @@
+(#bind pgd (#module plangrm-diff))
+(#import pgd)
+(#bind pgt (#module plangrm-tests))
+(#import pgt)
+
+;; Upstream known-head and local-block regressions, alongside our binding and
+;; late-branch cases below. Include closures that escape into higher-order code.
+(define (native-quad a b)
+  (define (sq x) (Mul x x))
+  (define (twice g y) (g (g y)))
+  (twice sq (Add a b)))
+(define (native-local-sum n)
+  (define (go i acc) (Ifz i acc (go (Dec i) (Add acc i))))
+  (go n 0))
+(define (native-local-scaled n step)
+  (define (go i acc)
+    (If (Ge i n) acc (go (Add i step) (Add acc (Mul i step)))))
+  (go 0 0))
+(define (native-local-parity n)
+  (define (ev k)
+    (define (od j) (Ifz j 0 (ev (Dec j))))
+    (Ifz k 1 (od (Dec k))))
+  [(ev n) (ev (Inc n))])
+(define (native-local-closure xs)
+  (define (tri k) (Ifz k 0 (Add k (tri (Dec k)))))
+  (foldl (lambda (acc x) (Add acc (tri x))) 0 xs))
+(define (native-chain x)
+  (If (Eq x 0) 10 (If (Eq x 1) 11 (If (Eq x 2) 12 13))))
+(define (native-arm x)
+  (define (inner y) (If (Eq y 5) 50 51))
+  (If (Eq x 0) 10 (inner x)))
+
+;; Exercise the inlineProcsMap fix: the second proc must use the first
+;; proc's substituted result, rather than the body captured before inlining.
+(define native-probe-law (Law 1 1 1))
+assert(Equal
+  (_1 (inlineSingleUseProcs
+    (blockProc
+      [($PROC 1 (blockProc [($RET ($CNS 7))]))
+       ($CALL 2 ($LOCAL 1) [])
+       ($PROC 3 (blockProc [($CALL 4 ($FAST native-probe-law) [($REF 2)])
+                          ($RET ($REF 4))]))
+       ($CALL 5 ($LOCAL 3) [])
+       ($RET ($REF 5))]) 10))
+  (blockProc [($CALL 4 ($FAST native-probe-law) [($CNS 7)]) ($RET ($REF 4))]))
+
+;; Require actual block emission, so falling back to baseline bytecode cannot
+;; silently pass the execution checks for escaping nested laws.
+(define native-block-code (compileP6 native-local-closure))
+assert(Eq OP_LAWBLK (Ix (Sub (Sz native-block-code) 3) native-block-code))
+
+(define (native-checks ignored)
+    [(binding-shared 5) (binding-forward 5) (binding-nested 5)
+     (binding-lazy 1) (binding-cycle 7) (binding-capture 5)
+     (branch-ack 3 4) (branch-nested 0 0) (branch-nested 1 7)
+     (branch-nested 2 7) (_0 (Try (branch-nested 0) 1))
+     (_0 (Try (branch-nested 1) 0)) (_0 (Try (branch-nested 2) 0))
+     (branch-order 0) (_0 (Try branch-order 1))
+     (native-quad 1 1) (native-local-sum 10) (native-local-scaled 10 2)
+     (native-local-parity 6) (native-local-parity 7)
+     (native-local-closure [3 4 5])
+     (native-chain 0) (native-chain 1) (native-chain 2) (native-chain 3)
+     (native-arm 0) (native-arm 5) (native-arm 6)])
+
+(define native-expected
+  [12 21 49 9 14 15 125 11 22 33 71 72 73 42 81
+   16 55 40 [1 0] [0 1] 31 10 11 12 13 10 50 51])
+
+;; The integration driver replaces this with roots from all seven benchmark
+;; kernels. Every function reachable from these roots is saved with the fixture.
+(define workload-seeds [])
+
+(define (fixture ignored)
+  (define laws (lweld synthetic-laws
+    (corpus (weld default-seeds (cons native-checks workload-seeds)))))
+  (RowJet 0 (llen laws)
+    (lmap (lambda (law)
+      [law (codegenLaw law) (compileP6 law)
+       (If (Equal law native-checks) [native-expected] [])]) laws)))

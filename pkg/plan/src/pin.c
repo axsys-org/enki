@@ -706,6 +706,11 @@ static bool save_canonical_root(save_ctx* c, pl_val input, bool* handled) {
 static bool pl_store_save_pin_or_root(pl_store* s, pl_val pin,
                                       uint8_t out_hash[32], char* err,
                                       size_t err_cap, bool no_root) {
+  if (s != NULL && s->format == PL_STORE_FORMAT_BUNDLE_V1) {
+    if (err != NULL && err_cap != 0)
+      (void)snprintf(err, err_cap, "bundle store is read-only");
+    return false;
+  }
   if (s == NULL) {
     if (err != NULL && err_cap != 0)
       (void)snprintf(err, err_cap, "Save requires a store");
@@ -820,6 +825,10 @@ static pl_val deser(pl_store* s, deser_ctx* d) {
     ax_assume(d->off + len <= d->n, "pin bytes truncated");
     const uint8_t* bytes = d->b + d->off;
     d->off += len;
+    /* Store allocations cannot rewind like the moving heap. Normalize the
+     * byte length first so the nat header describes exactly its live limbs. */
+    while (len > 0 && bytes[len - 1] == 0)
+      len--;
     if (len < 8) {
       uint64_t v = 0;
       memcpy(&v, bytes, len);
@@ -837,7 +846,7 @@ static pl_val deser(pl_store* s, deser_ctx* d) {
                         PL_NAT_CELLS(limbs));
     np[limbs] = 0;
     memcpy(np + 1, bytes, len);
-    return pl_nat_trim(pl_make(PL_TAG_NAT, np));
+    return pl_make(PL_TAG_NAT, np);
   }
   case 'p': {
     uint64_t i = dget(d, 4);
@@ -968,16 +977,6 @@ bool pl_store_load_silo_stream(pl_thread* t, pl_store* s, const uint8_t* bytes,
     goto done;
   }
 
-  size_t pin_cells = PL_PIN_CELLS((uint32_t)scan.used_count);
-  size_t region_mark = pl_store_mark(s);
-  if (region_mark > s->region->cap_s ||
-      pin_cells > (s->region->cap_s - region_mark) / sizeof(pl_cell)) {
-    (void)snprintf(err, err_cap,
-                   "decoded PIN exceeds remaining store-region capacity");
-    ok = false;
-    goto done;
-  }
-
   if (s->format == PL_STORE_FORMAT_NATIVE_V1) {
     ok = pl_native_stage(s, actual, body, subpins, (uint32_t)scan.used_count,
                          out, err, err_cap) &&
@@ -988,7 +987,13 @@ bool pl_store_load_silo_stream(pl_thread* t, pl_store* s, const uint8_t* bytes,
       goto done;
     pl_store_register_canonical(s, *out);
   } else {
-    *out = pl_store_mk_pin(s, actual, body, (uint32_t)scan.used_count, subpins);
+    *out = pl_store_try_mk_pin(s, actual, body, (uint32_t)scan.used_count,
+                               subpins);
+    if (*out == 0) {
+      (void)snprintf(err, err_cap, "decoded PIN exceeds gc2 capacity");
+      ok = false;
+      goto done;
+    }
   }
   marked = false;
   ok = true;
@@ -1022,13 +1027,29 @@ static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
   ax_arrpush(s->loading, loading);
 
   pl_silo_reader reader = {0};
+  uint8_t* memory_bytes = NULL;
+  silo_mem_reader memory = {0};
   pl_silo_scan scan = {0};
   pl_val* resolved = NULL;
   pl_val* subpins = NULL;
   size_t mark = 0;
   bool marked = false;
   bool reader_open = false;
-  bool ok = pl_store_silo_open(s, hash, &reader, err, err_cap);
+  bool memory_store = s->format == PL_STORE_FORMAT_BUNDLE_V1;
+  bool ok;
+  if (memory_store) {
+    size_t len = 0;
+    ok = s->be.get(s->be.ctx, hash, &memory_bytes, &len);
+    if (!ok)
+      (void)snprintf(err, err_cap, "missing bundle pin");
+    memory = (silo_mem_reader){.b = memory_bytes, .n = len};
+    reader = (pl_silo_reader){.ctx = &memory,
+                              .read = silo_mem_read,
+                              .rewind = silo_mem_rewind,
+                              .len = len};
+  } else {
+    ok = pl_store_silo_open(s, hash, &reader, err, err_cap);
+  }
   if (!ok)
     goto done;
   reader_open = true;
@@ -1079,25 +1100,21 @@ static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
     goto done;
   }
 
-  size_t pin_cells = PL_PIN_CELLS((uint32_t)scan.used_count);
-  size_t region_mark = pl_store_mark(s);
-  if (region_mark > s->region->cap_s ||
-      pin_cells > (s->region->cap_s - region_mark) / sizeof(pl_cell)) {
-    (void)snprintf(err, err_cap,
-                   "decoded PIN exceeds remaining store-region capacity");
+  *out = pl_store_try_mk_pin(s, hash, body, (uint32_t)scan.used_count, subpins);
+  if (*out == 0) {
+    (void)snprintf(err, err_cap, "decoded PIN exceeds gc2 capacity");
     ok = false;
     goto done;
   }
-
-  *out = pl_store_mk_pin(s, hash, body, (uint32_t)scan.used_count, subpins);
   marked = false; /* the successful allocations now belong to the store */
   ok = true;
 
 done:
   if (!ok && marked)
     pl_store_release(s, mark);
-  if (reader_open)
+  if (reader_open && !memory_store)
     pl_store_silo_close_reader(&reader);
+  free(memory_bytes);
   pl_silo_scan_free(&scan);
   free(resolved);
   ax_arrfree(subpins);
@@ -1195,7 +1212,8 @@ pl_val pl_store_load(pl_thread* t, const uint8_t hash[32]) {
     ok = pl_native_load(s, hash, &pin, err, sizeof(err));
     if (ok)
       pl_store_register_canonical(s, pin);
-  } else if (s->format == PL_STORE_FORMAT_SILO_V1) {
+  } else if (s->format == PL_STORE_FORMAT_SILO_V1 ||
+             s->format == PL_STORE_FORMAT_BUNDLE_V1) {
     /* Silo builds directly into the arena and rolls the whole build back on
      * validation failure, so retain mu across its mark/build/release region. */
     pl_store_lock(s);

@@ -610,30 +610,123 @@ static pl_val test_crypto(pl_thread* t, const char* name, size_t n,
   return pl_thread_result(t);
 }
 
+/* Catch crypto failures in the same thread, including across fuel yields.
+ * Retrying the same thunk also checks that exception unwind clears blackholes.
+ */
+static void test_crypto_rejection(pl_thread* t, const char* name, size_t n,
+                                  size_t args_base, const char* message) {
+  size_t base = t->vsp;
+  pl_vpush(t, test_crypto_thunk(t, name, n, args_base));
+  pl_vpush(t, pl_nat_from_bytes(t, (const uint8_t*)message, strlen(message)));
+  pl_vpush(t,
+           test_law(t, 1, 0, 1)); /* identity forces the bad call under Try */
+  pl_vpush(t, test_app2(t, ax_s3('T', 'r', 'y'), t->vstack[base + 2],
+                        t->vstack[base]));
+  pl_vpush(t, test_app1(t, 0, t->vstack[base + 3]));
+  pl_vpush(t, test_app1(t, 0, test_p66(t)));
+  pl_vpush(t, test_app2(t, 0, t->vstack[base + 5], t->vstack[base + 4]));
+  for (unsigned attempt = 0; attempt < 2; attempt++) {
+    pl_thread_start(t, test_thunk(t, t->vstack[base + 6]));
+    ASSERT_EQ(test_run(t), PL_RUN_DONE);
+    pl_cell* result = pl_as(PL_TAG_APP, pl_thread_result(t));
+    ASSERT_NOT_NULL(result);
+    ASSERT_EQ(pl_app_head(result), 1); /* Left: (1 error-message) */
+    ASSERT_EQ(pl_app_n(result), 1);
+    ASSERT(pl_nat_eq(pl_app_args(result)[0], t->vstack[base + 1]));
+  }
+  /* Without Try, the same failure is still reported to the host. */
+  pl_thread_start(t, t->vstack[base]);
+  ASSERT_EQ(test_run(t), PL_RUN_EXN);
+  ASSERT_NULL(t->exn_msg);
+  ASSERT(pl_nat_eq(t->exn, t->vstack[base + 1]));
+  t->vsp = base;
+}
+
 TEST(op83, crypto_hash_known_answers) {
-  const char* names[] = {"Blake3", "Sha256"};
   const char* messages[] = {"", "616263", "00"};
-  const char* digests[2][3] = {
-      {"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-       "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
-       "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"},
-      {"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-       "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"}};
+  const char* blake3_digests[] = {
+      "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+      "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"};
+  const char* sha256_digests[] = {
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"};
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
   t->rplan_f = true;
   size_t base = t->vsp;
-  for (size_t alg = 0; alg < 2; alg++) {
-    for (size_t msg = 0; msg < 3; msg++) {
-      pl_vpush(t, test_crypto_bar(t, messages[msg]));
-      pl_vpush(t, test_crypto_bar(t, digests[alg][msg]));
-      pl_val out = test_crypto(t, names[alg], 1, base);
-      ASSERT(pl_nat_eq(out, t->vstack[base + 1]));
-      ASSERT_EQ(pl_nat_byte_len(out), 33);
-      t->vsp = base;
-    }
+  for (size_t msg = 0; msg < 3; msg++) {
+    pl_vpush(t, test_crypto_bar(t, messages[msg]));
+    pl_vpush(t, test_crypto_bar(t, blake3_digests[msg]));
+    pl_val out = test_crypto(t, "Blake3", 1, base);
+    ASSERT(pl_nat_eq(out, t->vstack[base + 1]));
+    ASSERT_EQ(pl_nat_byte_len(out), 33);
+    t->vsp = base;
   }
+
+  /* Sha256 takes (nat, len) and returns a 32-byte digest bar. */
+  const pl_val raw_nats[] = {0, 0x636261, 0};
+  const pl_val raw_lens[] = {0, 3, 1};
+  for (size_t msg = 0; msg < 3; msg++) {
+    pl_vpush(t, raw_nats[msg]);
+    pl_vpush(t, raw_lens[msg]);
+    pl_vpush(t, test_crypto_bar(t, sha256_digests[msg]));
+    pl_val out = test_crypto(t, "Sha256", 2, base);
+    ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
+    ASSERT_EQ(pl_nat_byte_len(out), 33);
+    t->vsp = base;
+  }
+
+  /* Truncation ("abc" with len=2 -> "ab"), trailing zero-padding ("a\0\0"),
+   * multi-chunk zero-padding (1500 zero bytes), and multi-block boxed nat. */
+  pl_vpush(t, 0x636261);
+  pl_vpush(t, 2);
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"));
+  pl_val out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
+  t->vsp = base;
+
+  pl_vpush(t, 0x61);
+  pl_vpush(t, 3);
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "ea6fde9e840d240a4f5df3d85b5ad6183060057bd18dff9c453ba4061117f83b"));
+  out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
+  t->vsp = base;
+
+  pl_vpush(t, 0);
+  pl_vpush(t, 1500);
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "6249da5c681dd8a542b8e38150a3026e02385d590a9dd94f4f83940fd856ee73"));
+  out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
+  t->vsp = base;
+
+  uint8_t seq[100];
+  for (size_t i = 0; i < sizeof(seq); i++)
+    seq[i] = (uint8_t)i;
+  pl_vpush(t, pl_nat_from_bytes(t, seq, sizeof(seq)));
+  pl_vpush(t, sizeof(seq));
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "bce0aff19cf5aa6a7469a30d61d04e4376e4bbf6381052ee9e7f33925c954d52"));
+  out = test_crypto(t, "Sha256", 2, base);
+  ASSERT(pl_nat_eq(out, t->vstack[base + 2]));
+  t->vsp = base;
+
   test_rt_free(&rt);
 }
 
@@ -681,8 +774,12 @@ TEST(op83, ed25519_rfc8032_and_tampering) {
 }
 
 TEST(op83, crypto_rejects_malformed_bars_and_wrong_seed_lengths) {
-  const char* names[] = {"Blake3", "Sha256", "Ed25519PublicKey", "Ed25519Sign"};
-  for (size_t op = 0; op < 4; op++) {
+  const char* names[] = {"Blake3", "Ed25519PublicKey", "Ed25519Sign"};
+  const char* messages[] = {
+      "Blake3: expected a byte bar",
+      "Ed25519PublicKey: expected a 32-byte seed bar",
+      "Ed25519Sign: expected a 32-byte seed bar and message bar"};
+  for (size_t op = 0; op < 3; op++) {
     for (size_t input = 0; input < 4; input++) {
       test_rt rt = test_rt_new();
       pl_thread* t = rt.t;
@@ -691,10 +788,7 @@ TEST(op83, crypto_rejects_malformed_bars_and_wrong_seed_lengths) {
       pl_val malformed[] = {0, 2, 0x0261};
       pl_vpush(t, input < 3 ? malformed[input] : test_app1(t, 0, 1));
       pl_vpush(t, 1);
-      pl_thread_start(t,
-                      test_crypto_thunk(t, names[op], op == 3 ? 2 : 1, base));
-      ASSERT_EQ(test_run(t), PL_RUN_EXN);
-      ASSERT_NOT_NULL(t->exn_msg);
+      test_crypto_rejection(t, names[op], op == 2 ? 2 : 1, base, messages[op]);
       t->vsp = base;
       test_rt_free(&rt);
     }
@@ -708,11 +802,35 @@ TEST(op83, crypto_rejects_malformed_bars_and_wrong_seed_lengths) {
     size_t base = t->vsp;
     pl_vpush(t, pl_nat_from_bytes(t, bytes, len + 1));
     pl_vpush(t, 1);
-    pl_thread_start(t, test_crypto_thunk(t, "Ed25519Sign", 2, base));
-    ASSERT_EQ(test_run(t), PL_RUN_EXN);
+    test_crypto_rejection(t, "Ed25519PublicKey", 1, base, messages[1]);
+    test_crypto_rejection(t, "Ed25519Sign", 2, base, messages[2]);
     t->vsp = base;
     test_rt_free(&rt);
   }
+
+  /* Sha256 rejects non-nat arguments, oversized lengths, and wrong arity. */
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  pl_vpush(t, test_app1(t, 0, 1));
+  pl_vpush(t, 0);
+  test_crypto_rejection(t, "Sha256", 2, base,
+                        "Sha256: expected a nat buffer and byte length");
+  t->vstack[base + 0] = 0;
+  t->vstack[base + 1] = test_app1(t, 0, 1);
+  test_crypto_rejection(t, "Sha256", 2, base,
+                        "Sha256: expected a nat buffer and byte length");
+  t->vstack[base + 1] = (pl_val)((uint64_t)PL_HDR_META_MAX * 8 + 1);
+  test_crypto_rejection(t, "Sha256", 2, base, "Sha256: length too large");
+  uint8_t huge_len[16] = {0};
+  huge_len[15] = 1;
+  t->vstack[base + 1] = pl_nat_from_bytes(t, huge_len, sizeof(huge_len));
+  test_crypto_rejection(t, "Sha256", 2, base, "Sha256: length too large");
+  pl_thread_start(t, test_crypto_thunk(t, "Sha256", 1, base));
+  ASSERT_EQ(test_run(t), PL_RUN_EXN);
+  t->vsp = base;
+  test_rt_free(&rt);
 }
 
 TEST(op83, crypto_requires_rplan_mode_and_correct_arity) {
@@ -781,8 +899,12 @@ TEST(op83, keyed_hash_known_answers) {
 }
 
 TEST(op83, keyed_hash_rejects_malformed_arguments) {
-  const char* names[] = {"Blake3Keyed", "HmacSha256"};
-  for (size_t op = 0; op < 2; op++) {
+  const char* names[] = {"Blake3Keyed", "HmacSha256", "Ed25519Sign"};
+  const char* messages[] = {
+      "Blake3Keyed: expected a 32-byte key bar and message bar",
+      "HmacSha256: expected key and message byte bars",
+      "Ed25519Sign: expected a 32-byte seed bar and message bar"};
+  for (size_t op = 0; op < 3; op++) {
     for (size_t arg = 0; arg < 2; arg++) {
       for (size_t bad = 0; bad < 4; bad++) {
         test_rt rt = test_rt_new();
@@ -795,8 +917,7 @@ TEST(op83, keyed_hash_rejects_malformed_arguments) {
         pl_vpush(t, 1);
         pl_val malformed[] = {0, 2, 0x0261};
         t->vstack[base + arg] = bad < 3 ? malformed[bad] : test_app1(t, 0, 1);
-        pl_thread_start(t, test_crypto_thunk(t, names[op], 2, base));
-        ASSERT_EQ(test_run(t), PL_RUN_EXN);
+        test_crypto_rejection(t, names[op], 2, base, messages[op]);
         t->vsp = base;
         test_rt_free(&rt);
       }
@@ -812,9 +933,450 @@ TEST(op83, keyed_hash_rejects_malformed_arguments) {
     key[lengths[i]] = 1;
     pl_vpush(t, pl_nat_from_bytes(t, key, lengths[i] + 1));
     pl_vpush(t, 1);
-    pl_thread_start(t, test_crypto_thunk(t, "Blake3Keyed", 2, base));
-    ASSERT_EQ(test_run(t), PL_RUN_EXN);
+    test_crypto_rejection(t, "Blake3Keyed", 2, base, messages[0]);
     t->vsp = base;
     test_rt_free(&rt);
   }
+}
+
+TEST(op83, bathash_validation_is_catchable) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  pl_vpush(t, 0);
+  test_crypto_rejection(t, "BatHash", 1, base, "BatHash: malformed BAT");
+  t->vsp = base;
+  test_rt_free(&rt);
+}
+
+/* Exercise the evaluator path (including deep forcing), not direct C calls. */
+static void test_pin_observations(test_rt* rt, bool native) {
+  pl_thread* t = rt->t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  pl_vpush(t, 0);
+  pl_vpush(t, pl_nat_from_bytes(t, (const uint8_t*)"abcdefghijk", 11));
+  pl_vpush(t, test_law(t, 1, 0, 1));
+  pl_vpush(t, pl_pin(t, 42));
+  pl_vpush(t, test_app2(t, 0, t->vstack[base + 3], t->vstack[base + 3]));
+  pl_vpush(t, pl_pin(t, t->vstack[base + 3])); /* explicitly nested pin */
+  pl_vpush(t, test_thunk(t, test_app1(t, 0, 17)));
+  pl_vpush(t, test_app1(t, 0, t->vstack[base + 6]));
+  size_t end = t->vsp;
+  uint8_t root[32];
+  ASSERT_FALSE(pl_store_get_root(rt->store, root));
+  for (size_t i = base; i < end; i++) {
+    pl_vpush(t, test_crypto(t, "PinBytes", 1, i));
+    pl_vpush(t, test_crypto(t, "PinHash", 1, i));
+    size_t sha_base = t->vsp;
+    pl_vpush(t, t->vstack[end]);
+    pl_vpush(t, pl_nat_byte_len(t->vstack[end]) - 1);
+    pl_val digest = test_crypto(t, "Sha256", 2, sha_base);
+    t->vsp = sha_base;
+    ASSERT(pl_nat_eq(digest, t->vstack[end + 1]));
+    ASSERT_EQ(pl_nat_byte_len(t->vstack[end + 1]), 33);
+    ASSERT_EQ(pl_nat_byte_at(t->vstack[end + 1], 32), 1);
+    if (pl_as(PL_TAG_PIN, t->vstack[i]) == NULL) {
+      pl_vpush(t, pl_pin(t, t->vstack[i]));
+      pl_val hash = test_crypto(t, "PinHash", 1, end + 2);
+      ASSERT(pl_nat_eq(hash, t->vstack[end + 1]));
+      pl_val bytes = test_crypto(t, "PinBytes", 1, end + 2);
+      ASSERT(pl_nat_eq(bytes, t->vstack[end]));
+    } else {
+      const uint8_t* hash = pl_pin_hash(t->vstack[i]);
+      ASSERT_NOT_NULL(hash);
+      for (size_t j = 0; j < 32; j++)
+        ASSERT_EQ(pl_nat_byte_at(t->vstack[end + 1], j), hash[j]);
+    }
+    t->vsp = end;
+  }
+  pl_vpush(t, test_crypto(t, "PinHash", 1, base + 3));
+  pl_val nested = test_crypto(t, "PinHash", 1, base + 5);
+  if (native)
+    ASSERT_FALSE(pl_nat_eq(nested, t->vstack[end]));
+  ASSERT_FALSE(pl_store_get_root(rt->store, root));
+  t->vsp = base;
+}
+
+TEST(op83, pin_observations_legacy) {
+  test_rt rt = test_rt_new();
+  test_pin_observations(&rt, false);
+  test_rt_free(&rt);
+}
+
+TEST(op83, pin_observations_native) {
+  char dir[] = "/tmp/enki-pin-observe-XXXXXX";
+  ASSERT_NOT_NULL(mkdtemp(dir));
+  char err[192] = {0};
+  test_rt rt;
+  rt.store = pl_store_new_native(dir, err, sizeof(err));
+  ASSERT_NOT_NULL(rt.store);
+  rt.heap = pl_heap_new(1 << 16, rt.store);
+  rt.t = pl_thread_new(rt.heap);
+  test_pin_observations(&rt, true);
+  test_rt_free(&rt);
+  const char* files[] = {"arena.dat", "arena.writer.lock", "arena.commit.lock"};
+  for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {
+    char path[256];
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+    (void)unlink(path);
+  }
+  (void)rmdir(dir);
+}
+
+TEST(op83, bip340_vectors_and_tampering) {
+  /* Official BIP-340 test vectors 0..3 (covers even-Y key, non-zero aux_rand,
+   * odd-Y secret key negation, and odd-Y nonce R negation). */
+  static const struct {
+    const char* seckey;
+    const char* pubkey;
+    const char* aux_rand;
+    const char* message;
+    const char* sig;
+  } vectors[] = {
+      {"0000000000000000000000000000000000000000000000000000000000000003",
+       "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9",
+       "0000000000000000000000000000000000000000000000000000000000000000",
+       "0000000000000000000000000000000000000000000000000000000000000000",
+       "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA8215"
+       "25F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0"},
+      {"B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF",
+       "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
+       "0000000000000000000000000000000000000000000000000000000000000001",
+       "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+       "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE3341"
+       "8906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A"},
+      {"C90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B14E5C9",
+       "DD308AFEC5777E13121FA72B9CC1B7CC0139715309B086C960E18FD969774EB8",
+       "C87AA53824B4D7AE2EB035A2B5BBBCCC080E76CDC6D1692C4B0B62D798E6D906",
+       "7E2D58D8B3BCDF1ABADEC7829054F90DDA9805AAB56C77333024B9D0A508B75C",
+       "5831AAEED7B44BB74E5EAB94BA9D4294C49BCF2A60728D8B4C200F50DD313C1B"
+       "AB745879A5AD954A72C45A91C3A51D3C7ADEA98D82F8481E0E1E03674A6F3FB7"},
+      {"0B432B2677937381AEF05BB02A66ECD012773062CF3FA2549E44F58ED2401710",
+       "25D1DFF95105F5253C4022F628A996AD3A0D95FBF21D468A1B33F8C160D8F517",
+       "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+       "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+       "7EB0509757E246F19449885651611CB965ECC1A187DD51B64FDA1EDC9637D5EC"
+       "97582B9CB13DB3933705B32BA982AF5AF25FD78881EBB32771FC5922EFC66EA3"},
+  };
+
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+    pl_vpush(t, test_crypto_bar(t, vectors[i].seckey));   /* base + 0 */
+    pl_vpush(t, test_crypto_bar(t, vectors[i].message));  /* base + 1 */
+    pl_vpush(t, test_crypto_bar(t, vectors[i].aux_rand)); /* base + 2 */
+    pl_vpush(t, test_crypto_bar(t, vectors[i].pubkey));   /* base + 3 */
+    pl_vpush(t, test_crypto_bar(t, vectors[i].sig));      /* base + 4 */
+
+    pl_val pk = test_crypto(t, "Bip340PublicKey", 1, base);
+    ASSERT(pl_nat_eq(pk, t->vstack[base + 3]));
+    ASSERT_EQ(pl_nat_byte_len(pk), 33);
+
+    pl_val sig = test_crypto(t, "Bip340Sign", 3, base);
+    ASSERT(pl_nat_eq(sig, t->vstack[base + 4]));
+    ASSERT_EQ(pl_nat_byte_len(sig), 65);
+
+    /* Verify valid signature: (pk, message, sig). */
+    t->vstack[base + 0] = t->vstack[base + 3];
+    t->vstack[base + 2] = t->vstack[base + 4];
+    ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 1);
+
+    /* Tampered message fails. */
+    t->vstack[base + 1] = 256; /* 0x00 bar */
+    ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 0);
+
+    /* Tampered signature fails. */
+    t->vstack[base + 1] = test_crypto_bar(t, vectors[i].message);
+    t->vstack[base + 2] = pl_nat_inc(t, &t->vstack[base + 4]);
+    ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 0);
+
+    t->vsp = base;
+  }
+
+  /* Variable-length messages (empty and arbitrary bytes with trailing 0). */
+  const char* msgs[] = {"", "616263", "00", "deadbeef00"};
+  for (size_t i = 0; i < sizeof(msgs) / sizeof(msgs[0]); i++) {
+    pl_vpush(t, test_crypto_bar(t, vectors[1].seckey));
+    pl_vpush(t, test_crypto_bar(t, msgs[i]));
+    pl_vpush(t, test_crypto_bar(t, vectors[0].aux_rand));
+    pl_val sig = test_crypto(t, "Bip340Sign", 3, base);
+    ASSERT_EQ(pl_nat_byte_len(sig), 65);
+    t->vstack[base + 2] = sig; /* root sig before allocating pubkey */
+    t->vstack[base + 0] = test_crypto_bar(t, vectors[1].pubkey);
+    ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 1);
+    t->vsp = base;
+  }
+
+  /* Bip340Verify returns 0 for unparseable pubkey (BIP-340 vector 5: x not on
+   * curve), out-of-range pubkey (x == p), and malformed bars / non-nats. */
+  const char* bad_pks[] = {
+      "EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34",
+      "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F",
+  };
+  for (size_t i = 0; i < sizeof(bad_pks) / sizeof(bad_pks[0]); i++) {
+    pl_vpush(t, test_crypto_bar(t, bad_pks[i]));
+    pl_vpush(t, test_crypto_bar(t, vectors[0].message));
+    pl_vpush(t, test_crypto_bar(t, vectors[0].sig));
+    ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 0);
+    t->vsp = base;
+  }
+  pl_vpush(t, 1); /* wrong pk length */
+  pl_vpush(t, 1);
+  pl_vpush(t, test_crypto_bar(t, vectors[0].sig));
+  ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 0);
+  t->vstack[base + 0] = test_crypto_bar(t, vectors[0].pubkey);
+  t->vstack[base + 1] = 0; /* malformed message bar */
+  ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 0);
+  t->vstack[base + 1] = 1;
+  t->vstack[base + 2] = test_app1(t, 0, 1); /* non-nat sig */
+  ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, base), 0);
+  t->vsp = base;
+  test_rt_free(&rt);
+}
+
+TEST(op83, bip340_keygen_roundtrip_and_laziness) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+
+  /* Dummy argument is non-strict: a throwing thunk is never forced. */
+  pl_vpush(t, test_app1(t, ax_s5('T', 'h', 'r', 'o', 'w'), 99));
+  t->vstack[base] = test_app1(t, 0, t->vstack[base]);
+  pl_vpush(t, test_p66(t));
+  t->vstack[base + 1] = test_app1(t, 0, t->vstack[base + 1]);
+  t->vstack[base] = test_app2(t, 0, t->vstack[base + 1], t->vstack[base]);
+  t->vsp = base + 1;
+  pl_vpush(t, test_crypto(t, "Bip340Keygen", 1, base));
+  pl_vpush(t, test_crypto(t, "Bip340Keygen", 1, base));
+
+  pl_cell* pair1 = pl_as(PL_TAG_APP, t->vstack[base + 1]);
+  pl_cell* pair2 = pl_as(PL_TAG_APP, t->vstack[base + 2]);
+  ASSERT_NOT_NULL(pair1);
+  ASSERT_NOT_NULL(pair2);
+  ASSERT_EQ(pl_app_head(pair1), 0);
+  ASSERT_EQ(pl_app_n(pair1), 2);
+  ASSERT_EQ(pl_app_head(pair2), 0);
+  ASSERT_EQ(pl_app_n(pair2), 2);
+
+  pl_vpush(t, pl_app_args(pair1)[0]); /* base + 3: sk1 */
+  pl_vpush(t, pl_app_args(pair1)[1]); /* base + 4: pk1 */
+  pl_vpush(t, pl_app_args(pair2)[0]); /* base + 5: sk2 */
+  pl_vpush(t, pl_app_args(pair2)[1]); /* base + 6: pk2 */
+
+  ASSERT_EQ(pl_nat_byte_len(t->vstack[base + 3]), 33);
+  ASSERT_EQ(pl_nat_byte_at(t->vstack[base + 3], 32), 1);
+  ASSERT_EQ(pl_nat_byte_len(t->vstack[base + 4]), 33);
+  ASSERT_EQ(pl_nat_byte_at(t->vstack[base + 4], 32), 1);
+  ASSERT_FALSE(pl_nat_eq(t->vstack[base + 3], t->vstack[base + 5]));
+  ASSERT_FALSE(pl_nat_eq(t->vstack[base + 4], t->vstack[base + 6]));
+
+  /* Derived pubkey matches keygen's pubkey, and sign/verify round-trips. */
+  pl_val derived = test_crypto(t, "Bip340PublicKey", 1, base + 3);
+  ASSERT(pl_nat_eq(derived, t->vstack[base + 4]));
+
+  size_t sign_base = t->vsp;
+  pl_vpush(t, t->vstack[base + 3]);
+  pl_vpush(t, test_crypto_bar(t, "68656c6c6f"));
+  pl_vpush(
+      t,
+      test_crypto_bar(
+          t,
+          "0000000000000000000000000000000000000000000000000000000000000000"));
+  pl_val sig = test_crypto(t, "Bip340Sign", 3, sign_base);
+  t->vstack[sign_base + 0] = t->vstack[base + 4];
+  t->vstack[sign_base + 2] = sig;
+  ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, sign_base), 1);
+  t->vstack[sign_base + 0] = t->vstack[base + 6]; /* wrong pubkey */
+  ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, sign_base), 0);
+
+  t->vsp = base;
+  test_rt_free(&rt);
+}
+
+TEST(op83, bip340_tweak_even_odd_and_taproot_parity) {
+  /* G (seckey=1) has even Y (0x...b8); -G (seckey=n-1) has odd Y (p - G.y).
+   * Both share the same x-only pubkey, and zero-tweaking n-1 must negate it
+   * back to 1. */
+  const char* keys[] = {
+      "0000000000000000000000000000000000000000000000000000000000000001",
+      "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140",
+  };
+  const char* tweaks[] = {
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0000000000000000000000000000000000000000000000000000000000000001",
+      "0000000000000000000000000000000000000000000000000000000000000002",
+      "0000000000000000000000000000000000000000000000000000000000000003",
+      "0000000000000000000000000000000000000000000000000000000000000004",
+      "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+  };
+
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+  bool saw_even = false;
+  bool saw_odd = false;
+
+  for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+    for (size_t tw = 0; tw < sizeof(tweaks) / sizeof(tweaks[0]); tw++) {
+      pl_vpush(t, test_crypto_bar(t, keys[k]));    /* base + 0: sk */
+      pl_vpush(t, test_crypto_bar(t, tweaks[tw])); /* base + 1: tweak */
+      pl_vpush(t, test_crypto(t, "Bip340PublicKey", 1, base)); /* base + 2 */
+      pl_vpush(t, test_crypto(t, "Bip340TweakSecretKey", 2,
+                              base)); /* base + 3: sk' */
+      ASSERT_EQ(pl_nat_byte_len(t->vstack[base + 3]), 33);
+
+      /* Tweak public key with same tweak. */
+      size_t pk_base = t->vsp;
+      pl_vpush(t, t->vstack[base + 2]);
+      pl_vpush(t, t->vstack[base + 1]);
+      pl_vpush(t, test_crypto(t, "Bip340TweakPublicKey", 2, pk_base));
+      pl_cell* res = pl_as(PL_TAG_APP, t->vstack[pk_base + 2]);
+      ASSERT_NOT_NULL(res);
+      ASSERT_EQ(pl_app_head(res), 0);
+      ASSERT_EQ(pl_app_n(res), 2);
+      pl_vpush(t, pl_app_args(res)[0]); /* pk_base + 3: pk' */
+      pl_val parity = pl_app_args(res)[1];
+      ASSERT(parity == 0 || parity == 1);
+      if (parity == 0)
+        saw_even = true;
+      else
+        saw_odd = true;
+
+      /* Pubkey of tweaked secret key equals tweaked public key. */
+      pl_val pk_from_sk = test_crypto(t, "Bip340PublicKey", 1, base + 3);
+      ASSERT(pl_nat_eq(pk_from_sk, t->vstack[pk_base + 3]));
+
+      /* Zero tweak leaves pubkey unchanged (parity 0) and normalizes odd-Y sk
+       * (n-1) by negating it mod n back to 1. */
+      if (tw == 0) {
+        ASSERT(pl_nat_eq(t->vstack[pk_base + 3], t->vstack[base + 2]));
+        ASSERT_EQ(parity, 0);
+        if (k == 0) {
+          ASSERT(pl_nat_eq(t->vstack[base + 3], t->vstack[base + 0]));
+        } else {
+          ASSERT_FALSE(pl_nat_eq(t->vstack[base + 3], t->vstack[base + 0]));
+          pl_val one = test_crypto_bar(t, keys[0]);
+          ASSERT(pl_nat_eq(t->vstack[base + 3], one));
+        }
+      }
+
+      /* Signature made with tweaked sk verifies under tweaked pk. */
+      size_t sbase = t->vsp;
+      pl_vpush(t, t->vstack[base + 3]);
+      pl_vpush(t, test_crypto_bar(t, "746170726f6f74"));
+      pl_vpush(t, test_crypto_bar(t, tweaks[0]));
+      pl_val sig = test_crypto(t, "Bip340Sign", 3, sbase);
+      t->vstack[sbase + 0] = t->vstack[pk_base + 3];
+      t->vstack[sbase + 2] = sig;
+      ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, sbase), 1);
+      if (tw > 0) {
+        t->vstack[sbase + 0] = t->vstack[base + 2]; /* untweaked pk fails */
+        ASSERT_EQ(test_crypto(t, "Bip340Verify", 3, sbase), 0);
+      }
+      t->vsp = base;
+    }
+  }
+  ASSERT(saw_even && saw_odd);
+  test_rt_free(&rt);
+}
+
+TEST(op83, bip340_rejects_malformed_and_invalid_inputs) {
+  const char* valid_sk =
+      "0000000000000000000000000000000000000000000000000000000000000003";
+  const char* valid_pk =
+      "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9";
+  const char* zero32 =
+      "0000000000000000000000000000000000000000000000000000000000000000";
+  /* secp256k1 group order n. */
+  const char* order_n =
+      "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
+  /* -3 mod n (negation of valid_sk=3, whose tweak hits point at infinity). */
+  const char* neg_three =
+      "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD036413E";
+  const char* bad_pk_off_curve =
+      "EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34";
+
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+
+  /* Malformed bar / wrong length rejections. */
+  pl_vpush(t, 0);
+  test_crypto_rejection(t, "Bip340PublicKey", 1, base,
+                        "Bip340PublicKey: expected a 32-byte secret key bar");
+  t->vstack[base] = 1;
+  test_crypto_rejection(t, "Bip340PublicKey", 1, base,
+                        "Bip340PublicKey: expected a 32-byte secret key bar");
+  t->vsp = base;
+
+  pl_vpush(t, test_crypto_bar(t, valid_sk));
+  pl_vpush(t, 0); /* invalid msg bar */
+  pl_vpush(t, test_crypto_bar(t, zero32));
+  test_crypto_rejection(t, "Bip340Sign", 3, base,
+                        "Bip340Sign: expected a 32-byte secret key bar, "
+                        "message bar, and 32-byte aux_rand bar");
+  t->vstack[base + 1] = 1;
+  t->vstack[base + 2] = 1; /* wrong aux_rand length */
+  test_crypto_rejection(t, "Bip340Sign", 3, base,
+                        "Bip340Sign: expected a 32-byte secret key bar, "
+                        "message bar, and 32-byte aux_rand bar");
+  t->vsp = base;
+
+  pl_vpush(t, test_crypto_bar(t, valid_sk));
+  pl_vpush(t, 1); /* wrong tweak length */
+  test_crypto_rejection(
+      t, "Bip340TweakSecretKey", 2, base,
+      "Bip340TweakSecretKey: expected a 32-byte secret key bar and "
+      "32-byte tweak bar");
+  t->vstack[base] = test_crypto_bar(t, valid_pk);
+  test_crypto_rejection(
+      t, "Bip340TweakPublicKey", 2, base,
+      "Bip340TweakPublicKey: expected a 32-byte public key bar and "
+      "32-byte tweak bar");
+  t->vsp = base;
+
+  /* Invalid secret keys (0 and n) are rejected as catchable PLAN exceptions. */
+  const char* bad_sks[] = {zero32, order_n};
+  for (size_t i = 0; i < sizeof(bad_sks) / sizeof(bad_sks[0]); i++) {
+    pl_vpush(t, test_crypto_bar(t, bad_sks[i]));
+    pl_vpush(t, 1);
+    pl_vpush(t, test_crypto_bar(t, zero32));
+    test_crypto_rejection(t, "Bip340PublicKey", 1, base,
+                          "Bip340PublicKey: invalid secret key");
+    test_crypto_rejection(t, "Bip340Sign", 3, base,
+                          "Bip340Sign: invalid secret key");
+    t->vstack[base + 1] = test_crypto_bar(t, zero32);
+    test_crypto_rejection(t, "Bip340TweakSecretKey", 2, base,
+                          "Bip340TweakSecretKey: invalid secret key");
+    t->vsp = base;
+  }
+
+  /* Invalid public key for tweak. */
+  pl_vpush(t, test_crypto_bar(t, bad_pk_off_curve));
+  pl_vpush(t, test_crypto_bar(t, zero32));
+  test_crypto_rejection(t, "Bip340TweakPublicKey", 2, base,
+                        "Bip340TweakPublicKey: invalid public key");
+  t->vsp = base;
+
+  /* Invalid tweaks: tweak == n (out of range) and tweak == -sk (infinity). */
+  const char* bad_tweaks[] = {order_n, neg_three};
+  for (size_t i = 0; i < sizeof(bad_tweaks) / sizeof(bad_tweaks[0]); i++) {
+    pl_vpush(t, test_crypto_bar(t, valid_sk));
+    pl_vpush(t, test_crypto_bar(t, bad_tweaks[i]));
+    test_crypto_rejection(t, "Bip340TweakSecretKey", 2, base,
+                          "Bip340TweakSecretKey: tweak failed");
+    t->vstack[base] = test_crypto_bar(t, valid_pk);
+    test_crypto_rejection(t, "Bip340TweakPublicKey", 2, base,
+                          "Bip340TweakPublicKey: tweak failed");
+    t->vsp = base;
+  }
+
+  test_rt_free(&rt);
 }
