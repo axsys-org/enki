@@ -135,6 +135,8 @@ pl_val pl_op83_hmac_sha256(pl_thread* t, size_t ab);
 pl_val pl_op83_ed25519_public_key(pl_thread* t, size_t ab);
 pl_val pl_op83_ed25519_sign(pl_thread* t, size_t ab);
 pl_val pl_op83_ed25519_verify(pl_thread* t, size_t ab);
+pl_val pl_op83_ed25519_add_scalar_pub(pl_thread* t, size_t ab);
+pl_val pl_op83_ed25519_add_scalar_sec(pl_thread* t, size_t ab);
 pl_val pl_op83_bip340_public_key(pl_thread* t, size_t ab);
 pl_val pl_op83_bip340_keygen(pl_thread* t, size_t ab);
 pl_val pl_op83_bip340_sign(pl_thread* t, size_t ab);

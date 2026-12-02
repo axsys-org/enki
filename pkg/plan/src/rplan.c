@@ -1468,6 +1468,126 @@ pl_val pl_op83_ed25519_verify(pl_thread* t, size_t ab) {
   return rc == 0 ? 1 : 0;
 }
 
+/* RFC 8032 section 5.1.3 canonical compressed point check: reject y >= p
+ * (p = 2^255 - 19) and reject x == 0 with negative sign bit (y == 1 or
+ * y == p - 1 with bit 255 set). */
+static bool rp_ed25519_point_is_canonical(const uint8_t pk[32]) {
+  uint8_t top = pk[31] & 0x7f;
+  bool mid_all_ff = true;
+  bool mid_all_00 = true;
+  for (size_t i = 1; i < 31; i++) {
+    if (pk[i] != 0xff)
+      mid_all_ff = false;
+    if (pk[i] != 0x00)
+      mid_all_00 = false;
+  }
+  if (top == 0x7f && mid_all_ff && pk[0] >= 0xed)
+    return false;
+  if ((pk[31] & 0x80) != 0) {
+    if (top == 0x00 && mid_all_00 && pk[0] == 0x01)
+      return false;
+    if (top == 0x7f && mid_all_ff && pk[0] == 0xec)
+      return false;
+  }
+  return true;
+}
+
+/* Ed25519AddScalarPub pubkey scalar -> 32-byte tweaked public key bar.
+ * Clears bit 255 of scalar (matching zuse.hoon ++scap / orlp/ed25519) and
+ * computes pubkey + (n mod L) * B on Ed25519. */
+pl_val pl_op83_ed25519_add_scalar_pub(pl_thread* t, size_t ab) {
+  size_t pk_n, sca_n;
+  if (!rp_crypto_bar_size(ARG(0), &pk_n) || pk_n != crypto_core_ed25519_BYTES ||
+      !rp_crypto_bar_size(ARG(1), &sca_n) ||
+      sca_n != crypto_core_ed25519_SCALARBYTES)
+    rp_crypto_raise(t, "Ed25519AddScalarPub: expected a 32-byte public key bar "
+                       "and 32-byte scalar bar");
+  rp_crypto_init(t);
+  uint8_t pk[crypto_core_ed25519_BYTES];
+  uint8_t n64[crypto_core_ed25519_NONREDUCEDSCALARBYTES] = {0};
+  rp_crypto_copy(ARG(0), pk, sizeof(pk));
+  if (!rp_ed25519_point_is_canonical(pk))
+    rp_crypto_raise(t, "Ed25519AddScalarPub: invalid public key");
+  rp_crypto_copy(ARG(1), n64, crypto_core_ed25519_SCALARBYTES);
+  n64[31] &= 0x7f;
+
+  uint8_t n[crypto_core_ed25519_SCALARBYTES];
+  crypto_core_ed25519_scalar_reduce(n, n64);
+  sodium_memzero(n64, sizeof(n64));
+
+  uint8_t out_pk[crypto_core_ed25519_BYTES];
+  if (sodium_is_zero(n, sizeof(n))) {
+    static const uint8_t id[crypto_core_ed25519_BYTES] = {1};
+    int rc = crypto_core_ed25519_add(out_pk, pk, id);
+    sodium_memzero(n, sizeof(n));
+    if (rc != 0)
+      rp_crypto_raise(t, "Ed25519AddScalarPub: invalid public key");
+    return rp_crypto_bar(t, out_pk, sizeof(out_pk));
+  }
+
+  uint8_t nB[crypto_core_ed25519_BYTES];
+  int mul_rc = crypto_scalarmult_ed25519_base_noclamp(nB, n);
+  sodium_memzero(n, sizeof(n));
+  if (mul_rc != 0)
+    rp_crypto_raise(t, "Ed25519AddScalarPub: scalar multiplication failed");
+
+  int add_rc = crypto_core_ed25519_add(out_pk, pk, nB);
+  if (add_rc != 0)
+    rp_crypto_raise(t, "Ed25519AddScalarPub: invalid public key");
+  return rp_crypto_bar(t, out_pk, sizeof(out_pk));
+}
+
+/* Ed25519AddScalarSec seckey scalar -> 64-byte tweaked expanded secret key bar.
+ * Matches zuse.hoon ++scas / orlp/ed25519: clears bit 255 of scalar, computes
+ * ns0 = (s0 + n) mod L and ns1 = SHA-512(s1 || scalar)[0..31], returning
+ * ns0 || ns1. */
+pl_val pl_op83_ed25519_add_scalar_sec(pl_thread* t, size_t ab) {
+  size_t sek_n, sca_n;
+  if (!rp_crypto_bar_size(ARG(0), &sek_n) || sek_n != 64 ||
+      !rp_crypto_bar_size(ARG(1), &sca_n) ||
+      sca_n != crypto_core_ed25519_SCALARBYTES)
+    rp_crypto_raise(t, "Ed25519AddScalarSec: expected a 64-byte secret key bar "
+                       "and 32-byte scalar bar");
+  rp_crypto_init(t);
+  uint8_t sek[64];
+  uint8_t sca[crypto_core_ed25519_SCALARBYTES];
+  rp_crypto_copy(ARG(0), sek, sizeof(sek));
+  rp_crypto_copy(ARG(1), sca, sizeof(sca));
+
+  uint8_t s0_64[crypto_core_ed25519_NONREDUCEDSCALARBYTES] = {0};
+  memcpy(s0_64, sek, crypto_core_ed25519_SCALARBYTES);
+  uint8_t s0_red[crypto_core_ed25519_SCALARBYTES];
+  crypto_core_ed25519_scalar_reduce(s0_red, s0_64);
+
+  uint8_t n_64[crypto_core_ed25519_NONREDUCEDSCALARBYTES] = {0};
+  memcpy(n_64, sca, crypto_core_ed25519_SCALARBYTES);
+  n_64[31] &= 0x7f;
+  uint8_t n_red[crypto_core_ed25519_SCALARBYTES];
+  crypto_core_ed25519_scalar_reduce(n_red, n_64);
+
+  uint8_t out_sek[64];
+  crypto_core_ed25519_scalar_add(out_sek, s0_red, n_red);
+
+  uint8_t hash_in[64];
+  memcpy(hash_in, sek + 32, 32);
+  memcpy(hash_in + 32, sca, 32);
+  uint8_t hash_out[crypto_hash_sha512_BYTES];
+  (void)crypto_hash_sha512(hash_out, hash_in, sizeof(hash_in));
+  memcpy(out_sek + 32, hash_out, 32);
+
+  pl_val out = rp_crypto_bar(t, out_sek, sizeof(out_sek));
+  sodium_memzero(sek, sizeof(sek));
+  sodium_memzero(sca, sizeof(sca));
+  sodium_memzero(s0_64, sizeof(s0_64));
+  sodium_memzero(s0_red, sizeof(s0_red));
+  sodium_memzero(n_64, sizeof(n_64));
+  sodium_memzero(n_red, sizeof(n_red));
+  sodium_memzero(hash_in, sizeof(hash_in));
+  sodium_memzero(hash_out, sizeof(hash_out));
+  sodium_memzero(out_sek, sizeof(out_sek));
+  return out;
+}
+
 /* BoxKey seed peer -> the 32-byte key two worlds share: X25519 between this
  * world's Ed25519 seed and a peer's Ed25519 public key, each in its
  * Curve25519 form, hashed as crypto_box does.  Both sides derive the same
