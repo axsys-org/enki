@@ -171,6 +171,19 @@ typedef struct pl_profile_zone {
   bool live; /* at least one physical backend currently has this segment */
 } pl_profile_zone;
 
+/* Mount strings and the array are immutable for the lifetime of the threads.
+ * prefix is a canonical absolute virtual path, root a canonical host directory.
+ */
+typedef struct pl_file_mount {
+  const char* prefix;
+  const char* root;
+} pl_file_mount;
+
+typedef struct pl_file_mounts {
+  const pl_file_mount* entries;
+  size_t count;
+} pl_file_mounts;
+
 struct pl_thread {
   pl_heap* heap;
   pl_thread*
@@ -230,6 +243,7 @@ struct pl_thread {
   /* When non-NULL, ReadFile and ReadFolder resolve their arguments relative
    * to this root and refuse paths whose canonical target escapes it. */
   const char* rplan_file_root_c;
+  pl_file_mounts rplan_file_mounts;
 
   /* Called immediately before a descriptor-marked host effect begins.
    * Embedders use this to move an effectful green thread onto a syscall-safe

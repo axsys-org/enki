@@ -144,6 +144,7 @@ er_actor* er_scheduler_actor(er_scheduler* sys) {
   pl_thread* t = pl_thread_new(heap);
   t->rplan_f = true; /* actors exist to perform effects */
   t->rplan_file_root_c = sys->cfg.file_root_c;
+  t->rplan_file_mounts = sys->cfg.file_mounts;
   return er_register(sys, heap, t, false);
 }
 
@@ -678,29 +679,36 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     if (sys->mode != ER_MODE_LIVE) /* only the event log reads the hash */
       er_vals_hash(args, argc, hash);
     pl_val result;
+    bool ok;
     if (sys->mode == ER_MODE_REPLAY) {
       const er_event* e = er_replay_next(sys);
       ax_assume(e->kind == ER_EV_FOLDER && e->actor == a->id &&
                     memcmp(e->args_hash, hash, 32) == 0,
                 "er_log: replay divergence at a ReadFolder");
-      result = er_folder_result_build(t, e->data, e->data_n);
+      ok = e->data_n != 0;
+      if (ok)
+        result = er_folder_result_build(t, e->data, e->data_n);
     } else {
       /* Root the path while the directory result is assembled: its request
        * spine may move during collection. */
       size_t base = t->vsp;
       pl_vpush(t, args[0]);
       er_service_unlock(sys, locked);
-      result = pl_rplan_read_folder(t, t->vstack[base]);
+      ok = pl_rplan_read_folder(t, t->vstack[base], &result);
       er_service_relock(sys, locked);
       t->vsp = base;
       if (sys->mode == ER_MODE_RECORD) {
         er_event e = {.kind = ER_EV_FOLDER, .actor = a->id};
         memcpy(e.args_hash, hash, 32);
-        e.data = er_folder_result_encode(result, &e.data_n);
+        if (ok)
+          e.data = er_folder_result_encode(result, &e.data_n);
         ax_arrpush(sys->rec->ev, e);
       }
     }
-    pl_thread_deposit(t, result);
+    if (ok)
+      pl_thread_deposit(t, result);
+    else
+      pl_thread_deposit_exception(t, pl_thread_request(t));
     a->status = ER_ACTOR_RUNNABLE;
     er_enqueue(a);
     return;
@@ -1389,7 +1397,8 @@ static uint8_t* er_nat_bytes(pl_val v, uint64_t* out_n) {
 
 /* ReadFolder log payload: entry count followed by
  *   is-folder:u8, name-length:u64-le, name-bytes
- * for every entry.  Zero is both an empty row and the rplan error result. */
+ * for every entry. A failed listing has no payload, even the count is absent.
+ */
 static uint8_t* er_folder_result_encode(pl_val row, uint64_t* out_n) {
   pl_cell* row_p = NULL;
   uint32_t count = 0;
