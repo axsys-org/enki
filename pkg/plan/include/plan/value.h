@@ -79,6 +79,8 @@ typedef enum {
 #define PL_F_HOLE   0x2u /* currently evaluating */
 #define PL_F_PIN_HASHED                                                        \
   0x4u /* PIN hash is finalized and indexed (possibly staged until Save) */
+#define PL_F_NAT_INTERNED                                                      \
+  0x4u /* NAT lives in the GC3 native intern table (disjoint from PINs) */
 #define PL_F_PIN_PROXY                                                         \
   0x8u /* PIN cell 6 is an atomic canonical-target pl_val, not code */
 
@@ -205,6 +207,9 @@ static inline uint64_t pl_tag_for_kind(pl_kind k) {
  * so a one-cell tail needs only its header. No references may point here. */
 static inline uint32_t pl_nat_limbs(pl_cell* p) {
   return pl_hdr_meta(p[0]);
+}
+static inline bool pl_nat_is_interned(pl_cell* p) {
+  return (pl_hdr_flags(p[0]) & PL_F_NAT_INTERNED) != 0;
 }
 static inline uint64_t* pl_nat_limb_ptr(pl_cell* p) {
   return (uint64_t*)(p + 1);

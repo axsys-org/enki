@@ -673,7 +673,7 @@ TEST(native, global_cache_export_import_and_local_checkpoint) {
 /* Offset assertions deliberately encode the v1 disk ABI. Mutations below
  * recompute checksums so validation must inspect the contents too. */
 static void rewrite_super(int fd, unsigned slot, size_t field, uint64_t value) {
-  uint8_t sb[184];
+  uint8_t sb[192];
   off_t at = (off_t)(slot * PL_NATIVE_GRANULE);
   ASSERT_EQ(pread(fd, sb, sizeof(sb), at), sizeof(sb));
   memcpy(sb + field, &value, 8);
@@ -1226,4 +1226,236 @@ TEST(native, gc2_preserves_native_terminals_and_code_side_roots) {
   ASSERT_EQ(pl_pin_body(pl_ptr(native)), 777);
   char err[192];
   ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+}
+
+static uint64_t count_records_of_type(uint64_t want_type) {
+  char path[256];
+  snprintf(path, sizeof(path), "%s/arena.dat", native_dir);
+  int fd = open(path, O_RDONLY);
+  ASSERT_GTE(fd, 0);
+  struct stat st;
+  ASSERT_EQ(fstat(fd, &st), 0);
+  uint64_t count = 0, at = 2 * PL_NATIVE_GRANULE;
+  while (at < (uint64_t)st.st_size) {
+    uint64_t boundary = (at / PL_NATIVE_GRANULE + 1) * PL_NATIVE_GRANULE;
+    if (boundary - at < 48) {
+      at = boundary;
+      continue;
+    }
+    uint64_t header[6];
+    ASSERT_EQ(pread(fd, header, sizeof(header), (off_t)at), sizeof(header));
+    uint64_t len = header[4], type = header[5];
+    if (len == 0) {
+      at = boundary;
+      continue;
+    }
+    if (type == want_type)
+      count++;
+    at += len;
+  }
+  close(fd);
+  return count;
+}
+
+static pl_val make_boxed_tag(const char* text) {
+  pl_val v = pl_nat_from_bytes(rt.t, (const uint8_t*)text, strlen(text));
+  ASSERT_EQ(pl_tag(v), PL_TAG_NAT);
+  return v;
+}
+
+TEST(native, head_nat_interning_dedups_persists_and_verifies) {
+  static const char tag_a[] = "ConstructorAlphaLongTag";
+  static const char tag_b[] = "ConstructorBetaLongTag";
+  char err[256];
+  uint8_t h1[32], h2[32], h3[32], h4[32], h5[32];
+
+  /* Two distinct GC1 boxed nats with identical bytes used as APP heads in
+   * different PINs must collapse to one N_NAT record and identical pl_val. */
+  size_t base = rt.t->vsp;
+  pl_vpush(rt.t, make_boxed_tag(tag_a));
+  pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+  pl_val arg1 = 11;
+  pl_vpush(rt.t, pl_mk_app_from(rt.t, rt.t->vstack[base], 1, &arg1));
+  rt.t->vstack[base + 1] = pl_nf(rt.t, rt.t->vstack[base + 1]);
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[base + 1]));
+  ASSERT(
+      pl_store_save_pin(rt.store, rt.t->vstack[base + 2], h1, err, sizeof(err)),
+      "%s", err);
+  pl_val pin1 = pl_store_load(rt.t, h1);
+  rt.t->vsp = base;
+
+  /* Second PIN with a fresh GC1 copy of tag_a plus an inline arg copy of the
+   * same nat, and a second APP headed by tag_b. */
+  pl_vpush(rt.t, make_boxed_tag(tag_a));
+  pl_vpush(rt.t, make_boxed_tag(tag_b));
+  pl_gc_reserve(rt.t, PL_APP_CELLS(2) + PL_APP_CELLS(1));
+  pl_val b_arg = 22;
+  pl_val app_b = pl_mk_app_from(rt.t, rt.t->vstack[base + 1], 1, &b_arg);
+  pl_val a_args[2] = {rt.t->vstack[base], app_b};
+  pl_vpush(rt.t, pl_mk_app_from(rt.t, rt.t->vstack[base], 2, a_args));
+  rt.t->vstack[base + 2] = pl_nf(rt.t, rt.t->vstack[base + 2]);
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[base + 2]));
+  ASSERT(pl_store_save_root(rt.store, rt.t->vstack[base + 3], h2, err,
+                            sizeof(err)),
+         "%s", err);
+  pl_val pin2 = pl_store_load(rt.t, h2);
+  rt.t->vsp = base;
+
+  pl_cell* app1 = pl_ptr(pl_pin_body(pl_ptr(pin1)));
+  pl_cell* app2 = pl_ptr(pl_pin_body(pl_ptr(pin2)));
+  pl_val head1 = pl_app_head(app1);
+  pl_val head2 = pl_app_head(app2);
+  pl_val inline_arg = pl_app_args(app2)[0];
+  pl_val head_b = pl_app_head(pl_ptr(pl_app_args(app2)[1]));
+
+  ASSERT_EQ(head1, head2);
+  ASSERT_EQ(pl_tag(head1), PL_TAG_NAT);
+  ASSERT(pl_nat_is_interned(pl_ptr(head1)));
+  ASSERT(pl_nat_is_interned(pl_ptr(head_b)));
+  ASSERT_NEQ(head1, head_b);
+  ASSERT_FALSE(pl_nat_eq(head1, head_b));
+  ASSERT(pl_nat_eq(head1, head2));
+  /* Inline non-head arg copy stays un-interned but compares equal. */
+  ASSERT_FALSE(pl_nat_is_interned(pl_ptr(inline_arg)));
+  ASSERT_NEQ(head2, inline_arg);
+  ASSERT(pl_nat_eq(head2, inline_arg));
+  /* Mixed interned vs fresh GC1 nat equality. */
+  pl_val gc1_a = make_boxed_tag(tag_a);
+  pl_val gc1_b = make_boxed_tag(tag_b);
+  ASSERT(pl_nat_eq(head1, gc1_a));
+  ASSERT_FALSE(pl_nat_eq(head1, gc1_b));
+  ASSERT_EQ(count_records_of_type(5), 2); /* exactly tag_a and tag_b */
+
+  /* Re-staging an already-interned head as an APP head reuses N_NAT without
+   * creating another record; pinning it directly strips PL_F_NAT_INTERNED. */
+  pl_vpush(rt.t, head1);
+  pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+  pl_val arg3 = 33;
+  pl_vpush(rt.t, pl_mk_app_from(rt.t, rt.t->vstack[base], 1, &arg3));
+  rt.t->vstack[base + 1] = pl_nf(rt.t, rt.t->vstack[base + 1]);
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[base + 1]));
+  ASSERT(
+      pl_store_save_pin(rt.store, rt.t->vstack[base + 2], h3, err, sizeof(err)),
+      "%s", err);
+  pl_val pin3 = pl_store_load(rt.t, h3);
+  ASSERT_EQ(pl_app_head(pl_ptr(pl_pin_body(pl_ptr(pin3)))), head1);
+  rt.t->vsp = base;
+
+  pl_vpush(rt.t, pl_pin(rt.t, head1));
+  ASSERT(pl_store_save_root(rt.store, rt.t->vstack[base], h4, err, sizeof(err)),
+         "%s", err);
+  pl_val pin4 = pl_store_load(rt.t, h4);
+  pl_val body4 = pl_pin_body(pl_ptr(pin4));
+  ASSERT_FALSE(pl_nat_is_interned(pl_ptr(body4)));
+  ASSERT(pl_nat_eq(body4, head1));
+  ASSERT_EQ(count_records_of_type(5), 2);
+  rt.t->vsp = base;
+
+  /* Usage accounting and full scrub verification. */
+  pl_store_usage usage;
+  ASSERT(pl_store_get_usage(rt.store, &usage, err, sizeof(err)), "%s", err);
+  ASSERT_EQ(usage.committed_bytes, usage.object_bytes + usage.index_bytes +
+                                       usage.journal_bytes +
+                                       usage.overhead_bytes);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+
+  /* Uncommitted Ice with a third boxed head nat is discarded on reopen. */
+  pl_vpush(rt.t, make_boxed_tag("EphemeralIcedOnlyTagName"));
+  pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+  pl_val arg5 = 55;
+  pl_vpush(rt.t, pl_mk_app_from(rt.t, rt.t->vstack[base], 1, &arg5));
+  rt.t->vstack[base + 1] = pl_nf(rt.t, rt.t->vstack[base + 1]);
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[base + 1]));
+  ASSERT(
+      pl_store_save_pin(rt.store, rt.t->vstack[base + 2], h5, err, sizeof(err)),
+      "%s", err);
+  ASSERT_EQ(count_records_of_type(5), 3);
+  rt.t->vsp = base;
+
+  /* Reopen preserves addresses of committed N_NATs and drops uncommitted one.
+   */
+  close_rt();
+  reopen_rt();
+  ASSERT_EQ(count_records_of_type(5), 2);
+  ASSERT_EQ(pl_app_head(pl_ptr(pl_pin_body(pl_ptr(pl_store_load(rt.t, h1))))),
+            head1);
+  ASSERT_EQ(pl_app_head(pl_ptr(pl_pin_body(pl_ptr(pl_store_load(rt.t, h2))))),
+            head1);
+  ASSERT_EQ(pl_app_head(pl_ptr(pl_pin_body(pl_ptr(pl_store_load(rt.t, h3))))),
+            head1);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+
+  /* Tampering with an N_NAT payload (even with a valid checksum) is caught. */
+  uint64_t nat_off = pl_addr(head1) - PL_NATIVE_BASE - 48;
+  close_rt();
+  char path[256];
+  snprintf(path, sizeof(path), "%s/arena.dat", native_dir);
+  int fd = open(path, O_RDWR);
+  ASSERT_GTE(fd, 0);
+  uint64_t len;
+  ASSERT_EQ(pread(fd, &len, 8, (off_t)(nat_off + 32)), 8);
+  uint8_t* bytes = malloc((size_t)len);
+  ASSERT_NOT_NULL(bytes);
+  ASSERT_EQ(pread(fd, bytes, (size_t)len, (off_t)nat_off), (ssize_t)len);
+  bytes[48 + 8] ^= 1; /* flip a limb bit and recompute checksum */
+  ax_sha256(bytes + 32, (size_t)len - 32, bytes);
+  ASSERT_EQ(pwrite(fd, bytes, (size_t)len, (off_t)nat_off), (ssize_t)len);
+  close(fd);
+  free(bytes);
+  reopen_rt();
+  ASSERT_FALSE(pl_store_verify(rt.store, err, sizeof(err)));
+}
+
+TEST(native, head_nat_verifier_rejects_inline_boxed_head_and_fault_retry) {
+  static const char tag[] = "RejectInlineHeadLongTag";
+  char err[256];
+  uint8_t h[32];
+
+  size_t base = rt.t->vsp;
+  pl_vpush(rt.t, make_boxed_tag(tag));
+  pl_gc_reserve(rt.t, PL_APP_CELLS(2));
+  pl_val args[2] = {rt.t->vstack[base], 7};
+  pl_vpush(rt.t, pl_mk_app_from(rt.t, rt.t->vstack[base], 2, args));
+  rt.t->vstack[base + 1] = pl_nf(rt.t, rt.t->vstack[base + 1]);
+  pl_vpush(rt.t, pl_pin(rt.t, rt.t->vstack[base + 1]));
+
+  /* Fault at N_NAT publication must fail staging cleanly and succeed on retry.
+   */
+  pl_native_set_fault(rt.store, fault_return, "nat");
+  ASSERT_FALSE(
+      pl_store_save_pin(rt.store, rt.t->vstack[base + 2], h, err, sizeof(err)));
+  ASSERT_FALSE(pl_pin_is_hashed(rt.t->vstack[base + 2]));
+  pl_native_set_fault(rt.store, NULL, NULL);
+  ASSERT(
+      pl_store_save_root(rt.store, rt.t->vstack[base + 2], h, err, sizeof(err)),
+      "%s", err);
+  pl_val pin = pl_store_load(rt.t, h);
+  rt.t->vsp = base;
+
+  /* Pointing APP.head at the inline arg nat inside N_OBJECT must fail verify,
+   * even with a recomputed record checksum (content hash is unchanged!). */
+  pl_cell* app = pl_ptr(pl_pin_body(pl_ptr(pin)));
+  pl_val inline_copy = pl_app_args(app)[0];
+  uint64_t obj_off = pl_addr(pin) - PL_NATIVE_BASE - 48;
+  uint64_t head_field_off =
+      pl_addr(pl_pin_body(pl_ptr(pin))) + 8 - PL_NATIVE_BASE - obj_off;
+  close_rt();
+
+  char path[256];
+  snprintf(path, sizeof(path), "%s/arena.dat", native_dir);
+  int fd = open(path, O_RDWR);
+  ASSERT_GTE(fd, 0);
+  uint64_t len;
+  ASSERT_EQ(pread(fd, &len, 8, (off_t)(obj_off + 32)), 8);
+  uint8_t* bytes = malloc((size_t)len);
+  ASSERT_NOT_NULL(bytes);
+  ASSERT_EQ(pread(fd, bytes, (size_t)len, (off_t)obj_off), (ssize_t)len);
+  memcpy(bytes + head_field_off, &inline_copy, 8);
+  ax_sha256(bytes + 32, (size_t)len - 32, bytes);
+  ASSERT_EQ(pwrite(fd, bytes, (size_t)len, (off_t)obj_off), (ssize_t)len);
+  close(fd);
+  free(bytes);
+
+  reopen_rt();
+  ASSERT_FALSE(pl_store_verify(rt.store, err, sizeof(err)));
 }
