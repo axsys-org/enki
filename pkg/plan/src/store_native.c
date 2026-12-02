@@ -36,11 +36,11 @@
 #else
 #define N_ARCH 0u
 #endif
-#define N_LAYOUT     1u
+#define N_LAYOUT     2u
 #define N_SLOT_COUNT (PL_NATIVE_BYTES / (PL_PIN_CELLS(0) * 8) + 1)
 #define N_SLOT_BYTES (N_SLOT_COUNT * 8)
 
-enum { N_OBJECT = 1, N_INDEX, N_JOURNAL, N_CACHE };
+enum { N_OBJECT = 1, N_INDEX, N_JOURNAL, N_CACHE, N_NAT };
 typedef struct native_record {
   uint8_t checksum[32];
   uint64_t len, type;
@@ -50,7 +50,7 @@ typedef struct native_index {
   uint64_t bit;    /* 0..255 branch, 256 leaf */
   uint8_t key[32]; /* leaf key; zero on branches */
   uint64_t child[2];
-  uint64_t value; /* object record offset or cache record offset */
+  uint64_t value; /* object, cache, or interned-nat record offset */
 } native_index;
 typedef struct native_journal {
   native_record r;
@@ -64,10 +64,11 @@ typedef struct native_super {
   uint64_t generation, end, objects, cache, journal, sequence, next_id;
   pl_val root;
   uint8_t root_hash[32];
+  uint64_t nats;
 } native_super;
 static_assert(sizeof(native_record) == 48, "native record layout");
 static_assert(sizeof(native_index) == 112, "native index layout");
-static_assert(sizeof(native_super) == 184, "native superblock layout");
+static_assert(sizeof(native_super) == 192, "native superblock layout");
 
 /* Odd references address this process-local overlay; aligned references are
  * immutable committed file offsets. No overlay reference reaches disk. */
@@ -483,8 +484,72 @@ bool pl_native_seal(pl_store* s, char* err, size_t cap) {
   return true;
 }
 
+static bool nnat_hash(native_store* n, const pl_cell* nat, uint8_t out[32]) {
+  uint32_t limbs = pl_nat_limbs((pl_cell*)nat);
+  return nhash(n, nat + 1, (size_t)limbs * sizeof(pl_cell), out);
+}
+static pl_cell* nnat(uint64_t off, uint64_t end) {
+  native_record* r = nheader(off, end, N_NAT);
+  if (r == NULL || r->len < sizeof(*r) + 16)
+    return NULL;
+  pl_cell* p = (pl_cell*)(r + 1);
+  uint32_t cells = pl_hdr_cells(p[0]);
+  if (pl_hdr_kind(p[0]) != PL_K_NAT ||
+      pl_hdr_flags(p[0]) != (PL_F_NORMAL | PL_F_NAT_INTERNED) || cells < 2 ||
+      pl_hdr_meta(p[0]) != cells - 1 ||
+      (uint64_t)cells * 8 != r->len - sizeof(*r) || p[cells - 1] == 0 ||
+      (cells == 2 && p[1] <= PL_NAT63_MAX))
+    return NULL;
+  return p;
+}
+static bool nintern_nat(native_store* n, pl_val v, pl_val* out, char* err,
+                        size_t cap) {
+  pl_cell* src = pl_ptr(v);
+  uintptr_t addr = pl_addr(v);
+  if (addr >= n->store->native_lo && addr < n->store->native_hi &&
+      pl_nat_is_interned(src)) {
+    *out = v;
+    return true;
+  }
+  uint32_t cells = pl_hdr_cells(src[0]);
+  uint32_t limbs = pl_nat_limbs(src);
+  if (pl_hdr_kind(src[0]) != PL_K_NAT || cells < 2 || limbs != cells - 1 ||
+      src[limbs] == 0 || (limbs == 1 && src[1] <= PL_NAT63_MAX))
+    return nerror(err, cap, "native head nat is not canonical");
+  uint8_t key[32];
+  if (!nnat_hash(n, src, key))
+    return nerror(err, cap, "native head nat SHA-256 failed");
+  uint64_t found;
+  if (!nworking_lookup(n, n->work.nats, key, &found, err, cap))
+    return false;
+  if (found != 0) {
+    pl_cell* existing = nnat(found, n->next);
+    if (existing == NULL || pl_nat_limbs(existing) != limbs ||
+        memcmp(existing + 1, src + 1, (size_t)limbs * sizeof(pl_cell)) != 0)
+      return nerror(err, cap, "invalid native interned nat record");
+    *out = pl_make(PL_TAG_NAT, existing);
+    return true;
+  }
+  uint64_t size = sizeof(native_record) + (uint64_t)cells * sizeof(pl_cell);
+  uint64_t off;
+  native_record* r = nalloc(n, N_NAT, size, &off, err, cap);
+  if (r == NULL)
+    return false;
+  pl_cell* dst = (pl_cell*)(r + 1);
+  dst[0] = pl_hdr_make(PL_K_NAT, PL_F_NORMAL | PL_F_NAT_INTERNED, limbs, cells);
+  memcpy(dst + 1, src + 1, (size_t)limbs * sizeof(pl_cell));
+  ndigest(n, r, (size_t)r->len);
+  if (!npoint(n, "nat", err, cap) ||
+      !ninsert(n, &n->work.nats, key, off, err, cap))
+    return false;
+  *out = pl_make(PL_TAG_NAT, dst);
+  return true;
+}
+
 /* Build a pin in one extent. The map stores byte offsets for body nodes;
- * nested PINs must already be native, so this never traverses their bodies. */
+ * nested PINs must already be native, so this never traverses their bodies.
+ * Boxed nat heads of nat-headed APPs are interned into N_NAT records first
+ * so they precede the owning N_OBJECT in dependency order. */
 typedef struct native_copy {
   pl_val key;
   uint64_t value;
@@ -519,6 +584,7 @@ bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,
         pl_addr(subpins[i]) >= s->native_hi)
       return nerror(err, cap, "native PIN dependency is not native");
   native_copy* map = NULL;
+  native_copy* head_nats = NULL;
   pl_val* todo = NULL;
   uint64_t size = sizeof(native_record) + (uint64_t)PL_PIN_CELLS(nsub) * 8;
   ax_arrpush(todo, body);
@@ -552,10 +618,21 @@ bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,
       ax_arrpush(todo, p[2]);
       ax_arrpush(todo, p[3]);
       break;
-    case PL_TAG_APP:
-      for (uint32_t i = 1; i < pl_hdr_cells(p[0]); i++)
+    case PL_TAG_APP: {
+      uint32_t start = 1;
+      if (!pl_is_nat63(p[1]) && pl_tag(p[1]) == PL_TAG_NAT) {
+        if (ax_hmgeti(head_nats, p[1]) < 0) {
+          pl_val interned = 0;
+          if (!nintern_nat(n, p[1], &interned, err, cap))
+            goto done;
+          ax_hmput(head_nats, p[1], interned);
+        }
+        start = 2;
+      }
+      for (uint32_t i = start; i < pl_hdr_cells(p[0]); i++)
         ax_arrpush(todo, p[i]);
       break;
+    }
     default:
       nerror(err, cap, "native body is not normal");
       goto done;
@@ -578,11 +655,22 @@ bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,
     pl_cell* dst = nptr(off + map[i].value);
     uint32_t cells = pl_hdr_cells(src[0]);
     memcpy(dst, src, (size_t)cells * 8);
-    dst[0] = pl_hdr_set_flag(dst[0], PL_F_NORMAL);
-    unsigned start = pl_tag(map[i].key) == PL_TAG_APP ? 1 : 2;
-    if (pl_tag(map[i].key) != PL_TAG_NAT)
-      for (uint32_t j = start; j < cells; j++)
+    dst[0] = pl_hdr_make(pl_hdr_kind(src[0]), PL_F_NORMAL, pl_hdr_meta(src[0]),
+                         cells);
+    if (pl_tag(map[i].key) == PL_TAG_APP) {
+      if (!pl_is_nat63(src[1]) && pl_tag(src[1]) == PL_TAG_NAT) {
+        ptrdiff_t at = ax_hmgeti(head_nats, src[1]);
+        ax_assume(at >= 0, "native head nat translation missing");
+        dst[1] = head_nats[at].value;
+      } else {
+        dst[1] = ntranslate(map, src[1], off);
+      }
+      for (uint32_t j = 2; j < cells; j++)
         dst[j] = ntranslate(map, src[j], off);
+    } else if (pl_tag(map[i].key) == PL_TAG_LAW) {
+      dst[2] = ntranslate(map, src[2], off);
+      dst[3] = ntranslate(map, src[3], off);
+    }
   }
   ndigest(n, r, (size_t)r->len);
   if (!npoint(n, "object", err, cap) ||
@@ -591,6 +679,7 @@ bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,
   *out = pl_make(PL_TAG_PIN, pin);
   ok = true;
 done:
+  ax_hmfree(head_nats);
   ax_hmfree(map);
   ax_arrfree(todo);
   return ok;
@@ -645,6 +734,8 @@ static bool nsb_valid(native_store* n, native_super* sb, uint64_t file_size) {
   if (sb->objects != 0 && nnode(n, sb->objects, sb->end) == NULL)
     return false;
   if (sb->cache != 0 && nnode(n, sb->cache, sb->end) == NULL)
+    return false;
+  if (sb->nats != 0 && nnode(n, sb->nats, sb->end) == NULL)
     return false;
   if (sb->root != 0) {
     if (pl_tag(sb->root) != PL_TAG_PIN ||
@@ -727,13 +818,14 @@ bool pl_native_checkpoint(pl_store* s, const uint8_t hash[32], char* err,
       n->committed.root == 0 || memcmp(hash, n->committed.root_hash, 32) != 0;
   if (!changed && n->next == n->committed.end &&
       n->work.objects == n->committed.objects &&
-      n->work.cache == n->committed.cache)
+      n->work.cache == n->committed.cache && n->work.nats == n->committed.nats)
     return true;
   native_super candidate = n->work;
   if (candidate.generation == UINT64_MAX)
     return nerror(err, cap, "native generation exhausted");
   if (!nemit(n, n->work.objects, 0, &candidate.objects, err, cap) ||
-      !nemit(n, n->work.cache, 0, &candidate.cache, err, cap))
+      !nemit(n, n->work.cache, 0, &candidate.cache, err, cap) ||
+      !nemit(n, n->work.nats, 0, &candidate.nats, err, cap))
     return false;
   candidate.generation++;
   candidate.root = root;
@@ -1199,6 +1291,20 @@ static bool nedge(native_store* n, pl_val v, uint64_t owner,
                  &indexed, NULL, 0) &&
          indexed == off;
 }
+static bool nedge_nat(native_store* n, pl_val v, uint64_t owner) {
+  uintptr_t addr = pl_addr(v);
+  if (pl_tag(v) != PL_TAG_NAT ||
+      addr < PL_NATIVE_BASE + N_START + sizeof(native_record))
+    return false;
+  uint64_t off = addr - PL_NATIVE_BASE - sizeof(native_record);
+  pl_cell* nat = off < owner ? nnat(off, n->committed.end) : NULL;
+  uint8_t hash[32];
+  uint64_t indexed;
+  return nat != NULL && nnat_hash(n, nat, hash) &&
+         nlookup(n, n->committed.nats, hash, n->committed.end, &indexed, NULL,
+                 0) &&
+         indexed == off;
+}
 static bool nverify_object(native_store* n, const native_index* leaf, void* ctx,
                            char* err, size_t cap) {
   (void)ctx;
@@ -1242,10 +1348,21 @@ static bool nverify_object(native_store* n, const native_index* leaf, void* ctx,
     pl_cell* p = pl_ptr(nodes[i].key);
     if (pl_tag(nodes[i].key) == PL_TAG_NAT)
       continue;
-    unsigned start = pl_tag(nodes[i].key) == PL_TAG_LAW ? 2 : 1;
-    for (uint32_t j = start; j < pl_hdr_cells(p[0]); j++)
-      if (!nedge(n, p[j], leaf->value, nodes))
+    if (pl_tag(nodes[i].key) == PL_TAG_APP) {
+      if (!pl_is_nat63(p[1]) && pl_tag(p[1]) == PL_TAG_NAT) {
+        if (!nedge_nat(n, p[1], leaf->value))
+          goto bad;
+      } else if (!nedge(n, p[1], leaf->value, nodes)) {
         goto bad;
+      }
+      for (uint32_t j = 2; j < pl_hdr_cells(p[0]); j++)
+        if (!nedge(n, p[j], leaf->value, nodes))
+          goto bad;
+    } else {
+      for (uint32_t j = 2; j < pl_hdr_cells(p[0]); j++)
+        if (!nedge(n, p[j], leaf->value, nodes))
+          goto bad;
+    }
   }
   /* Iterative DFS rejects local cycles before the canonical encoder runs. */
   typedef struct frame {
@@ -1272,7 +1389,8 @@ static bool nverify_object(native_store* n, const native_index* leaf, void* ctx,
         continue;
       }
       pl_val child = p[top->field++];
-      if (pl_is_nat63(child) || pl_tag(child) == PL_TAG_PIN)
+      if (pl_is_nat63(child) || pl_tag(child) == PL_TAG_PIN ||
+          pl_tag(child) == PL_TAG_NAT)
         continue;
       ptrdiff_t child_at = ax_hmgeti(nodes, child);
       if (nodes[child_at].value == 1) {
@@ -1349,6 +1467,22 @@ static bool nverify_cache(native_store* n, const native_index* leaf, void* ctx,
           off != 0) ||
          nerror(err, cap, "invalid native compiler-cache reference");
 }
+static bool nverify_nat(native_store* n, const native_index* leaf, void* ctx,
+                        char* err, size_t cap) {
+  (void)ctx;
+  uint64_t indexed;
+  if (!nlookup(n, n->committed.nats, leaf->key, n->committed.end, &indexed, err,
+               cap) ||
+      indexed != leaf->value)
+    return nerror(err, cap, "native nat index key is on the wrong branch");
+  native_record* r = nrecord(n, leaf->value, n->committed.end, N_NAT);
+  pl_cell* nat = r != NULL ? nnat(leaf->value, n->committed.end) : NULL;
+  uint8_t hash[32];
+  return (nat != NULL && nnat_hash(n, nat, hash) &&
+          memcmp(hash, leaf->key, 32) == 0) ||
+         nerror(err, cap, "invalid native interned nat at offset %" PRIu64,
+                leaf->value);
+}
 /* Scrub every committed record, including obsolete COW nodes and records
  * left by a retry. Padding is zero; no scan ever crosses committed.end. */
 static bool nscrub_records(native_store* n, char* err, size_t cap) {
@@ -1377,7 +1511,7 @@ static bool nscrub_records(native_store* n, char* err, size_t cap) {
     }
     native_record* raw = nptr(at);
     native_record* r = nrecord(n, at, n->committed.end, raw->type);
-    if (r == NULL || r->type < N_OBJECT || r->type > N_CACHE ||
+    if (r == NULL || r->type < N_OBJECT || r->type > N_NAT ||
         (r->len >= PL_NATIVE_GRANULE && at % PL_NATIVE_GRANULE != 0) ||
         (r->len < PL_NATIVE_GRANULE && r->len > boundary - at)) {
       ok = false;
@@ -1390,6 +1524,11 @@ static bool nscrub_records(native_store* n, char* err, size_t cap) {
         break;
       }
       ax_hmput(ids, pin[6], 1);
+    } else if (r->type == N_NAT) {
+      if (nnat(at, n->committed.end) == NULL) {
+        ok = false;
+        break;
+      }
     } else if ((r->type == N_INDEX && r->len != sizeof(native_index)) ||
                (r->type == N_JOURNAL && r->len != sizeof(native_journal)) ||
                (r->type == N_CACHE && r->len != sizeof(*r) + 32)) {
@@ -1407,6 +1546,8 @@ bool pl_store_verify(pl_store* s, char* err, size_t cap) {
   pl_store_save_lock(s);
   native_store* n = s->be.ctx;
   bool ok = nrefresh(n, err, cap) && nscrub_records(n, err, cap) &&
+            nwalk(n, n->committed.nats, n->committed.end, 0, nverify_nat, NULL,
+                  err, cap) &&
             nwalk(n, n->committed.objects, n->committed.end, 0, nverify_object,
                   NULL, err, cap) &&
             nwalk(n, n->committed.cache, n->committed.end, 0, nverify_cache,
@@ -1446,6 +1587,15 @@ static bool nusage_leaf(native_store* n, const native_index* leaf, void* ctx,
   out->object_bytes += r->len;
   return true;
 }
+static bool nusage_nat(native_store* n, const native_index* leaf, void* ctx,
+                       char* err, size_t cap) {
+  pl_store_usage* out = ctx;
+  native_record* r = nheader(leaf->value, n->committed.end, N_NAT);
+  if (r == NULL)
+    return nerror(err, cap, "invalid native interned nat while accounting");
+  out->object_bytes += r->len;
+  return true;
+}
 static bool nindex_size(native_store* n, uint64_t off, uint64_t end,
                         uint64_t minimum, uint64_t* size) {
   native_copy* seen = NULL;
@@ -1463,13 +1613,17 @@ bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
   memset(out, 0, sizeof(*out));
   pl_store_save_lock(s);
   native_store* n = s->be.ctx;
-  bool ok = nrefresh(n, err, cap) &&
-            nwalk(n, n->committed.objects, n->committed.end, 0, nusage_leaf,
-                  out, err, cap) &&
-            nindex_size(n, n->committed.objects, n->committed.end, 0,
-                        &out->index_bytes) &&
-            nindex_size(n, n->committed.cache, n->committed.end, 0,
-                        &out->index_bytes);
+  bool ok =
+      nrefresh(n, err, cap) &&
+      nwalk(n, n->committed.objects, n->committed.end, 0, nusage_leaf, out, err,
+            cap) &&
+      nwalk(n, n->committed.nats, n->committed.end, 0, nusage_nat, out, err,
+            cap) &&
+      nindex_size(n, n->committed.objects, n->committed.end, 0,
+                  &out->index_bytes) &&
+      nindex_size(n, n->committed.cache, n->committed.end, 0,
+                  &out->index_bytes) &&
+      nindex_size(n, n->committed.nats, n->committed.end, 0, &out->index_bytes);
   if (ok) {
     out->committed_bytes = n->committed.end;
     out->journal_bytes = n->committed.sequence * sizeof(native_journal);

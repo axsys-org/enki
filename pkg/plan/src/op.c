@@ -359,10 +359,14 @@ static int nat_cmp_args(pl_thread* t, size_t ab) {
   return pl_nat_cmp(ARG(0), ARG(1));
 }
 static pl_val op_eq(pl_thread* t, size_t ab) {
-  return nat_cmp_args(t, ab) == 0 ? 1 : 0;
+  COERCE(0);
+  COERCE(1);
+  return pl_nat_eq(ARG(0), ARG(1)) ? 1 : 0;
 }
 static pl_val op_ne(pl_thread* t, size_t ab) {
-  return nat_cmp_args(t, ab) != 0 ? 1 : 0;
+  COERCE(0);
+  COERCE(1);
+  return pl_nat_eq(ARG(0), ARG(1)) ? 0 : 1;
 }
 static pl_val op_lt(pl_thread* t, size_t ab) {
   return nat_cmp_args(t, ab) < 0 ? 1 : 0;

@@ -75,7 +75,17 @@ int pl_nat_cmp(pl_val a, pl_val b) {
 }
 
 bool pl_nat_eq(pl_val a, pl_val b) {
-  return pl_nat_cmp(a, b) == 0;
+  if (pl_is_nat63(a) && pl_is_nat63(b))
+    return a == b;
+  pl_val va = pl_resolve(a);
+  pl_val vb = pl_resolve(b);
+  if (va == vb)
+    return true;
+  if (pl_is_nat63(va) || pl_is_nat63(vb))
+    return false;
+  if (pl_nat_is_interned(pl_ptr(va)) && pl_nat_is_interned(pl_ptr(vb)))
+    return false;
+  return pl_nat_cmp(va, vb) == 0;
 }
 
 bool pl_nat_is_zero(pl_val v) {
