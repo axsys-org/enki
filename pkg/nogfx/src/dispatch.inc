@@ -538,9 +538,21 @@ if (op == "GfxTimelineCompletedValue") {
 if (op == "GfxWaitTimeline") {
   c.args(d, 1, 1);
   auto p = c.handle(0, "Timeline");
-  c.pending =
-      nogfx_timeline_completed_value((nogfx_timeline_semaphore*)p->ptr) <
-      get<uint64_t>(c, at(d, 0));
+  auto* sem = (nogfx_timeline_semaphore*)p->ptr;
+  auto want = get<uint64_t>(c, at(d, 0));
+  if (nogfx_timeline_completed_value(sem) < want) {
+    if (want <= p->value) {
+      if (c.lock)
+        c.lock->unlock();
+      nogfx_wait_timeline({sem, want});
+      if (c.lock)
+        c.lock->lock();
+      retire();
+      c.pending = nogfx_timeline_completed_value(sem) < want;
+    } else {
+      c.pending = true;
+    }
+  }
   return c.result;
 }
 if (op == "GfxWaitIdle") {

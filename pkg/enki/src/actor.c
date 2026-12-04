@@ -814,6 +814,20 @@ static void er_gfx_wait(er_scheduler* sys) {
   nanosleep(&delay, NULL);
   pl_store_mutator_unpark(sys->store);
 }
+static pthread_mutex_t er_gfx_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static er_mt_executor* er_gfx_wake_ex = NULL;
+
+void er_gfx_wake(void) {
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  er_mt_executor* ex = er_gfx_wake_ex;
+  if (ex != NULL) {
+    pthread_mutex_lock(&ex->sys->mu);
+    pthread_cond_signal(&ex->controller_cv);
+    pthread_mutex_unlock(&ex->sys->mu);
+  }
+  pthread_mutex_unlock(&er_gfx_wake_mu);
+}
+
 static void er_controller_wait(er_mt_executor* ex) {
   if (!ex->sys->gfx_pending_n) {
     pthread_cond_wait(&ex->controller_cv, &ex->sys->mu);
@@ -821,7 +835,7 @@ static void er_controller_wait(er_mt_executor* ex) {
   }
   struct timespec until;
   clock_gettime(CLOCK_REALTIME, &until);
-  until.tv_nsec += 1000000;
+  until.tv_nsec += 4000000;
   if (until.tv_nsec >= 1000000000) {
     until.tv_sec++;
     until.tv_nsec -= 1000000000;
@@ -1338,6 +1352,11 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
   ex->entered = true;
   ex->root = root;
   ex->running = true;
+  pthread_mutex_unlock(&sys->mu);
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  er_gfx_wake_ex = ex;
+  pthread_mutex_unlock(&er_gfx_wake_mu);
+  pthread_mutex_lock(&sys->mu);
   (void)er_remove_from_queue(sys, root);
   root->status = ER_ACTOR_RUNNABLE;
   er_mt_wake_all_locked(ex);
@@ -1415,6 +1434,10 @@ done:
   ex->root = NULL;
   ex->entered = false;
   pthread_mutex_unlock(&sys->mu);
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  if (er_gfx_wake_ex == ex)
+    er_gfx_wake_ex = NULL;
+  pthread_mutex_unlock(&er_gfx_wake_mu);
   return out;
 }
 

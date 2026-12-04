@@ -15,7 +15,9 @@
 #include FT_OUTLINE_H
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -280,6 +282,7 @@ struct Ctx {
   size_t buffer_size = 0;
   bool releasing = false;
   uintptr_t session;
+  std::unique_lock<std::recursive_mutex>* lock = nullptr;
   P handle(size_t i, const char* kind = nullptr) {
     require(i < h.size(), "handle index");
     auto p = h[i];
@@ -1211,15 +1214,46 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
   return c.result;
 }
 } // namespace
+struct ShrinePerfState {
+  uint64_t t_wake = 0;
+  uint64_t t_frame_start = 0;
+  uint64_t t_after_acq = 0;
+  uint64_t t_submit = 0;
+  uint64_t t_prev_done = 0;
+  uint64_t foil_pre_ns = 0;
+  uint64_t acq_ns = 0;
+  uint64_t enc_ns = 0;
+  uint64_t upload_ns = 0;
+  uint64_t gpu_wait_ns = 0;
+  uint64_t active_ns = 0;
+  uint64_t cadence_ns = 0;
+  uint32_t cadence_frames = 0;
+  uint32_t frames = 0;
+  uint32_t total_frames = 0;
+  uint32_t rebuilds = 0;
+  uint32_t shifts = 0;
+  uint32_t cur_draws = 0;
+  uint32_t cur_prims = 0;
+  uint32_t cur_polls = 0;
+  uint64_t sum_draws = 0;
+  uint64_t sum_prims = 0;
+  uint64_t sum_polls = 0;
+};
+static ShrinePerfState g_perf;
+static inline uint64_t perf_now_ns() {
+  using namespace std::chrono;
+  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
 static ng_reply* call_impl(const char* name, ng_handle* const* handles,
                            size_t count, const uint8_t* data, size_t size,
                            uintptr_t session, bool buffer_upload,
                            const uint8_t* buffer_bytes, size_t buffer_size) {
   auto reply = new ng_reply;
-  std::lock_guard lock(mutex);
+  std::unique_lock lock(mutex);
   try {
     require(count <= 256 && size <= limit, "request limit");
     Ctx c;
+    c.lock = &lock;
     c.session = session;
     c.buffer_upload = buffer_upload;
     c.buffer_bytes = buffer_bytes;
@@ -1256,8 +1290,93 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
     V d = parse(p, data + size, 0, items);
     require(p == data + size, "trailing input");
     nogfx_set_error_callback(error_callback);
+    const uint64_t perf_t0 = perf_now_ns();
     V result = dispatch(c, name, d);
+    const uint64_t perf_t1 = perf_now_ns();
     nogfx_set_error_callback(nullptr);
+    if (name[0] == 'I' && !strcmp(name, "InputWait")) {
+      if (!c.pending)
+        g_perf.t_wake = perf_t1;
+    } else if (name[0] == 'G') {
+      if (!strcmp(name, "GfxResetCommandPool")) {
+        g_perf.t_frame_start = perf_t0;
+        if (g_perf.t_wake && perf_t0 > g_perf.t_wake && (perf_t0 - g_perf.t_wake) < 200000000ULL)
+          g_perf.foil_pre_ns += (perf_t0 - g_perf.t_wake);
+        g_perf.cur_draws = 0;
+        g_perf.cur_prims = 0;
+      } else if (!strcmp(name, "GfxAcquire")) {
+        g_perf.acq_ns += (perf_t1 - perf_t0);
+        g_perf.t_after_acq = perf_t1;
+      } else if (!strcmp(name, "GfxUploadBufferRelocated")) {
+        g_perf.rebuilds++;
+        g_perf.upload_ns += (perf_t1 - perf_t0);
+      } else if (!strcmp(name, "GfxUploadBuffer")) {
+        g_perf.shifts++;
+        g_perf.upload_ns += (perf_t1 - perf_t0);
+      } else if (!strcmp(name, "GfxDraw")) {
+        g_perf.cur_draws++;
+        if (d.isrow && d.a.size() >= 3 && !d.a[2].isrow) {
+          uint32_t ic = 0;
+          for (size_t k = 0; k < d.a[2].b.size() && k < 4; ++k)
+            ic |= (uint32_t)d.a[2].b[k] << (k * 8);
+          g_perf.cur_prims += ic;
+        }
+      } else if (!strcmp(name, "GfxSubmitAndPresent")) {
+        if (g_perf.t_after_acq && perf_t1 >= g_perf.t_after_acq)
+          g_perf.enc_ns += (perf_t1 - g_perf.t_after_acq);
+        g_perf.t_submit = perf_t1;
+        g_perf.cur_polls = 0;
+      } else if (!strcmp(name, "GfxWaitTimeline")) {
+        if (c.pending) {
+          g_perf.cur_polls++;
+        } else if (g_perf.t_submit) {
+          g_perf.gpu_wait_ns += (perf_t1 - g_perf.t_submit);
+          if (g_perf.t_frame_start)
+            g_perf.active_ns += (perf_t1 - g_perf.t_frame_start);
+          if (g_perf.t_prev_done && (perf_t1 - g_perf.t_prev_done) < 200000000ULL) {
+            g_perf.cadence_ns += (perf_t1 - g_perf.t_prev_done);
+            g_perf.cadence_frames++;
+          }
+          g_perf.t_prev_done = perf_t1;
+          g_perf.t_wake = perf_t1;
+          g_perf.t_submit = 0;
+          g_perf.sum_draws += g_perf.cur_draws;
+          g_perf.sum_prims += g_perf.cur_prims;
+          g_perf.sum_polls += g_perf.cur_polls;
+          g_perf.frames++;
+          g_perf.total_frames++;
+          if (g_perf.total_frames == 1 || g_perf.frames >= 60) {
+            double n = (double)g_perf.frames;
+            double cad_ms = g_perf.cadence_frames
+                ? (double)g_perf.cadence_ns / (1e6 * (double)g_perf.cadence_frames)
+                : (double)g_perf.active_ns / (1e6 * n);
+            double fps = cad_ms > 0.01 ? 1000.0 / cad_ms : 0.0;
+            fprintf(stderr,
+                    "[ShrinePerf] #%u n=%u cadence=%.2fms(%.1ffps) active=%.2fms "
+                    "foil=%.2fms acq=%.2fms enc=%.2fms up=%.2fms gpu_wait=%.2fms "
+                    "polls=%.1f draws=%.1f prims=%.0f rebuild=%u shift=%u\n",
+                    g_perf.total_frames, g_perf.frames, cad_ms, fps,
+                    (double)g_perf.active_ns / (1e6 * n),
+                    (double)g_perf.foil_pre_ns / (1e6 * n),
+                    (double)g_perf.acq_ns / (1e6 * n),
+                    (double)g_perf.enc_ns / (1e6 * n),
+                    (double)g_perf.upload_ns / (1e6 * n),
+                    (double)g_perf.gpu_wait_ns / (1e6 * n),
+                    (double)g_perf.sum_polls / n,
+                    (double)g_perf.sum_draws / n,
+                    (double)g_perf.sum_prims / n,
+                    g_perf.rebuilds, g_perf.shifts);
+            fflush(stderr);
+            g_perf.foil_pre_ns = g_perf.acq_ns = g_perf.enc_ns = 0;
+            g_perf.upload_ns = g_perf.gpu_wait_ns = g_perf.active_ns = 0;
+            g_perf.cadence_ns = 0;
+            g_perf.cadence_frames = g_perf.frames = 0;
+            g_perf.rebuilds = g_perf.shifts = 0;
+            g_perf.sum_draws = g_perf.sum_prims = g_perf.sum_polls = 0;
+          }
+        }
+      }
+    }
     for (size_t i = 0; i < count; i++)
       if (handles[i] && handles[i]->h->p && handles[i]->h->p->closed) {
         garbage.push_back(handles[i]->h->p);
