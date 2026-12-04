@@ -3,7 +3,7 @@
 #include "plan/heap.h"
 #include "batch.h"
 
-#ifdef PL_SLJIT
+#if defined(PL_SLJIT) || defined(PL_AOT)
 /* A completed native return or primitive tail call. Result is on the value
  * stack, with its evaluation fuel charged; the VM drops the execution frame. */
 #define PL_JIT_RETURN UINT32_MAX

@@ -291,14 +291,23 @@ void pl_gc2_init(pl_store* s, size_t capacity) {
   struct pl_gc2* g = calloc(1, sizeof(*g));
   ax_assume(g != NULL, "oom");
   s->gc2 = g;
-  ax_assume(ax_buddy_init(&g->buddy, capacity, GC2_PAGE), "gc2 buddy init");
   /* Reserve address space without charging the entire (normally 256 GiB)
-   * window against Linux's commit limit, as the previous arena did. */
-  s->lo = mmap(NULL, capacity, PROT_READ | PROT_WRITE,
-               MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+   * window against Linux's commit limit, as the previous arena did.
+   * On constrained-VA targets (such as physical iOS without extended VA),
+   * step down by powers of two until a contiguous VA window fits. */
+  for (;;) {
+    s->lo = mmap(NULL, capacity, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (s->lo != MAP_FAILED)
+      break;
+    if (capacity <= ((size_t)256 << 20))
+      break;
+    capacity >>= 1;
+  }
   ax_assume(s->lo != MAP_FAILED,
             "gc2 address reservation of %zu bytes failed: %s", capacity,
             strerror(errno));
+  ax_assume(ax_buddy_init(&g->buddy, capacity, GC2_PAGE), "gc2 buddy init");
   s->hi = s->lo + capacity;
   g->pages = calloc(capacity / GC2_PAGE, sizeof(*g->pages));
   ax_assume(g->pages != NULL, "oom");

@@ -1,3 +1,5 @@
+#include <gmp.h>
+#include <math.h>
 #include <sodium.h>
 #include "plan/bat.h"
 #include <setjmp.h>
@@ -1073,6 +1075,292 @@ static pl_val op_load(pl_thread* t, size_t ab) {
   pl_raise_msg(t, "load ./snap/root.plan"); /* loadSnapshot, verbatim */
 }
 
+/* ── Native IEEE-754 binary32 (f32) arithmetic ───────────────────────────
+ * Values are canonical 32-bit unsigned IEEE-754 bit patterns in a direct
+ * nat63 (always unboxed, zero allocation). Every NaN result is canonicalized
+ * to quiet NaN 0x7fc00000 for cross-architecture determinism. */
+
+#define PL_F32_QNAN UINT32_C(0x7fc00000)
+
+static inline uint32_t op_f32_arg_bits(pl_val v) {
+  if (pl_is_nat63(v))
+    return (uint32_t)v;
+  if (pl_tag(v) == PL_TAG_NAT)
+    return (uint32_t)pl_nat_limb_at(v, 0);
+  return 0u;
+}
+
+static inline float op_f32_from_bits(uint32_t u) {
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static inline uint32_t op_f32_to_bits(float f) {
+  if (isnan(f))
+    return PL_F32_QNAN;
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  return u;
+}
+
+static pl_val op_f32_add(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a + b);
+}
+
+static pl_val op_f32_sub(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a - b);
+}
+
+static pl_val op_f32_mul(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a * b);
+}
+
+static pl_val op_f32_div(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a / b);
+}
+
+static pl_val op_f32_fma(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  float c = op_f32_from_bits(op_f32_arg_bits(ARG(2)));
+  return op_f32_to_bits(fmaf(a, b, c));
+}
+
+static pl_val op_f32_neg(pl_thread* t, size_t ab) {
+  uint32_t u = op_f32_arg_bits(ARG(0));
+  if (isnan(op_f32_from_bits(u)))
+    return PL_F32_QNAN;
+  return u ^ UINT32_C(0x80000000);
+}
+
+static pl_val op_f32_abs(pl_thread* t, size_t ab) {
+  uint32_t u = op_f32_arg_bits(ARG(0));
+  if (isnan(op_f32_from_bits(u)))
+    return PL_F32_QNAN;
+  return u & UINT32_C(0x7fffffff);
+}
+
+static pl_val op_f32_min(pl_thread* t, size_t ab) {
+  uint32_t ua = op_f32_arg_bits(ARG(0));
+  uint32_t ub = op_f32_arg_bits(ARG(1));
+  float a = op_f32_from_bits(ua);
+  float b = op_f32_from_bits(ub);
+  if (isnan(a) || isnan(b))
+    return PL_F32_QNAN;
+  if (a == 0.0f && b == 0.0f)
+    return (ua | ub) & UINT32_C(0x80000000);
+  return a < b ? ua : ub;
+}
+
+static pl_val op_f32_max(pl_thread* t, size_t ab) {
+  uint32_t ua = op_f32_arg_bits(ARG(0));
+  uint32_t ub = op_f32_arg_bits(ARG(1));
+  float a = op_f32_from_bits(ua);
+  float b = op_f32_from_bits(ub);
+  if (isnan(a) || isnan(b))
+    return PL_F32_QNAN;
+  if (a == 0.0f && b == 0.0f)
+    return (ua & ub) & UINT32_C(0x80000000);
+  return a > b ? ua : ub;
+}
+
+static pl_val op_f32_sqrt(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(sqrtf(a));
+}
+
+static pl_val op_f32_floor(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(floorf(a));
+}
+
+static pl_val op_f32_ceil(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(ceilf(a));
+}
+
+static pl_val op_f32_trunc(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(truncf(a));
+}
+
+static pl_val op_f32_round(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(nearbyintf(a));
+}
+
+static pl_val op_f32_eq(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return (a == b) ? 1u : 0u;
+}
+
+static pl_val op_f32_lt(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return (a < b) ? 1u : 0u;
+}
+
+static pl_val op_f32_le(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return (a <= b) ? 1u : 0u;
+}
+
+static pl_val op_f32_cmp(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  if (isnan(a) || isnan(b))
+    return 3u;
+  return a < b ? 0u : (a == b ? 1u : 2u);
+}
+
+static uint32_t op_f32_bits_from_nat(pl_val v) {
+  v = pl_nat_coerce(v);
+  if (pl_is_nat63(v))
+    return op_f32_to_bits((float)(uint64_t)v);
+  size_t nb = pl_nat_bit_len(v);
+  if (nb > 128)
+    return UINT32_C(0x7f800000);
+  __uint128_t lo = pl_nat_limb_at(v, 0);
+  __uint128_t hi = pl_nat_limb_at(v, 1);
+  __uint128_t val = (hi << 64) | lo;
+  unsigned sh = (unsigned)(nb - 24);
+  uint32_t m = (uint32_t)(val >> sh);
+  __uint128_t rem = val & (((__uint128_t)1 << sh) - 1);
+  __uint128_t half = (__uint128_t)1 << (sh - 1);
+  if (rem > half || (rem == half && (m & 1u)))
+    m++;
+  uint32_t e = (uint32_t)(nb - 1) + 127u;
+  if (m == (1u << 24)) {
+    m >>= 1;
+    e++;
+  }
+  if (e >= 255u)
+    return UINT32_C(0x7f800000);
+  return (e << 23) | (m & UINT32_C(0x7fffff));
+}
+
+static pl_val op_f32_nat(pl_thread* t, size_t ab) {
+  return op_f32_bits_from_nat(ARG(0));
+}
+
+static pl_val op_f32_negn(pl_thread* t, size_t ab) {
+  pl_val v = pl_nat_coerce(ARG(0));
+  if (pl_nat_is_zero(v))
+    return 0u;
+  return op_f32_bits_from_nat(v) | UINT32_C(0x80000000);
+}
+
+static uint64_t f32_shifted_limb(pl_val v, size_t shift, size_t i) {
+  size_t words = shift / 64, bits = shift % 64;
+  if (i < words)
+    return 0;
+  uint64_t x = pl_nat_limb_at(v, i - words) << bits;
+  if (bits && i > words)
+    x |= pl_nat_limb_at(v, i - words - 1) >> (64 - bits);
+  return x;
+}
+
+static int f32_shifted_cmp(pl_val a, size_t sa, pl_val b, size_t sb) {
+  size_t na = pl_nat_bit_len(a) + sa, nb = pl_nat_bit_len(b) + sb;
+  if (na != nb)
+    return na > nb ? 1 : -1;
+  for (size_t i = (na + 63) / 64; i--;) {
+    uint64_t x = f32_shifted_limb(a, sa, i), y = f32_shifted_limb(b, sb, i);
+    if (x != y)
+      return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+static pl_val op_f32_rat(pl_thread* t, size_t ab) {
+  bool neg = !pl_nat_is_zero(pl_nat_coerce(ARG(0)));
+  pl_val a = pl_nat_coerce(ARG(1));
+  pl_val b = pl_nat_coerce(ARG(2));
+  uint32_t sign = neg ? UINT32_C(0x80000000) : 0u;
+  if (pl_nat_is_zero(b))
+    return pl_nat_is_zero(a) ? PL_F32_QNAN : (sign | UINT32_C(0x7f800000));
+  if (pl_nat_is_zero(a))
+    return 0u;
+  /* Mathematically exact single-rounding fast path: for a, b < 2^24, a/b
+   * cannot lie closer than 2^-49 to an f32 midpoint (>> 2^-53 double ULP). */
+  if (pl_is_nat63(a) && pl_is_nat63(b) && a < (UINT64_C(1) << 24) &&
+      b < (UINT64_C(1) << 24)) {
+    uint32_t u = op_f32_to_bits((float)((double)a / (double)b));
+    return sign | u;
+  }
+  size_t na = pl_nat_bit_len(a), nb = pl_nat_bit_len(b);
+  if (na > nb && na - nb > 128)
+    return sign | UINT32_C(0x7f800000);
+  if (nb > na && nb - na > 150)
+    return sign;
+  int e = na >= nb ? (int)(na - nb) : -(int)(nb - na);
+  if (f32_shifted_cmp(a, e < 0 ? (size_t)-e : 0, b, e > 0 ? (size_t)e : 0) < 0)
+    --e;
+  if (e > 127)
+    return sign | UINT32_C(0x7f800000);
+  if (e < -150)
+    return sign;
+  int shift = e < -126 ? 149 : 23 - e;
+  size_t sa = shift > 0 ? (size_t)shift : 0,
+         sb = shift < 0 ? (size_t)-shift : 0;
+  size_t an = (na + sa + 63) / 64, bn = (nb + sb + 63) / 64;
+  size_t limbs = (an > bn ? an : bn) + 2;
+  mp_limb_t* mem = calloc(limbs * 4, sizeof(mp_limb_t));
+  if (!mem)
+    pl_raise_msg(t, "F32Rat: out of memory");
+  mp_limb_t *ap = mem, *bp = mem + limbs, *q = mem + 2 * limbs,
+            *r = mem + 3 * limbs;
+  for (size_t i = 0; i < an; i++)
+    ap[i] = (mp_limb_t)f32_shifted_limb(a, sa, i);
+  for (size_t i = 0; i < bn; i++)
+    bp[i] = (mp_limb_t)f32_shifted_limb(b, sb, i);
+  if (an >= bn)
+    mpn_tdiv_qr(q, r, 0, ap, (mp_size_t)an, bp, (mp_size_t)bn);
+  else
+    memcpy(r, ap, an * sizeof(*r));
+  mp_limb_t carry = mpn_lshift(r, r, (mp_size_t)bn, 1);
+  int cmp = carry ? 1 : mpn_cmp(r, bp, (mp_size_t)bn);
+  uint32_t m = (uint32_t)q[0] + (uint32_t)(cmp > 0 || (cmp == 0 && (q[0] & 1)));
+  free(mem);
+  if (e < -126)
+    return sign | m;
+  if (m == (1u << 24)) {
+    m >>= 1;
+    ++e;
+  }
+  if (e > 127)
+    return sign | UINT32_C(0x7f800000);
+  return sign | ((uint32_t)(e + 127) << 23) | (m - (1u << 23));
+}
+
+static pl_val op_f32_ton(pl_thread* t, size_t ab) {
+  uint32_t u = op_f32_arg_bits(ARG(0));
+  float f = op_f32_from_bits(u);
+  if (isnan(f) || f <= 0.0f || isinf(f))
+    return 0u;
+  if (f < 9223372036854775808.0f)
+    return (pl_val)(uint64_t)truncf(f);
+  uint32_t exp = (u >> 23) & 0xffu;
+  uint32_t sig = (u & UINT32_C(0x7fffff)) | UINT32_C(0x800000);
+  uint32_t sh = exp - 150u;
+  __uint128_t val = ((__uint128_t)sig) << sh;
+  uint8_t bytes[16];
+  for (int i = 0; i < 16; i++)
+    bytes[i] = (uint8_t)(val >> (8 * i));
+  return pl_nat_from_bytes(t, bytes, 16);
+}
+
 /* ── The table ─────────────────────────────────────────────────────────── */
 
 #define M2(a, b) ax_s2(a, b)
@@ -1328,7 +1616,33 @@ const pl_opdesc pl_ops[] = {
   {83, 0, name, 2, 0, 0b10, 0, 0b1, true, coord, pl_op83_nogfx},
 #include "../../nogfx/include/buffer_ops.def"
 #undef NG_OP
+    /* Native IEEE-754 binary32 ops (op 66; appended at the tail so every
+     * established pl_ops index stays untouched). */
+    OP66(ax_s6('F', '3', '2', 'A', 'd', 'd'), 2, 0b11, 0, op_f32_add),
+    OP66(ax_s6('F', '3', '2', 'S', 'u', 'b'), 2, 0b11, 0, op_f32_sub),
+    OP66(ax_s6('F', '3', '2', 'M', 'u', 'l'), 2, 0b11, 0, op_f32_mul),
+    OP66(ax_s6('F', '3', '2', 'D', 'i', 'v'), 2, 0b11, 0, op_f32_div),
+    OP66(ax_s6('F', '3', '2', 'F', 'm', 'a'), 3, 0b111, 0, op_f32_fma),
+    OP66(ax_s6('F', '3', '2', 'N', 'e', 'g'), 1, 0b1, 0, op_f32_neg),
+    OP66(ax_s6('F', '3', '2', 'A', 'b', 's'), 1, 0b1, 0, op_f32_abs),
+    OP66(ax_s6('F', '3', '2', 'M', 'i', 'n'), 2, 0b11, 0, op_f32_min),
+    OP66(ax_s6('F', '3', '2', 'M', 'a', 'x'), 2, 0b11, 0, op_f32_max),
+    OP66(ax_s7('F', '3', '2', 'S', 'q', 'r', 't'), 1, 0b1, 0, op_f32_sqrt),
+    OP66(ax_s7('F', '3', '2', 'F', 'l', 'o', 'r'), 1, 0b1, 0, op_f32_floor),
+    OP66(ax_s7('F', '3', '2', 'C', 'e', 'i', 'l'), 1, 0b1, 0, op_f32_ceil),
+    OP66(ax_s7('F', '3', '2', 'T', 'r', 'n', 'c'), 1, 0b1, 0, op_f32_trunc),
+    OP66(ax_s6('F', '3', '2', 'R', 'n', 'd'), 1, 0b1, 0, op_f32_round),
+    OP66(ax_s5('F', '3', '2', 'E', 'q'), 2, 0b11, 0, op_f32_eq),
+    OP66(ax_s5('F', '3', '2', 'L', 't'), 2, 0b11, 0, op_f32_lt),
+    OP66(ax_s5('F', '3', '2', 'L', 'e'), 2, 0b11, 0, op_f32_le),
+    OP66(ax_s6('F', '3', '2', 'C', 'm', 'p'), 2, 0b11, 0, op_f32_cmp),
+    OP66(ax_s6('F', '3', '2', 'N', 'a', 't'), 1, 0b1, 0, op_f32_nat),
+    OP66(ax_s7('F', '3', '2', 'N', 'e', 'g', 'N'), 1, 0b1, 0, op_f32_negn),
+    OP66(ax_s6('F', '3', '2', 'R', 'a', 't'), 3, 0b111, 0, op_f32_rat),
+    OP66(ax_s6('F', '3', '2', 'T', 'o', 'N'), 1, 0b1, 0, op_f32_ton),
 };
+
+#define PL_F32_OP_COUNT 22u
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
 
@@ -1481,10 +1795,17 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
       return (int)i;
   }
   /* Appended families start at the stable end of the original core table.
-   * Match arity as well as name; appending must not move TryRecv/TryTimed. */
+   * Match opset and arity as well as name; appending must not move prior ops. */
+  if (opset == 66 && pl_is_nat63(name)) {
+    for (size_t i = pl_nops - PL_F32_OP_COUNT; i < pl_nops; i++)
+      if (pl_ops[i].opset == 66 && pl_ops[i].argc == argc &&
+          pl_ops[i].name == name)
+        return (int)i;
+  }
   if (opset == 83) {
     for (size_t i = 159; i < pl_nops; i++)
-      if (pl_ops[i].argc == argc && nat_name_eq(name, pl_ops[i].name_c))
+      if (pl_ops[i].opset == 83 && pl_ops[i].argc == argc &&
+          pl_ops[i].name_c != NULL && nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;
   }
   return -1;

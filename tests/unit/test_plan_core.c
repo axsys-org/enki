@@ -405,11 +405,11 @@ static void gc_fill_live_row(pl_thread* t, size_t live_cells) {
   (void)pl_bump(t, pl_gc_headroom(t));
 }
 
-TEST(gc, grows_at_three_quarters_survival) {
+TEST(gc, grows_at_half_survival) {
   const size_t capacities[] = {4096, 4097};
   for (size_t c = 0; c < sizeof(capacities) / sizeof(capacities[0]); c++) {
     size_t capacity = capacities[c];
-    size_t threshold = capacity - capacity / 4;
+    size_t threshold = capacity - capacity / 2;
     for (size_t live = threshold - 1; live <= threshold + 1; live++) {
       pl_heap* heap = pl_heap_new(capacity, NULL);
       pl_thread* t = pl_thread_new(heap);
@@ -440,15 +440,15 @@ TEST(gc, pressure_and_reserve_collections_grow_live_heaps) {
   for (size_t mode = 0; mode < 3; mode++) {
     pl_heap* heap = pl_heap_new(65536, NULL);
     pl_thread* t = pl_thread_new(heap);
-    gc_fill_live_row(t, 49152);
+    gc_fill_live_row(t, 32768);
     size_t need = mode == 2 ? 3 * heap->cells : 1;
     if (mode == 0)
       ASSERT(pl_gc_collect_if_pressure(t, 1));
     else
       pl_gc_reserve(t, need);
     ASSERT(heap->cells > 65536);
-    ASSERT(pl_gc_headroom(t) >= need);
-    ASSERT_EQ(pl_gc_live_cells(heap), 49152);
+    ASSERT(pl_gc_headroom(t) >= need + pl_gc_live_cells(heap));
+    ASSERT_EQ(pl_gc_live_cells(heap), 32768);
     ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], t->vstack[0]);
     pl_thread_free(t);
     pl_heap_free(heap);
@@ -461,7 +461,7 @@ TEST(gc, trim_preserves_growth_headroom) {
   gc_fill_live_row(t, 53248);
   pl_gc_trim(t);
   ASSERT(heap->cells < 262144);
-  ASSERT(pl_gc_live_cells(heap) < heap->cells - heap->cells / 4);
+  ASSERT(pl_gc_live_cells(heap) < heap->cells - heap->cells / 2);
   size_t trimmed = heap->cells;
   pl_gc_collect_now(t);
   ASSERT_EQ(heap->cells, trimmed);

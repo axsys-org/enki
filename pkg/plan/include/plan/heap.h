@@ -434,8 +434,8 @@ static inline ax_always_inline pl_cell* pl_bump(pl_thread* t, size_t cells) {
 size_t pl_gc_headroom(pl_thread* t);
 /* Cells of live data after the last collection (diagnostics). */
 size_t pl_gc_live_cells(pl_heap* h);
-/* Collections grow the semispaces when survivors occupy at least 75% of
- * their capacity, using the same geometric sizing as allocation-driven growth. */
+/* Collections grow at 50% survival. Growth/trim reserve at least another
+ * live-set worth of space plus the pending allocation and a small reserve. */
 /*
  * Collect at a safe host boundary only after enough allocation has happened
  * to amortize copying the current live set.  The allocation floor prevents

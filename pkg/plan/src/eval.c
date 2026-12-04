@@ -794,7 +794,7 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
       [OP_NOP] = &&x_nop,
       [OP_TAILBLK] = &&x_tailblk,
       [OP_BUILD] = &&x_build,
-#ifdef PL_SLJIT
+#if defined(PL_SLJIT) || defined(PL_AOT)
       [OP_JIT] = &&x_jit,
 #endif
   };
@@ -977,7 +977,7 @@ exec: {
   batch_cells = 0;
   DISPATCH();
 
-#ifdef PL_SLJIT
+#if defined(PL_SLJIT) || defined(PL_AOT)
 x_jit: {
   /* Native exits materialize the exact pre-instruction state. Execute that
    * instruction once in the interpreter, even when its overlay says JIT. */

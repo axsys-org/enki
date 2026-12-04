@@ -221,6 +221,10 @@ static int shifted_cmp(pl_val a, size_t sa, pl_val b, size_t sb) {
   return 0;
 }
 static const char* float_bits(session* s, pl_val value, uint32_t* out) {
+  if (pl_is_nat63(value) && value <= UINT32_MAX) {
+    *out = (uint32_t)value;
+    return NULL;
+  }
   if (!record(value, 3))
     return "argument";
   uint64_t sign;
