@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 #ifdef __APPLE__
 #include <pthread.h>
@@ -553,9 +554,24 @@ bool recorded(const P& p) {
         return true;
   return false;
 }
+struct FontOptCache {
+  bool has_encoding = false;
+  V encoding_info;
+  std::unordered_map<uint32_t, V> glyphs;
+};
+std::unordered_map<sf_font*, std::unordered_map<uint64_t, FontOptCache>>
+    font_glyph_cache;
+
+void evict_font_glyph_cache(sf_font* font) {
+  if (font)
+    font_glyph_cache.erase(font);
+}
+
 void close_resource(const P& p) {
   if (p->closed)
     return;
+  if (p->kind == "Font")
+    evict_font_glyph_cache((sf_font*)p->ptr);
   if (p->kind == "Window") {
     for (auto& w : hosts)
       if (auto h = w.lock())
@@ -847,6 +863,60 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     return analyze_text(c, d);
   if (op == "FontStrokePath")
     return stroke_path(c, d);
+  if (op == "FontEncodeGlyphs") {
+    c.args(d, 3, 1);
+    auto p = c.handle(0, "Font");
+    unsigned mode = get<unsigned>(c, at(d, 2));
+    require(mode <= 1, "result mode");
+    if (mode == 0) {
+      auto input = get<sf_encode_options>(c, at(d, 0));
+      size_t gcount = length(at(d, 1));
+      const sf_gid* gids = c.array<sf_gid>(at(d, 1));
+      sf_font* font = (sf_font*)p->ptr;
+      uint64_t opt_key =
+          (uint64_t(input.kind) << 32) | uint64_t(input.palette);
+      auto& fc = font_glyph_cache[font][opt_key];
+      std::vector<sf_gid> missing;
+      if (!fc.has_encoding || gcount > 0) {
+        std::unordered_map<uint32_t, bool> seen_missing;
+        for (size_t i = 0; i < gcount; ++i) {
+          uint32_t gid = gids[i];
+          if (fc.glyphs.find(gid) == fc.glyphs.end() &&
+              seen_missing.emplace(gid, true).second)
+            missing.push_back(gid);
+        }
+      }
+      if (!fc.has_encoding || !missing.empty()) {
+        sf_result* owner = nullptr;
+        const sf_encoded_run* out = nullptr;
+        sfcheck(sf_encode_glyphs(font, &input,
+                                 missing.empty() ? nullptr : missing.data(),
+                                 missing.size(), &owner, &out));
+        std::unique_ptr<sf_result, decltype(&sf_release)> guard(owner,
+                                                                sf_release);
+        if (!fc.has_encoding) {
+          fc.encoding_info = val(out->encoding);
+          fc.has_encoding = true;
+        }
+        for (size_t i = 0; i < out->count; ++i) {
+          uint32_t gid = out->items[i].glyph;
+          fc.glyphs.emplace(gid, val(out->items[i]));
+        }
+      }
+      std::vector<V> items;
+      items.reserve(gcount);
+      for (size_t i = 0; i < gcount; ++i) {
+        auto it = fc.glyphs.find(gids[i]);
+        require(it != fc.glyphs.end(), "missing cached glyph");
+        items.push_back(it->second);
+      }
+      V items_v;
+      items_v.isrow = true;
+      items_v.a = std::move(items);
+      c.result = row({num(1), fc.encoding_info, std::move(items_v)});
+      return c.result;
+    }
+  }
   if (op == "InputNow") {
     c.args(d, 0, 0);
     return num(SDL_GetTicksNS());
@@ -976,6 +1046,37 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       memcpy(dest + patch.offset, &patch.address, sizeof(void*));
     for (auto& q : refs)
       depend(heap, q);
+  } else if (op == "GfxUploadBufferBatch") {
+    record(d, 1, 0);
+    require(c.buffer_upload && c.h.size() == 2, "buffer batch handles");
+    auto p = c.handle(0, "CpuGpuRange"), heap = heap_of(p);
+    require(!recorded(heap),
+            "CPU access conflicts with recorded or in-flight GPU work");
+    const auto& ranges = at(d, 0);
+    size_t nr = length(ranges);
+    struct CopySpan {
+      size_t dst_off;
+      size_t src_off;
+      size_t len;
+    };
+    std::vector<CopySpan> spans;
+    spans.reserve(nr);
+    for (size_t i = 0; i < nr; ++i) {
+      const auto& r = at(ranges, i);
+      record(r, 3, 0);
+      size_t dst_off = get<size_t>(c, at(r, 0));
+      size_t src_off = get<size_t>(c, at(r, 1));
+      size_t len = get<size_t>(c, at(r, 2));
+      require(dst_off <= p->size && len <= p->size - dst_off &&
+                  src_off <= c.buffer_size && len <= c.buffer_size - src_off,
+              "buffer batch range bounds");
+      spans.push_back({dst_off, src_off, len});
+    }
+    auto dest = heap->gpu.range.cpu + p->offset;
+    for (const auto& s : spans) {
+      if (s.len)
+        memcpy(dest + s.dst_off, c.buffer_bytes + s.src_off, s.len);
+    }
   } else if (op == "GfxUpload" || op == "GfxUploadRelocated" ||
              op == "GfxReadback") {
     bool reloc = op == "GfxUploadRelocated", read = op == "GfxReadback";
@@ -1265,7 +1366,8 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
     c.buffer_bytes = buffer_bytes;
     c.buffer_size = buffer_size;
     require(!buffer_upload || !strcmp(name, "GfxUploadBuffer") ||
-                !strcmp(name, "GfxUploadBufferRelocated"),
+                !strcmp(name, "GfxUploadBufferRelocated") ||
+                !strcmp(name, "GfxUploadBufferBatch"),
             "invalid buffer operation");
     c.releasing = strstr(name, "Destroy") || strstr(name, "Close") ||
                   strstr(name, "Release");
@@ -1318,7 +1420,8 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
         g_perf.rebuilds++;
         g_perf.cur_admitted = true;
         g_perf.upload_ns += (perf_t1 - perf_t0);
-      } else if (!strcmp(name, "GfxUploadBuffer")) {
+      } else if (!strcmp(name, "GfxUploadBuffer") ||
+                 !strcmp(name, "GfxUploadBufferBatch")) {
         g_perf.shifts++;
         g_perf.upload_ns += (perf_t1 - perf_t0);
       } else if (!strcmp(name, "GfxDraw")) {

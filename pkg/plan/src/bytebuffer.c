@@ -116,6 +116,19 @@ const char* pl_buffer_borrow(pl_thread* t, pl_val v, size_t off, size_t n,
     *bytes = b->bytes ? b->bytes + off : NULL;
   return err;
 }
+const char* pl_buffer_borrow_all(pl_thread* t, pl_val v, const uint8_t** bytes,
+                                 size_t* length) {
+  pthread_mutex_lock(&buffer_mutex);
+  buffer* b = unwrap(v);
+  const char* err = t->rplan_no_resources ? "unavailable" : check(t, b, false);
+  if (err)
+    pthread_mutex_unlock(&buffer_mutex);
+  else {
+    *bytes = b->bytes;
+    *length = b->length;
+  }
+  return err;
+}
 void pl_buffer_release(void) {
   pthread_mutex_unlock(&buffer_mutex);
 }
@@ -220,12 +233,22 @@ static int shifted_cmp(pl_val a, size_t sa, pl_val b, size_t sb) {
   }
   return 0;
 }
+static bool app_arity(pl_val v, size_t n) {
+  v = pl_resolve(v);
+  return pl_tag(v) == PL_TAG_APP && pl_app_n(pl_ptr(v)) == n;
+}
+static uint32_t bb_f32_to_bits(float f) {
+  uint32_t u = 0;
+  memcpy(&u, &f, sizeof(u));
+  return u;
+}
 static const char* float_bits(session* s, pl_val value, uint32_t* out) {
+  value = pl_resolve(value);
   if (pl_is_nat63(value) && value <= UINT32_MAX) {
     *out = (uint32_t)value;
     return NULL;
   }
-  if (!record(value, 3))
+  if (!app_arity(value, 3))
     return "argument";
   uint64_t sign;
   pl_val a = at(value, 1), b = at(value, 2);
@@ -234,6 +257,14 @@ static const char* float_bits(session* s, pl_val value, uint32_t* out) {
     return "argument";
   if (pl_nat_is_zero(a)) {
     *out = 0;
+    return NULL;
+  }
+  /* Exact single-rounding fast path: for a, b < 2^24, a/b cannot lie closer
+   * than 2^-49 to an f32 midpoint (>> 2^-53 double ULP). */
+  if (pl_is_nat63(a) && pl_is_nat63(b) && a < (UINT64_C(1) << 24) &&
+      b < (UINT64_C(1) << 24)) {
+    uint32_t u = bb_f32_to_bits((float)((double)a / (double)b));
+    *out = ((uint32_t)sign << 31) | u;
     return NULL;
   }
   size_t na = pl_nat_bit_len(a), nb = pl_nat_bit_len(b);
@@ -369,6 +400,333 @@ static const char* pack(buffer* b, pl_val d) {
   return err;
 }
 
+static uint64_t bb_mix64(uint64_t k) {
+  k ^= k >> 30;
+  k *= UINT64_C(0xbf58476d1ce4e5b9);
+  k ^= k >> 27;
+  k *= UINT64_C(0x94d049bb133111eb);
+  k ^= k >> 31;
+  return k;
+}
+
+static uint64_t bb_bar_hash(pl_val v, size_t len) {
+  uint64_t h = bb_mix64((uint64_t)len ^ UINT64_C(0x9e3779b97f4a7c15));
+  size_t nlimbs = (len + 8) / 8;
+  for (size_t i = 0; i < nlimbs; i++)
+    h = bb_mix64(h ^ pl_nat_limb_at(v, i));
+  return h;
+}
+
+static bool bb_bar_eq(pl_val a, pl_val b, size_t len) {
+  if (a == b)
+    return true;
+  size_t nlimbs = (len + 8) / 8;
+  for (size_t i = 0; i < nlimbs; i++)
+    if (pl_nat_limb_at(a, i) != pl_nat_limb_at(b, i))
+      return false;
+  return true;
+}
+
+static const char* bb_put_f32(session* s, uint8_t* dst, pl_val sc) {
+  uint32_t bits = 0;
+  const char* err = float_bits(s, sc, &bits);
+  if (err)
+    return err;
+  put_uint(dst, bits, 4);
+  return NULL;
+}
+
+static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
+                                   uint64_t** out_offsets, size_t* out_count) {
+  size_t dst_off = 0, np = 0;
+  uint64_t shared_flag = 0;
+  if (!record(d, 3) || !size_value(at(d, 0), &dst_off) ||
+      !row_size(at(d, 1), &np) || !uint_value(at(d, 2), &shared_flag) ||
+      shared_flag > 1)
+    return "argument";
+  if (np > 262144)
+    return "limit";
+  bool shared_glyph = shared_flag != 0;
+  pl_val prims = at(d, 1);
+
+  uint64_t* offs = np ? malloc(np * sizeof(uint64_t)) : NULL;
+  if (np && !offs)
+    return "allocation";
+
+  /* Pass 1: validate shapes and compute exact aligned block offsets. */
+  size_t cursor = dst_off;
+  for (size_t i = 0; i < np; i++) {
+    pl_val pr = at(prims, i);
+    uint64_t mode = 0, pw = 0, ph = 0;
+    size_t nclips = 0, inline_sz = 0;
+    if (!app_arity(pr, 10) || !uint_value(at(pr, 0), &mode) ||
+        !app_arity(at(pr, 1), 6) || !record(at(pr, 2), 4) ||
+        !record(at(pr, 3), 4) || !row_size(at(pr, 7), &nclips) ||
+        !uint_value(at(pr, 8), &pw) || !uint_value(at(pr, 9), &ph)) {
+      free(offs);
+      return "argument";
+    }
+    uint64_t eff_mode = (shared_glyph && mode == 0) ? 6u : mode;
+    if (eff_mode != 3 && eff_mode != 6) {
+      if (!bar_size(at(pr, 4), &inline_sz) || inline_sz > BB_BAR_LIMIT) {
+        free(offs);
+        return "argument";
+      }
+    }
+    if (nclips > 64) {
+      free(offs);
+      return "limit";
+    }
+    size_t atlas_off = 128u + 48u * nclips;
+    if (inline_sz > SIZE_MAX - atlas_off - 15u) {
+      free(offs);
+      return "limit";
+    }
+    size_t blk_len = ((atlas_off + inline_sz + 15u) / 16u) * 16u;
+    if (blk_len > SIZE_MAX - cursor) {
+      free(offs);
+      return "limit";
+    }
+    offs[i] = (uint64_t)cursor;
+    cursor += blk_len;
+  }
+
+  if (cursor > b->capacity) {
+    const char* err = reserve(b, cursor);
+    if (err) {
+      free(offs);
+      return err;
+    }
+  }
+  if (cursor > b->length) {
+    if (dst_off > b->length)
+      memset(b->bytes + b->length, 0, dst_off - b->length);
+    b->length = cursor;
+  }
+
+  /* Pass 2: pack primitive headers, clip entries, and inline blobs directly. */
+  session* s = b->owner;
+  for (size_t i = 0; i < np; i++) {
+    pl_val pr = at(prims, i);
+    uint64_t mode = 0, pw = 0, ph = 0;
+    size_t nclips = 0, inline_sz = 0;
+    uint_value(at(pr, 0), &mode);
+    uint_value(at(pr, 8), &pw);
+    uint_value(at(pr, 9), &ph);
+    row_size(at(pr, 7), &nclips);
+    uint64_t eff_mode = (shared_glyph && mode == 0) ? 6u : mode;
+    pl_val blob = at(pr, 4);
+    if (eff_mode != 3 && eff_mode != 6)
+      bar_size(blob, &inline_sz);
+    size_t atlas_off = 128u + 48u * nclips;
+    size_t blk_len = ((atlas_off + inline_sz + 15u) / 16u) * 16u;
+    uint8_t* dst = b->bytes + (size_t)offs[i];
+
+    memset(dst, 0, inline_sz ? blk_len : 48u);
+    put_uint(dst + 8, (uint64_t)atlas_off, 4);
+    put_uint(dst + 12, (uint64_t)nclips, 4);
+
+    pl_val m = at(pr, 1);
+    pl_val bds = at(pr, 2);
+    pl_val col = at(pr, 3);
+    const char* err = NULL;
+    if (!err) err = bb_put_f32(s, dst + 48, at(m, 0)); /* a */
+    if (!err) err = bb_put_f32(s, dst + 52, at(m, 2)); /* c */
+    if (!err) err = bb_put_f32(s, dst + 56, at(m, 4)); /* tx */
+    put_uint(dst + 60, 0, 4);
+    if (!err) err = bb_put_f32(s, dst + 64, at(m, 1)); /* b */
+    if (!err) err = bb_put_f32(s, dst + 68, at(m, 3)); /* d */
+    if (!err) err = bb_put_f32(s, dst + 72, at(m, 5)); /* ty */
+    put_uint(dst + 76, 0, 4);
+    for (size_t k = 0; k < 4 && !err; k++)
+      err = bb_put_f32(s, dst + 80 + 4 * k, at(bds, k));
+    for (size_t k = 0; k < 4 && !err; k++)
+      err = bb_put_f32(s, dst + 96 + 4 * k, at(col, k));
+    put_uint(dst + 112, 0, 4);
+    put_uint(dst + 116, eff_mode, 4);
+    put_uint(dst + 120, pw, 4);
+    put_uint(dst + 124, ph, 4);
+
+    pl_val clips = at(pr, 7);
+    for (size_t ci = 0; ci < nclips && !err; ci++) {
+      pl_val cl = at(clips, ci);
+      if (!app_arity(cl, 2) || !app_arity(at(cl, 0), 6)) {
+        err = "argument";
+        break;
+      }
+      pl_val inv = at(cl, 0);
+      pl_val rect = at(cl, 1);
+      uint8_t* cdst = dst + 128u + 48u * ci;
+      if (!err) err = bb_put_f32(s, cdst + 0, at(inv, 0));
+      if (!err) err = bb_put_f32(s, cdst + 4, at(inv, 2));
+      if (!err) err = bb_put_f32(s, cdst + 8, at(inv, 4));
+      put_uint(cdst + 12, 0, 4);
+      if (!err) err = bb_put_f32(s, cdst + 16, at(inv, 1));
+      if (!err) err = bb_put_f32(s, cdst + 20, at(inv, 3));
+      if (!err) err = bb_put_f32(s, cdst + 24, at(inv, 5));
+      put_uint(cdst + 28, 0, 4);
+      if (app_arity(rect, 4)) {
+        for (size_t k = 0; k < 4 && !err; k++)
+          err = bb_put_f32(s, cdst + 32 + 4 * k, at(rect, k));
+      } else {
+        memset(cdst + 32, 0, 16);
+      }
+    }
+    if (err) {
+      free(offs);
+      return err;
+    }
+    if (inline_sz > 0)
+      copy_bar(dst + atlas_off, blob, 0, inline_sz);
+  }
+
+  *out_end_off = (uint64_t)cursor;
+  *out_offsets = offs;
+  *out_count = np;
+  return NULL;
+}
+
+typedef struct {
+  uint64_t hash;
+  pl_val blob;
+  size_t len;
+  size_t rel_off;
+  bool used;
+} bb_atlas_slot;
+
+typedef struct {
+  pl_val blob;
+  size_t len;
+  size_t rel_off;
+} bb_atlas_entry;
+
+typedef struct {
+  size_t dst_off;
+  uint32_t value;
+} bb_atlas_patch;
+
+static const char* build_atlas(buffer* b, pl_val d, uint64_t* out_end_off,
+                               uint64_t* out_unique) {
+  size_t atlas_base = 0, noffs = 0, np = 0;
+  if (!record(d, 3) || !size_value(at(d, 0), &atlas_base) ||
+      !row_size(at(d, 1), &noffs) || !row_size(at(d, 2), &np) || noffs != np)
+    return "argument";
+  if (np > 262144)
+    return "limit";
+  pl_val prim_offs = at(d, 1);
+  pl_val prims = at(d, 2);
+
+  size_t cap = 16;
+  while (cap < np * 2 + 8)
+    cap *= 2;
+  bb_atlas_slot* tbl = calloc(cap, sizeof(bb_atlas_slot));
+  bb_atlas_entry* uniq = np ? malloc(np * sizeof(bb_atlas_entry)) : NULL;
+  bb_atlas_patch* patches = np ? malloc(np * sizeof(bb_atlas_patch)) : NULL;
+  if (!tbl || (np && (!uniq || !patches))) {
+    free(tbl);
+    free(uniq);
+    free(patches);
+    return "allocation";
+  }
+
+  size_t nuniq = 0, npatches = 0, a_off = 0;
+  const char* err = NULL;
+  for (size_t i = 0; i < np; i++) {
+    pl_val pr = at(prims, i);
+    uint64_t mode = 0;
+    size_t poff = 0;
+    if (!app_arity(pr, 10) || !uint_value(at(pr, 0), &mode) ||
+        !size_value(at(prim_offs, i), &poff)) {
+      err = "argument";
+      break;
+    }
+    if (mode != 0)
+      continue;
+    if (poff > b->length || 12u > b->length - poff) {
+      err = "bounds";
+      break;
+    }
+    pl_val blob = at(pr, 4);
+    size_t gsz = 0;
+    if (!bar_size(blob, &gsz) || gsz > BB_BAR_LIMIT) {
+      err = "argument";
+      break;
+    }
+    uint64_t h = bb_bar_hash(blob, gsz);
+    size_t mask = cap - 1;
+    size_t slot = (size_t)h & mask;
+    size_t rel = 0;
+    bool found = false;
+    while (tbl[slot].used) {
+      if (tbl[slot].hash == h && tbl[slot].len == gsz &&
+          bb_bar_eq(tbl[slot].blob, blob, gsz)) {
+        rel = tbl[slot].rel_off;
+        found = true;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    if (!found) {
+      size_t aligned = ((gsz + 15u) / 16u) * 16u;
+      if (aligned > SIZE_MAX - a_off) {
+        err = "limit";
+        break;
+      }
+      rel = a_off;
+      a_off += aligned;
+      tbl[slot].hash = h;
+      tbl[slot].blob = blob;
+      tbl[slot].len = gsz;
+      tbl[slot].rel_off = rel;
+      tbl[slot].used = true;
+      uniq[nuniq].blob = blob;
+      uniq[nuniq].len = gsz;
+      uniq[nuniq].rel_off = rel;
+      nuniq++;
+    }
+    if (atlas_base > UINT32_MAX || rel > UINT32_MAX - atlas_base) {
+      err = "limit";
+      break;
+    }
+    patches[npatches].dst_off = poff + 8u;
+    patches[npatches].value = (uint32_t)(atlas_base + rel);
+    npatches++;
+  }
+
+  if (!err) {
+    if (a_off > SIZE_MAX - atlas_base) {
+      err = "limit";
+    } else {
+      size_t end_off = atlas_base + a_off;
+      if (end_off > b->capacity)
+        err = reserve(b, end_off);
+      if (!err) {
+        if (end_off > b->length) {
+          memset(b->bytes + b->length, 0, end_off - b->length);
+          b->length = end_off;
+        }
+        for (size_t i = 0; i < npatches; i++)
+          put_uint(b->bytes + patches[i].dst_off, patches[i].value, 4);
+        for (size_t i = 0; i < nuniq; i++) {
+          size_t aligned = ((uniq[i].len + 15u) / 16u) * 16u;
+          uint8_t* dst = b->bytes + atlas_base + uniq[i].rel_off;
+          if (uniq[i].len > 0)
+            copy_bar(dst, uniq[i].blob, 0, uniq[i].len);
+          if (aligned > uniq[i].len)
+            memset(dst + uniq[i].len, 0, aligned - uniq[i].len);
+        }
+        *out_end_off = (uint64_t)end_off;
+        *out_unique = (uint64_t)nuniq;
+      }
+    }
+  }
+
+  free(tbl);
+  free(uniq);
+  free(patches);
+  return err;
+}
+
 /* Reply construction is outside the native lock and roots each allocation. */
 static pl_val row_from(pl_thread* t, size_t base) {
   size_t n = t->vsp - base;
@@ -403,6 +761,10 @@ pl_val pl_buffer_call(pl_thread* t, const char* name, pl_val h, pl_val d) {
   uint8_t* snapshot = NULL;
   size_t snap_len = 0, numbers_n = 0;
   uint64_t numbers[2] = {0};
+  uint64_t* pack_offs = NULL;
+  size_t pack_offs_n = 0;
+  bool has_pack_offs = false;
+  uint64_t pack_end_off = 0;
   const char* err = NULL;
   pthread_mutex_lock(&buffer_mutex);
   size_t nh = 0, off = 0, count = 0, width = 0, source = 0;
@@ -474,7 +836,15 @@ pl_val pl_buffer_call(pl_thread* t, const char* name, pl_val h, pl_val d) {
     }
   } else if (!strcmp(name, "BufferPack"))
     err = pack(b, d);
-  else if (!strcmp(name, "BufferFill")) {
+  else if (!strcmp(name, "BufferPackPrimitives")) {
+    err = pack_primitives(b, d, &pack_end_off, &pack_offs, &pack_offs_n);
+    if (!err)
+      has_pack_offs = true;
+  } else if (!strcmp(name, "BufferBuildAtlas")) {
+    err = build_atlas(b, d, &numbers[0], &numbers[1]);
+    if (!err)
+      numbers_n = 2;
+  } else if (!strcmp(name, "BufferFill")) {
     REQUIRE(record(d, 3) && size_value(at(d, 0), &off) &&
                 size_value(at(d, 1), &count) && uint_value(at(d, 2), &value) &&
                 value <= 255,
@@ -546,11 +916,24 @@ done:
     pl_store_gc_charge(pl_heap_store(t->heap), at(h, 0), b->capacity);
   pthread_mutex_unlock(&buffer_mutex);
   if (err) {
+    free(pack_offs);
     t->vsp = base;
     return pl_buffer_failure(t, err);
   }
   pl_vpush(t, 0);
-  if (snapshot) {
+  if (has_pack_offs) {
+    uint8_t raw[8];
+    put_uint(raw, pack_end_off, 8);
+    pl_vpush(t, pl_nat_from_bytes(t, raw, 8));
+    size_t row_base = t->vsp;
+    for (size_t i = 0; i < pack_offs_n; i++) {
+      put_uint(raw, pack_offs[i], 8);
+      pl_vpush(t, pl_nat_from_bytes(t, raw, 8));
+    }
+    free(pack_offs);
+    pl_vpush(t, pack_offs_n ? row_from(t, row_base) : 0);
+    pl_vpush(t, row_from(t, base + 3));
+  } else if (snapshot) {
     pl_vpush(t, pl_nat_from_bytes(t, snapshot, snap_len));
     free(snapshot);
     pthread_mutex_lock(&buffer_mutex);

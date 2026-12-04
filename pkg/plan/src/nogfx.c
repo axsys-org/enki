@@ -140,10 +140,12 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
     return true;
   }
   ng_handle* native[256];
+  bool buffer_batch = strcmp(name, "GfxUploadBufferBatch") == 0;
   bool buffer_upload = strcmp(name, "GfxUploadBuffer") == 0 ||
-                       strcmp(name, "GfxUploadBufferRelocated") == 0;
+                       strcmp(name, "GfxUploadBufferRelocated") == 0 ||
+                       buffer_batch;
   size_t source_offset = 0, source_count = 0;
-  if (buffer_upload) {
+  if (buffer_upload && !buffer_batch) {
     pl_val d = pl_resolve(data);
     size_t fields = strcmp(name, "GfxUploadBufferRelocated") == 0 ? 4 : 3;
     if (n < 2 || pl_tag(d) != PL_TAG_APP || pl_app_head(pl_ptr(d)) != 0 ||
@@ -161,6 +163,9 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
     }
     source_offset = (size_t)pl_nat_u64_clamp(off);
     source_count = (size_t)pl_nat_u64_clamp(len);
+  } else if (buffer_batch && n != 2) {
+    *result = pl_buffer_failure(t, "argument");
+    return true;
   }
   for (size_t i = 0; i < n; i++) {
     if (buffer_upload && i == 1) {
@@ -198,8 +203,11 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
   if (buffer_upload) {
     const uint8_t* source;
     const char* error =
-        pl_buffer_borrow(t, pl_app_args(pl_ptr(t->vstack[base]))[1],
-                         source_offset, source_count, &source);
+        buffer_batch
+            ? pl_buffer_borrow_all(t, pl_app_args(pl_ptr(t->vstack[base]))[1],
+                                   &source, &source_count)
+            : pl_buffer_borrow(t, pl_app_args(pl_ptr(t->vstack[base]))[1],
+                               source_offset, source_count, &source);
     if (error) {
       free(bytes.data);
       t->vsp = base;
