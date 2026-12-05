@@ -2,7 +2,8 @@
   description = "enki C library project with Nix, Make, Greatest, theft, and libFuzzer";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Share nogfx's nixpkgs so Linux builds link a single glibc alongside SDL3/HarfBuzz.
+    nixpkgs.follows = "nogfx/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
