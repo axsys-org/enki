@@ -1,0 +1,37 @@
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind app (#module clim-workbench-app))
+(#bind f (#module clim-frame))
+(#bind g (#module clim-geometry))
+(#bind input (#module clim-input))
+(#bind n (#module clim-native))
+(define services (app:services 0))
+(define outside [[(g:integer 2) (g:integer 2)]
+  [(g:integer 7) (g:integer 200)]
+  [(g:integer 1392) (g:integer 200)]
+  [(g:integer 200) (g:integer 970)]
+  [(g:negative 1) (g:negative 1)]])
+(define (down point) ["Pointer" 0 0 1 0 [1 "Down" point 1 [] []]])
+(app:with-workbench services (lambda (initialize transition prepare)
+  (foldl (lambda (unused focus)
+    (Print (strcat ["Checking outside click with focus " focus 10]))
+    (define initial (app:initial services))
+    (define model (Up 0 (f:focus (_0 initial) focus) initial))
+    (define prepared (prepare [] model (input:state 0) 1 (Ix 8 (_1 model)) [0 0]))
+    ;; An inset/chrome click must not borrow the keyboard-focused pane's
+    ;; handler or change the workbench model.
+    (foldl (lambda (unused point)
+      (define result (transition prepared (down point)))
+      (DeepSeq result 0)
+      assert(Equal model (_0 (_0 result)))) 0 outside)
+    ;; The half-open left/top pane boundary remains an actual pane hit.
+    (define placement (_0 (filter (lambda (entry) (Eq focus (_0 (_0 entry))))
+      (f:placements (_0 model)))))
+    (define result (transition prepared (down [(_0 (_1 placement)) (_1 (_1 placement))])))
+    (DeepSeq result 0)
+    assert(Equal focus (_4 (_0 (_0 (_0 result))))))
+    0 ["browser" "inspector" "docs" "editor" "listener"])))
+assert(Equal [0 0 0] (n:value "GfxResourceStats" [] []))
+(Print "CLIM workbench-pointer-boundary passed")

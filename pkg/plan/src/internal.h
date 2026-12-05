@@ -10,6 +10,7 @@
 
 /* Native law entry must preserve the evaluator's optional enter hook. */
 bool pl_enter_hook_active(void);
+void pl_push_try_timed(pl_thread* t, uint64_t milliseconds, uint32_t argbase);
 
 /*
  * Primop descriptor.  Strictness is data: strict_mask bit i forces
@@ -52,6 +53,8 @@ typedef struct pl_opdesc {
   pl_val (*body)(pl_thread* t, size_t ab);
 } pl_opdesc;
 
+pl_val pl_op83_nogfx(pl_thread* t, size_t ab);
+pl_val pl_op83_buffer(pl_thread* t, size_t ab);
 pl_val pl_op83_mesa(pl_thread* t, size_t ab);
 extern const pl_opdesc pl_ops[];
 extern const size_t pl_nops;

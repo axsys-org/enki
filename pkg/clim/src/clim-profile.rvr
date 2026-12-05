@@ -1,0 +1,26 @@
+;; Enabled only in the isolated runner copy by --profile.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind n (#module clim-native))
+(define enabled 0)
+(define (counter name count)
+  (If enabled (Print (strcat ["CLIM_COUNTER," name "," (showNat count) 10])) 0))
+(define (now unused) (If enabled (n:value "InputNow" [] []) 0))
+(define (finish name start)
+  (If enabled
+    (let ((end (n:value "InputNow" [] [])))
+      (Seq end 0)
+      (Print (strcat ["CLIM_PROFILE," name "," (showNat (Sub end start)) 10]))) 0))
+;; Use only for immutable results. Native handles must be forced selectively.
+(define (value name thunk)
+  (If enabled
+    (let ((start (now 0)))
+      (Seq start 0)
+      (define result (thunk 0))
+      (DeepSeq result 0)
+      (finish name start)
+      result)
+    (thunk 0)))
+(#export enabled now finish value counter)

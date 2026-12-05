@@ -109,7 +109,9 @@ typedef struct cn {
   int nc;             /* nameVars fresh counter, threads whole doc */
 } cn;
 
+#ifndef CN_ARENA_CAP
 #define CN_ARENA_CAP ((size_t)1 << 31)
+#endif
 
 static void* cn_alloc(cn* c, size_t n) {
   void* p = ax_arena_alloc(c->ar, n);

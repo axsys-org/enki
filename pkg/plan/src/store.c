@@ -24,6 +24,7 @@
 #include "axsys/profile.h"
 #include "axsys/util.h"
 #include "internal.h"
+#include "plan/aot.h"
 #include "plan/build.h"
 #include "plan/nat.h"
 #include "plan/plangrm.h"
@@ -989,6 +990,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
                 code = s->code_cache[hit_at].value;
               } else {
                 pl_store_code_set_arity_locked(s, key, code);
+                pl_aot_attach(code, hash);
                 ax_arrpush(s->codes, code);
                 ax_hmput(s->code_cache, key, code);
                 pl_store_lawblk_register_locked(s, code);
@@ -1070,6 +1072,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
               code = s->code_cache[hit_at].value;
             } else {
               pl_store_code_set_arity_locked(s, key, code);
+              pl_aot_attach(code, hash);
               ax_arrpush(s->codes, code);
               ax_hmput(s->code_cache, key, code);
               pl_store_lawblk_register_locked(s, code);
@@ -1157,6 +1160,7 @@ void pl_store_put_code(pl_store* s, const uint8_t hash[32]) {
       code = s->code_cache[cached_at].value;
     } else {
       pl_store_code_set_arity_locked(s, key, code);
+      pl_aot_attach(code, hash);
       ax_arrpush(s->codes, code);
       ax_hmput(s->code_cache, key, code);
       pl_store_lawblk_register_locked(s, code);

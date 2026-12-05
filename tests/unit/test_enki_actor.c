@@ -369,6 +369,49 @@ TEST(actor, send_to_self_then_recv) {
   test_rt_free(&rt);
 }
 
+TEST(actor, try_recv_empty_and_queued) {
+  test_rt rt = test_rt_new();
+  for (unsigned mt = 0; mt < 2; mt++) {
+    for (unsigned queued = 0; queued < 2; queued++) {
+      er_scheduler* sys = er_scheduler_new(rt.store, (er_config){.quantum = 2});
+      er_actor* a = er_scheduler_actor(sys);
+      pl_thread* t = er_actor_thread(a);
+      size_t base = t->vsp;
+      pl_val args[1] = {0};
+      pl_vpush(t, code_effect83(t, ax_s7('T', 'r', 'y', 'R', 'e', 'c', 'v'), 1,
+                                args));
+      if (queued) {
+        pl_val send_args[2] = {0, 42};
+        pl_vpush(t, code_effect(t, ax_s4('S', 'e', 'n', 'd'), 2, send_args));
+        t->vstack[base] = code_seq(t, t->vstack[base + 1], t->vstack[base]);
+      }
+      pl_val body = t->vstack[base];
+      t->vsp = base;
+      er_actor_start(a, actor_fn(t, body));
+      if (mt) {
+        er_mt_executor* ex =
+            er_mt_executor_new(sys, (er_mt_config){.workers = 2});
+        ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_IDLE);
+        er_mt_executor_free(ex);
+      } else {
+        ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
+      }
+      ASSERT_EQ(er_actor_state(a), ER_ACTOR_HALTED);
+      if (queued) {
+        pl_cell* row = pl_as(PL_TAG_APP, er_actor_result(a));
+        ASSERT_NOT_NULL(row);
+        ASSERT_EQ(pl_app_n(row), 2);
+        ASSERT_EQ(pl_app_args(row)[0], 42);
+        ASSERT_EQ(pl_app_args(row)[1], 0);
+      } else {
+        ASSERT_EQ(er_actor_result(a), 0);
+      }
+      er_scheduler_free(sys);
+    }
+  }
+  test_rt_free(&rt);
+}
+
 TEST(actor, mt_multiple_actors_halt) {
   test_rt rt = test_rt_new();
   er_scheduler* sys = er_scheduler_new(rt.store, (er_config){.quantum = 2});

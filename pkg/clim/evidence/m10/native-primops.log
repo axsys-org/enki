@@ -1,0 +1,29 @@
+warning: unable to download 'https://cache.flakehub.com/nix-cache-info': HTTP error 401
+
+         response body:
+
+         Failed to auth to FlakeHub (status code 401 Unauthorized): The provided token has expired. To create a new one, run `determinate-nixd login` again or visit https://flakehub.com/token/create in your browser.
+this path will be fetched (107.5 KiB download, 107.4 KiB unpacked):
+  /nix/store/iixbrgzrnngrq4m55vgw4vzg0amxyngp-bash-interactive-5.3p9-man
+copying path '/nix/store/iixbrgzrnngrq4m55vgw4vzg0amxyngp-bash-interactive-5.3p9-man' from 'https://cache.nixos.org'...
+enki development shell
+
+Common targets:
+  make                              # PGO + SLJIT
+  make test
+  make BUILD_TYPE=debug test
+  make BUILD_TYPE=asan test
+  make BUILD_TYPE=ubsan test
+  make BUILD_TYPE=tsan test
+  make coverage
+  make compile-commands
+  make tidy
+  make format-check
+  # make CC=clang BUILD_TYPE=asan fuzz FUZZ_ARGS="-max_total_time=60"
+
+* Suite nogfx:
+.........
+9 tests - 9 passed, 0 failed, 0 skipped (58977 ticks, 0.059 sec)
+
+Total: 9 tests (58988 ticks, 0.059 sec), 3250 assertions
+Pass: 9, fail: 0, skip: 0.

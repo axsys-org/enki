@@ -1,3 +1,5 @@
+#include <gmp.h>
+#include <math.h>
 #include <sodium.h>
 #include "plan/bat.h"
 #include <setjmp.h>
@@ -777,6 +779,14 @@ static pl_val op_try(pl_thread* t, size_t ab) {
   return ARG(0);
 }
 
+static pl_val op_try_timed(pl_thread* t, size_t ab) {
+  pl_push_try_timed(t, pl_nat_u64_clamp(pl_nat_coerce(ARG(0))),
+                    (uint32_t)(ab - 1));
+  pl_push_nf(t);
+  pl_push_apply(t, ARG(2));
+  return ARG(1);
+}
+
 /*
  * (Memo f x) ≡ (f x), unconditionally — the identity on application
  * (spec: doc/sigoflaw-memo-spec.md).  When both args are canonical
@@ -1069,6 +1079,769 @@ static pl_val op_load(pl_thread* t, size_t ab) {
   pl_raise_msg(t, "load ./snap/root.plan"); /* loadSnapshot, verbatim */
 }
 
+/* ── Native IEEE-754 binary32 (f32) arithmetic ───────────────────────────
+ * Values are canonical 32-bit unsigned IEEE-754 bit patterns in a direct
+ * nat63 (always unboxed, zero allocation). Every NaN result is canonicalized
+ * to quiet NaN 0x7fc00000 for cross-architecture determinism. */
+
+#define PL_F32_QNAN UINT32_C(0x7fc00000)
+
+static inline uint32_t op_f32_arg_bits(pl_val v) {
+  if (pl_is_nat63(v))
+    return (uint32_t)v;
+  if (pl_tag(v) == PL_TAG_NAT)
+    return (uint32_t)pl_nat_limb_at(v, 0);
+  return 0u;
+}
+
+static inline float op_f32_from_bits(uint32_t u) {
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static inline uint32_t op_f32_to_bits(float f) {
+  if (isnan(f))
+    return PL_F32_QNAN;
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  return u;
+}
+
+static pl_val op_f32_add(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a + b);
+}
+
+static pl_val op_f32_sub(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a - b);
+}
+
+static pl_val op_f32_mul(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a * b);
+}
+
+static pl_val op_f32_div(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return op_f32_to_bits(a / b);
+}
+
+static pl_val op_f32_fma(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  float c = op_f32_from_bits(op_f32_arg_bits(ARG(2)));
+  return op_f32_to_bits(fmaf(a, b, c));
+}
+
+static pl_val op_f32_neg(pl_thread* t, size_t ab) {
+  uint32_t u = op_f32_arg_bits(ARG(0));
+  if (isnan(op_f32_from_bits(u)))
+    return PL_F32_QNAN;
+  return u ^ UINT32_C(0x80000000);
+}
+
+static pl_val op_f32_abs(pl_thread* t, size_t ab) {
+  uint32_t u = op_f32_arg_bits(ARG(0));
+  if (isnan(op_f32_from_bits(u)))
+    return PL_F32_QNAN;
+  return u & UINT32_C(0x7fffffff);
+}
+
+static pl_val op_f32_min(pl_thread* t, size_t ab) {
+  uint32_t ua = op_f32_arg_bits(ARG(0));
+  uint32_t ub = op_f32_arg_bits(ARG(1));
+  float a = op_f32_from_bits(ua);
+  float b = op_f32_from_bits(ub);
+  if (isnan(a) || isnan(b))
+    return PL_F32_QNAN;
+  if (a == 0.0f && b == 0.0f)
+    return (ua | ub) & UINT32_C(0x80000000);
+  return a < b ? ua : ub;
+}
+
+static pl_val op_f32_max(pl_thread* t, size_t ab) {
+  uint32_t ua = op_f32_arg_bits(ARG(0));
+  uint32_t ub = op_f32_arg_bits(ARG(1));
+  float a = op_f32_from_bits(ua);
+  float b = op_f32_from_bits(ub);
+  if (isnan(a) || isnan(b))
+    return PL_F32_QNAN;
+  if (a == 0.0f && b == 0.0f)
+    return (ua & ub) & UINT32_C(0x80000000);
+  return a > b ? ua : ub;
+}
+
+static pl_val op_f32_sqrt(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(sqrtf(a));
+}
+
+static pl_val op_f32_floor(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(floorf(a));
+}
+
+static pl_val op_f32_ceil(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(ceilf(a));
+}
+
+static pl_val op_f32_trunc(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(truncf(a));
+}
+
+static pl_val op_f32_round(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  return op_f32_to_bits(nearbyintf(a));
+}
+
+static pl_val op_f32_eq(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return (a == b) ? 1u : 0u;
+}
+
+static pl_val op_f32_lt(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return (a < b) ? 1u : 0u;
+}
+
+static pl_val op_f32_le(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  return (a <= b) ? 1u : 0u;
+}
+
+static pl_val op_f32_cmp(pl_thread* t, size_t ab) {
+  float a = op_f32_from_bits(op_f32_arg_bits(ARG(0)));
+  float b = op_f32_from_bits(op_f32_arg_bits(ARG(1)));
+  if (isnan(a) || isnan(b))
+    return 3u;
+  return a < b ? 0u : (a == b ? 1u : 2u);
+}
+
+static uint32_t op_f32_bits_from_nat(pl_val v) {
+  v = pl_nat_coerce(v);
+  if (pl_is_nat63(v))
+    return op_f32_to_bits((float)(uint64_t)v);
+  size_t nb = pl_nat_bit_len(v);
+  if (nb > 128)
+    return UINT32_C(0x7f800000);
+  __uint128_t lo = pl_nat_limb_at(v, 0);
+  __uint128_t hi = pl_nat_limb_at(v, 1);
+  __uint128_t val = (hi << 64) | lo;
+  unsigned sh = (unsigned)(nb - 24);
+  uint32_t m = (uint32_t)(val >> sh);
+  __uint128_t rem = val & (((__uint128_t)1 << sh) - 1);
+  __uint128_t half = (__uint128_t)1 << (sh - 1);
+  if (rem > half || (rem == half && (m & 1u)))
+    m++;
+  uint32_t e = (uint32_t)(nb - 1) + 127u;
+  if (m == (1u << 24)) {
+    m >>= 1;
+    e++;
+  }
+  if (e >= 255u)
+    return UINT32_C(0x7f800000);
+  return (e << 23) | (m & UINT32_C(0x7fffff));
+}
+
+static pl_val op_f32_nat(pl_thread* t, size_t ab) {
+  return op_f32_bits_from_nat(ARG(0));
+}
+
+static pl_val op_f32_negn(pl_thread* t, size_t ab) {
+  pl_val v = pl_nat_coerce(ARG(0));
+  if (pl_nat_is_zero(v))
+    return 0u;
+  return op_f32_bits_from_nat(v) | UINT32_C(0x80000000);
+}
+
+static uint64_t f32_shifted_limb(pl_val v, size_t shift, size_t i) {
+  size_t words = shift / 64, bits = shift % 64;
+  if (i < words)
+    return 0;
+  uint64_t x = pl_nat_limb_at(v, i - words) << bits;
+  if (bits && i > words)
+    x |= pl_nat_limb_at(v, i - words - 1) >> (64 - bits);
+  return x;
+}
+
+static int f32_shifted_cmp(pl_val a, size_t sa, pl_val b, size_t sb) {
+  size_t na = pl_nat_bit_len(a) + sa, nb = pl_nat_bit_len(b) + sb;
+  if (na != nb)
+    return na > nb ? 1 : -1;
+  for (size_t i = (na + 63) / 64; i--;) {
+    uint64_t x = f32_shifted_limb(a, sa, i), y = f32_shifted_limb(b, sb, i);
+    if (x != y)
+      return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+static pl_val op_f32_rat(pl_thread* t, size_t ab) {
+  bool neg = !pl_nat_is_zero(pl_nat_coerce(ARG(0)));
+  pl_val a = pl_nat_coerce(ARG(1));
+  pl_val b = pl_nat_coerce(ARG(2));
+  uint32_t sign = neg ? UINT32_C(0x80000000) : 0u;
+  if (pl_nat_is_zero(b))
+    return pl_nat_is_zero(a) ? PL_F32_QNAN : (sign | UINT32_C(0x7f800000));
+  if (pl_nat_is_zero(a))
+    return 0u;
+  /* Mathematically exact single-rounding fast path: for a, b < 2^24, a/b
+   * cannot lie closer than 2^-49 to an f32 midpoint (>> 2^-53 double ULP). */
+  if (pl_is_nat63(a) && pl_is_nat63(b) && a < (UINT64_C(1) << 24) &&
+      b < (UINT64_C(1) << 24)) {
+    uint32_t u = op_f32_to_bits((float)((double)a / (double)b));
+    return sign | u;
+  }
+  size_t na = pl_nat_bit_len(a), nb = pl_nat_bit_len(b);
+  if (na > nb && na - nb > 128)
+    return sign | UINT32_C(0x7f800000);
+  if (nb > na && nb - na > 150)
+    return sign;
+  int e = na >= nb ? (int)(na - nb) : -(int)(nb - na);
+  if (f32_shifted_cmp(a, e < 0 ? (size_t)-e : 0, b, e > 0 ? (size_t)e : 0) < 0)
+    --e;
+  if (e > 127)
+    return sign | UINT32_C(0x7f800000);
+  if (e < -150)
+    return sign;
+  int shift = e < -126 ? 149 : 23 - e;
+  size_t sa = shift > 0 ? (size_t)shift : 0,
+         sb = shift < 0 ? (size_t)-shift : 0;
+  size_t an = (na + sa + 63) / 64, bn = (nb + sb + 63) / 64;
+  size_t limbs = (an > bn ? an : bn) + 2;
+  mp_limb_t* mem = calloc(limbs * 4, sizeof(mp_limb_t));
+  if (!mem)
+    pl_raise_msg(t, "F32Rat: out of memory");
+  mp_limb_t *ap = mem, *bp = mem + limbs, *q = mem + 2 * limbs,
+            *r = mem + 3 * limbs;
+  for (size_t i = 0; i < an; i++)
+    ap[i] = (mp_limb_t)f32_shifted_limb(a, sa, i);
+  for (size_t i = 0; i < bn; i++)
+    bp[i] = (mp_limb_t)f32_shifted_limb(b, sb, i);
+  if (an >= bn)
+    mpn_tdiv_qr(q, r, 0, ap, (mp_size_t)an, bp, (mp_size_t)bn);
+  else
+    memcpy(r, ap, an * sizeof(*r));
+  mp_limb_t carry = mpn_lshift(r, r, (mp_size_t)bn, 1);
+  int cmp = carry ? 1 : mpn_cmp(r, bp, (mp_size_t)bn);
+  uint32_t m = (uint32_t)q[0] + (uint32_t)(cmp > 0 || (cmp == 0 && (q[0] & 1)));
+  free(mem);
+  if (e < -126)
+    return sign | m;
+  if (m == (1u << 24)) {
+    m >>= 1;
+    ++e;
+  }
+  if (e > 127)
+    return sign | UINT32_C(0x7f800000);
+  return sign | ((uint32_t)(e + 127) << 23) | (m - (1u << 23));
+}
+
+static pl_val op_f32_ton(pl_thread* t, size_t ab) {
+  uint32_t u = op_f32_arg_bits(ARG(0));
+  float f = op_f32_from_bits(u);
+  if (isnan(f) || f <= 0.0f || isinf(f))
+    return 0u;
+  if (f < 9223372036854775808.0f)
+    return (pl_val)(uint64_t)truncf(f);
+  uint32_t exp = (u >> 23) & 0xffu;
+  uint32_t sig = (u & UINT32_C(0x7fffff)) | UINT32_C(0x800000);
+  uint32_t sh = exp - 150u;
+  __uint128_t val = ((__uint128_t)sig) << sh;
+  uint8_t bytes[16];
+  for (int i = 0; i < 16; i++)
+    bytes[i] = (uint8_t)(val >> (8 * i));
+  return pl_nat_from_bytes(t, bytes, 16);
+}
+
+/* ── Exact rational & 2D affine geometry primops (op 66) ───────────────── */
+
+static uint64_t op_u64_gcd(uint64_t u, uint64_t v) {
+  if (u == 0)
+    return v;
+  if (v == 0)
+    return u;
+  unsigned sh = (unsigned)__builtin_ctzll(u | v);
+  u >>= (unsigned)__builtin_ctzll(u);
+  do {
+    v >>= (unsigned)__builtin_ctzll(v);
+    if (u > v) {
+      uint64_t tmp = u;
+      u = v;
+      v = tmp;
+    }
+    v -= u;
+  } while (v != 0);
+  return u << sh;
+}
+
+static void op_mpz_from_nat(mpz_t out, pl_val v) {
+  if (pl_is_nat63(v)) {
+    mpz_init_set_ui(out, (unsigned long)v);
+    return;
+  }
+  size_t n = pl_nat_byte_len(v);
+  uint8_t* buf = malloc(n ? n : 1);
+  if (!buf) {
+    mpz_init_set_ui(out, 0);
+    return;
+  }
+  for (size_t i = 0; i < n; i++)
+    buf[i] = pl_nat_byte_at(v, i);
+  mpz_init(out);
+  mpz_import(out, n, -1, 1, -1, 0, buf);
+  free(buf);
+}
+
+static pl_val op_nat_from_mpz(pl_thread* t, const mpz_t z) {
+  if (mpz_sgn(z) == 0)
+    return 0u;
+  if (mpz_sizeinbase(z, 2) <= 63)
+    return (pl_val)mpz_get_ui(z);
+  size_t n = (mpz_sizeinbase(z, 2) + 7u) / 8u;
+  uint8_t* buf = malloc(n);
+  if (!buf)
+    pl_raise_msg(t, "Rat: out of memory");
+  size_t count = 0;
+  mpz_export(buf, &count, -1, 1, -1, 0, z);
+  pl_val r = pl_nat_from_bytes(t, buf, count);
+  free(buf);
+  return r;
+}
+
+static pl_val op_gcd(pl_thread* t, size_t ab) {
+  pl_val a = pl_nat_coerce(ARG(0));
+  pl_val b = pl_nat_coerce(ARG(1));
+  if (pl_is_nat63(a) && pl_is_nat63(b))
+    return (pl_val)op_u64_gcd((uint64_t)a, (uint64_t)b);
+  if (pl_nat_is_zero(a))
+    return b;
+  if (pl_nat_is_zero(b))
+    return a;
+  mpz_t ma, mb, mg;
+  op_mpz_from_nat(ma, a);
+  op_mpz_from_nat(mb, b);
+  mpz_init(mg);
+  mpz_gcd(mg, ma, mb);
+  pl_val r = op_nat_from_mpz(t, mg);
+  mpz_clear(ma);
+  mpz_clear(mb);
+  mpz_clear(mg);
+  return r;
+}
+
+typedef struct {
+  pl_val brand;
+  bool neg;
+  pl_val mag;
+  pl_val den;
+} op_rat;
+
+static op_rat op_rat_unpack(pl_thread* t, pl_val v) {
+  v = pl_resolve(v);
+  if (pl_tag(v) != PL_TAG_APP)
+    pl_raise_msg(t, "Rat: expected scalar record");
+  pl_cell* p = pl_ptr(v);
+  if (pl_app_n(p) != 3)
+    pl_raise_msg(t, "Rat: expected 3-field scalar");
+  pl_val* args = pl_app_args(p);
+  pl_val n0 = pl_resolve(args[0]);
+  pl_val m0 = pl_resolve(args[1]);
+  pl_val d0 = pl_resolve(args[2]);
+  if (!pl_is_nat(n0) || !pl_is_nat(m0) || !pl_is_nat(d0) || pl_nat_is_zero(d0))
+    pl_raise_msg(t, "invalid-scalar");
+  op_rat r;
+  r.brand = pl_app_head(p);
+  r.neg = !pl_nat_is_zero(n0) && !pl_nat_is_zero(m0);
+  r.mag = m0;
+  r.den = d0;
+  return r;
+}
+
+static pl_val op_rat_pack(pl_thread* t, pl_val brand, bool neg, pl_val mag,
+                          pl_val den) {
+  if (pl_nat_is_zero(mag)) {
+    neg = false;
+    den = 1u;
+  }
+  size_t base = t->vsp;
+  pl_vpush(t, brand);
+  pl_vpush(t, neg ? 1u : 0u);
+  pl_vpush(t, mag);
+  pl_vpush(t, den);
+  pl_gc_reserve(t, PL_APP_CELLS(3));
+  pl_val out = pl_mk_app_from(t, t->vstack[base], 3, &t->vstack[base + 1]);
+  t->vsp = base;
+  return out;
+}
+
+static pl_val op_rat_pack_mpz(pl_thread* t, pl_val brand, bool neg, mpz_t mag,
+                              mpz_t den) {
+  if (mpz_sgn(mag) == 0)
+    return op_rat_pack(t, brand, false, 0u, 1u);
+  mpz_t g;
+  mpz_init(g);
+  mpz_gcd(g, mag, den);
+  if (mpz_cmp_ui(g, 1) > 0) {
+    mpz_tdiv_q(mag, mag, g);
+    mpz_tdiv_q(den, den, g);
+  }
+  mpz_clear(g);
+  size_t base = t->vsp;
+  pl_vpush(t, brand);
+  pl_vpush(t, op_nat_from_mpz(t, mag));
+  pl_vpush(t, op_nat_from_mpz(t, den));
+  pl_val r = op_rat_pack(t, t->vstack[base], neg, t->vstack[base + 1],
+                         t->vstack[base + 2]);
+  t->vsp = base;
+  return r;
+}
+
+static pl_val op_rat_add_vals(pl_thread* t, pl_val av, pl_val bv, bool sub_b) {
+  op_rat a = op_rat_unpack(t, av);
+  op_rat b = op_rat_unpack(t, bv);
+  bool bneg = sub_b ? (!b.neg && !pl_nat_is_zero(b.mag)) : b.neg;
+  if (pl_nat_is_zero(b.mag))
+    return av;
+  if (pl_nat_is_zero(a.mag))
+    return sub_b ? op_rat_pack(t, a.brand, bneg, b.mag, b.den) : bv;
+
+  if (pl_is_nat63(a.mag) && pl_is_nat63(a.den) && pl_is_nat63(b.mag) &&
+      pl_is_nat63(b.den)) {
+    uint64_t ma = (uint64_t)a.mag, da = (uint64_t)a.den;
+    uint64_t mb = (uint64_t)b.mag, db = (uint64_t)b.den;
+    if (da == db) {
+      __uint128_t om;
+      bool on;
+      if (a.neg == bneg) {
+        om = (__uint128_t)ma + (__uint128_t)mb;
+        on = a.neg;
+      } else if (ma >= mb) {
+        om = (__uint128_t)(ma - mb);
+        on = a.neg;
+      } else {
+        om = (__uint128_t)(mb - ma);
+        on = bneg;
+      }
+      if (om == 0)
+        return op_rat_pack(t, a.brand, false, 0u, 1u);
+      if (om < (UINT64_C(1) << 63)) {
+        uint64_t om64 = (uint64_t)om;
+        if (da > 1) {
+          uint64_t g = op_u64_gcd(om64, da);
+          om64 /= g;
+          da /= g;
+        }
+        return op_rat_pack(t, a.brand, on, (pl_val)om64, (pl_val)da);
+      }
+    } else {
+      uint64_t g = op_u64_gcd(da, db);
+      uint64_t da1 = da / g, db1 = db / g;
+      __uint128_t x = (__uint128_t)ma * (__uint128_t)db1;
+      __uint128_t y = (__uint128_t)mb * (__uint128_t)da1;
+      __uint128_t od = (__uint128_t)da1 * (__uint128_t)db;
+      __uint128_t om;
+      bool on;
+      if (a.neg == bneg) {
+        om = x + y;
+        on = a.neg;
+      } else if (x >= y) {
+        om = x - y;
+        on = a.neg;
+      } else {
+        om = y - x;
+        on = bneg;
+      }
+      if (om == 0)
+        return op_rat_pack(t, a.brand, false, 0u, 1u);
+      if (om < (UINT64_C(1) << 63) && od < (UINT64_C(1) << 63)) {
+        uint64_t om64 = (uint64_t)om, od64 = (uint64_t)od;
+        uint64_t g2 = op_u64_gcd(om64, od64);
+        return op_rat_pack(t, a.brand, on, (pl_val)(om64 / g2),
+                           (pl_val)(od64 / g2));
+      }
+    }
+  }
+
+  /* Arbitrary-precision GMP fallback. */
+  mpz_t ma, da, mb, db, x, y, om, od;
+  op_mpz_from_nat(ma, a.mag);
+  op_mpz_from_nat(da, a.den);
+  op_mpz_from_nat(mb, b.mag);
+  op_mpz_from_nat(db, b.den);
+  mpz_init(x);
+  mpz_init(y);
+  mpz_init(om);
+  mpz_init(od);
+  mpz_mul(x, ma, db);
+  mpz_mul(y, mb, da);
+  mpz_mul(od, da, db);
+  bool on;
+  if (a.neg == bneg) {
+    mpz_add(om, x, y);
+    on = a.neg;
+  } else if (mpz_cmp(x, y) >= 0) {
+    mpz_sub(om, x, y);
+    on = a.neg;
+  } else {
+    mpz_sub(om, y, x);
+    on = bneg;
+  }
+  pl_val res = op_rat_pack_mpz(t, a.brand, on, om, od);
+  mpz_clear(ma);
+  mpz_clear(da);
+  mpz_clear(mb);
+  mpz_clear(db);
+  mpz_clear(x);
+  mpz_clear(y);
+  mpz_clear(om);
+  mpz_clear(od);
+  return res;
+}
+
+static pl_val op_rat_mul_vals(pl_thread* t, pl_val av, pl_val bv, bool div_b) {
+  op_rat a = op_rat_unpack(t, av);
+  op_rat b = op_rat_unpack(t, bv);
+  if (div_b && pl_nat_is_zero(b.mag))
+    pl_raise_msg(t, "invalid-scalar");
+  if (pl_nat_is_zero(a.mag) || (!div_b && pl_nat_is_zero(b.mag)))
+    return op_rat_pack(t, a.brand, false, 0u, 1u);
+  bool on = a.neg != b.neg;
+  pl_val bm = div_b ? b.den : b.mag;
+  pl_val bd = div_b ? b.mag : b.den;
+
+  if (pl_is_nat63(a.mag) && pl_is_nat63(a.den) && pl_is_nat63(bm) &&
+      pl_is_nat63(bd)) {
+    uint64_t ma = (uint64_t)a.mag, da = (uint64_t)a.den;
+    uint64_t mb = (uint64_t)bm, db = (uint64_t)bd;
+    uint64_t g1 = (da == 1 && db == 1) ? 1u : op_u64_gcd(ma, db);
+    uint64_t g2 = (da == 1 && db == 1) ? 1u : op_u64_gcd(mb, da);
+    __uint128_t om = (__uint128_t)(ma / g1) * (__uint128_t)(mb / g2);
+    __uint128_t od = (__uint128_t)(da / g2) * (__uint128_t)(db / g1);
+    if (om < (UINT64_C(1) << 63) && od < (UINT64_C(1) << 63))
+      return op_rat_pack(t, a.brand, on, (pl_val)(uint64_t)om,
+                         (pl_val)(uint64_t)od);
+  }
+
+  mpz_t ma, da, mb, db, om, od;
+  op_mpz_from_nat(ma, a.mag);
+  op_mpz_from_nat(da, a.den);
+  op_mpz_from_nat(mb, bm);
+  op_mpz_from_nat(db, bd);
+  mpz_init(om);
+  mpz_init(od);
+  mpz_mul(om, ma, mb);
+  mpz_mul(od, da, db);
+  pl_val res = op_rat_pack_mpz(t, a.brand, on, om, od);
+  mpz_clear(ma);
+  mpz_clear(da);
+  mpz_clear(mb);
+  mpz_clear(db);
+  mpz_clear(om);
+  mpz_clear(od);
+  return res;
+}
+
+static pl_val op_rat_add(pl_thread* t, size_t ab) {
+  return op_rat_add_vals(t, ARG(0), ARG(1), false);
+}
+
+static pl_val op_rat_sub(pl_thread* t, size_t ab) {
+  return op_rat_add_vals(t, ARG(0), ARG(1), true);
+}
+
+static pl_val op_rat_mul(pl_thread* t, size_t ab) {
+  return op_rat_mul_vals(t, ARG(0), ARG(1), false);
+}
+
+static pl_val op_rat_div(pl_thread* t, size_t ab) {
+  return op_rat_mul_vals(t, ARG(0), ARG(1), true);
+}
+
+static pl_val op_rat_cmp(pl_thread* t, size_t ab) {
+  op_rat a = op_rat_unpack(t, ARG(0));
+  op_rat b = op_rat_unpack(t, ARG(1));
+  if (a.neg != b.neg)
+    return a.neg ? 0u : 2u;
+  int cmp = 0;
+  if (pl_is_nat63(a.mag) && pl_is_nat63(a.den) && pl_is_nat63(b.mag) &&
+      pl_is_nat63(b.den)) {
+    uint64_t ma = (uint64_t)a.mag, da = (uint64_t)a.den;
+    uint64_t mb = (uint64_t)b.mag, db = (uint64_t)b.den;
+    if (da == db) {
+      cmp = (ma < mb) ? -1 : (ma > mb ? 1 : 0);
+    } else {
+      __uint128_t x = (__uint128_t)ma * (__uint128_t)db;
+      __uint128_t y = (__uint128_t)mb * (__uint128_t)da;
+      cmp = (x < y) ? -1 : (x > y ? 1 : 0);
+    }
+  } else {
+    mpz_t ma, da, mb, db, x, y;
+    op_mpz_from_nat(ma, a.mag);
+    op_mpz_from_nat(da, a.den);
+    op_mpz_from_nat(mb, b.mag);
+    op_mpz_from_nat(db, b.den);
+    mpz_init(x);
+    mpz_init(y);
+    mpz_mul(x, ma, db);
+    mpz_mul(y, mb, da);
+    cmp = mpz_cmp(x, y);
+    mpz_clear(ma);
+    mpz_clear(da);
+    mpz_clear(mb);
+    mpz_clear(db);
+    mpz_clear(x);
+    mpz_clear(y);
+  }
+  if (a.neg)
+    cmp = -cmp;
+  return cmp < 0 ? 0u : (cmp > 0 ? 2u : 1u);
+}
+
+static bool op_rat_is_zero_val(pl_val v) {
+  v = pl_resolve(v);
+  if (pl_tag(v) != PL_TAG_APP)
+    return false;
+  pl_cell* p = pl_ptr(v);
+  if (pl_app_n(p) != 3)
+    return false;
+  return pl_nat_is_zero(pl_resolve(pl_app_args(p)[1]));
+}
+
+static bool op_rat_is_one_val(pl_val v) {
+  v = pl_resolve(v);
+  if (pl_tag(v) != PL_TAG_APP)
+    return false;
+  pl_cell* p = pl_ptr(v);
+  if (pl_app_n(p) != 3)
+    return false;
+  pl_val* a = pl_app_args(p);
+  return pl_nat_is_zero(pl_resolve(a[0])) && pl_resolve(a[1]) == 1u &&
+         pl_resolve(a[2]) == 1u;
+}
+
+static pl_val op_mat_mul(pl_thread* t, size_t ab) {
+  pl_val m1v = pl_resolve(ARG(0));
+  pl_val m2v = pl_resolve(ARG(1));
+  if (pl_tag(m1v) != PL_TAG_APP || pl_tag(m2v) != PL_TAG_APP)
+    pl_raise_msg(t, "MatMul: expected matrix");
+  pl_cell* p1 = pl_ptr(m1v);
+  pl_cell* p2 = pl_ptr(m2v);
+  if (pl_app_n(p1) != 6 || pl_app_n(p2) != 6)
+    pl_raise_msg(t, "MatMul: expected 6-field matrix");
+  pl_val* a = pl_app_args(p1);
+  pl_val* b = pl_app_args(p2);
+
+  bool m1_trans = op_rat_is_one_val(a[0]) && op_rat_is_zero_val(a[1]) &&
+                  op_rat_is_zero_val(a[2]) && op_rat_is_one_val(a[3]);
+  bool m2_trans = op_rat_is_one_val(b[0]) && op_rat_is_zero_val(b[1]) &&
+                  op_rat_is_zero_val(b[2]) && op_rat_is_one_val(b[3]);
+  if (m1_trans && op_rat_is_zero_val(a[4]) && op_rat_is_zero_val(a[5]))
+    return m2v;
+  if (m2_trans && op_rat_is_zero_val(b[4]) && op_rat_is_zero_val(b[5]))
+    return m1v;
+
+  size_t base = t->vsp;
+  /* Root m1v, m2v, and mbrand across all sub-allocations. */
+  pl_vpush(t, m1v);
+  pl_vpush(t, m2v);
+  pl_vpush(t, pl_app_head(p1));
+
+  if (m1_trans && m2_trans) {
+    /* Pure translation composition: 2 adds, 0 multiplies. */
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[0]);
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[1]);
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[2]);
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[3]);
+    pl_val tx =
+        op_rat_add_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[4],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[4], false);
+    pl_vpush(t, tx);
+    pl_val ty =
+        op_rat_add_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[5],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[5], false);
+    pl_vpush(t, ty);
+  } else if (m2_trans && op_rat_is_zero_val(a[1]) && op_rat_is_zero_val(a[2])) {
+    /* Scale+translate * translate (the hot prepare_acc glyph path!):
+     * 2 multiplies + 2 adds instead of 12 multiplies + 6 adds. */
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[0]);
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[1]);
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[2]);
+    pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[3]);
+    pl_val sx_tx =
+        op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[0],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[4], false);
+    pl_vpush(t, sx_tx);
+    pl_val tx = op_rat_add_vals(t, t->vstack[t->vsp - 1],
+                                pl_app_args(pl_ptr(t->vstack[base]))[4], false);
+    t->vstack[t->vsp - 1] = tx;
+    pl_val sy_ty =
+        op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[3],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[5], false);
+    pl_vpush(t, sy_ty);
+    pl_val ty = op_rat_add_vals(t, t->vstack[t->vsp - 1],
+                                pl_app_args(pl_ptr(t->vstack[base]))[5], false);
+    t->vstack[t->vsp - 1] = ty;
+  } else {
+    /* General 2D affine composition: compute fields in order a, b, c, d, tx, ty
+     */
+    static const uint8_t idx_a1[4] = {0, 1, 0, 1};
+    static const uint8_t idx_b1[4] = {0, 0, 2, 2};
+    static const uint8_t idx_a2[4] = {2, 3, 2, 3};
+    static const uint8_t idx_b2[4] = {1, 1, 3, 3};
+    for (int k = 0; k < 4; k++) {
+      pl_val t1 = op_rat_mul_vals(
+          t, pl_app_args(pl_ptr(t->vstack[base]))[idx_a1[k]],
+          pl_app_args(pl_ptr(t->vstack[base + 1]))[idx_b1[k]], false);
+      pl_vpush(t, t1);
+      pl_val t2 = op_rat_mul_vals(
+          t, pl_app_args(pl_ptr(t->vstack[base]))[idx_a2[k]],
+          pl_app_args(pl_ptr(t->vstack[base + 1]))[idx_b2[k]], false);
+      pl_vpush(t, t2);
+      pl_val sum = op_rat_add_vals(t, t->vstack[t->vsp - 2],
+                                   t->vstack[t->vsp - 1], false);
+      t->vsp -= 1;
+      t->vstack[t->vsp - 1] = sum;
+    }
+    /* tx = a1*tx2 + c1*ty2 + tx1; ty = b1*tx2 + d1*ty2 + ty1 */
+    for (int k = 0; k < 2; k++) {
+      uint8_t ia = (uint8_t)k, ic = (uint8_t)(k + 2), it = (uint8_t)(k + 4);
+      pl_val t1 =
+          op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[ia],
+                          pl_app_args(pl_ptr(t->vstack[base + 1]))[4], false);
+      pl_vpush(t, t1);
+      pl_val t2 =
+          op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[ic],
+                          pl_app_args(pl_ptr(t->vstack[base + 1]))[5], false);
+      pl_vpush(t, t2);
+      pl_val s1 = op_rat_add_vals(t, t->vstack[t->vsp - 2],
+                                  t->vstack[t->vsp - 1], false);
+      t->vsp -= 1;
+      t->vstack[t->vsp - 1] = s1;
+      pl_val s2 =
+          op_rat_add_vals(t, t->vstack[t->vsp - 1],
+                          pl_app_args(pl_ptr(t->vstack[base]))[it], false);
+      t->vstack[t->vsp - 1] = s2;
+    }
+  }
+
+  pl_gc_reserve(t, PL_APP_CELLS(6));
+  pl_val out = pl_mk_app_from(t, t->vstack[base + 2], 6, &t->vstack[base + 3]);
+  t->vsp = base;
+  return out;
+}
+
 /* ── The table ─────────────────────────────────────────────────────────── */
 
 #define M2(a, b) ax_s2(a, b)
@@ -1311,7 +2084,58 @@ const pl_opdesc pl_ops[] = {
   {83, 0, name, 2, 0, 0b10, 0, 0b1, true, false, pl_op83_mesa},
 #include "../../mesa/include/ops.def"
 #undef MESA_OP
+#define NG_OP(name, coord)                                                     \
+  {83, 0, name, 2, 0, 0b10, 0, 0b1, true, coord, pl_op83_nogfx},
+#include "../../nogfx/include/ops.def"
+#undef NG_OP
+    /* Append after every established operation: nonblocking mailbox receive
+     * for UI actors which also pump native input. The response has exactly
+     * Recv's [message,caps] shape, or the empty row when no mail is queued. */
+    OP83C("TryRecv", 1, 0b1, 0, pl_op82_recv),
+    OP83_LOCAL("TryTimed", 3, 0b001, op_try_timed),
+#define BB_OP(name)                                                            \
+  {83, 0, name, 2, 0, 0b10, 0, 0b1, true, false, pl_op83_buffer},
+#include "plan/bytebuffer_ops.def"
+#undef BB_OP
+#define NG_OP(name, coord)                                                     \
+  {83, 0, name, 2, 0, 0b10, 0, 0b1, true, coord, pl_op83_nogfx},
+#include "../../nogfx/include/buffer_ops.def"
+#undef NG_OP
+    /* Native IEEE-754 binary32 ops (op 66; appended at the tail so every
+     * established pl_ops index stays untouched). */
+    OP66(ax_s6('F', '3', '2', 'A', 'd', 'd'), 2, 0b11, 0, op_f32_add),
+    OP66(ax_s6('F', '3', '2', 'S', 'u', 'b'), 2, 0b11, 0, op_f32_sub),
+    OP66(ax_s6('F', '3', '2', 'M', 'u', 'l'), 2, 0b11, 0, op_f32_mul),
+    OP66(ax_s6('F', '3', '2', 'D', 'i', 'v'), 2, 0b11, 0, op_f32_div),
+    OP66(ax_s6('F', '3', '2', 'F', 'm', 'a'), 3, 0b111, 0, op_f32_fma),
+    OP66(ax_s6('F', '3', '2', 'N', 'e', 'g'), 1, 0b1, 0, op_f32_neg),
+    OP66(ax_s6('F', '3', '2', 'A', 'b', 's'), 1, 0b1, 0, op_f32_abs),
+    OP66(ax_s6('F', '3', '2', 'M', 'i', 'n'), 2, 0b11, 0, op_f32_min),
+    OP66(ax_s6('F', '3', '2', 'M', 'a', 'x'), 2, 0b11, 0, op_f32_max),
+    OP66(ax_s7('F', '3', '2', 'S', 'q', 'r', 't'), 1, 0b1, 0, op_f32_sqrt),
+    OP66(ax_s7('F', '3', '2', 'F', 'l', 'o', 'r'), 1, 0b1, 0, op_f32_floor),
+    OP66(ax_s7('F', '3', '2', 'C', 'e', 'i', 'l'), 1, 0b1, 0, op_f32_ceil),
+    OP66(ax_s7('F', '3', '2', 'T', 'r', 'n', 'c'), 1, 0b1, 0, op_f32_trunc),
+    OP66(ax_s6('F', '3', '2', 'R', 'n', 'd'), 1, 0b1, 0, op_f32_round),
+    OP66(ax_s5('F', '3', '2', 'E', 'q'), 2, 0b11, 0, op_f32_eq),
+    OP66(ax_s5('F', '3', '2', 'L', 't'), 2, 0b11, 0, op_f32_lt),
+    OP66(ax_s5('F', '3', '2', 'L', 'e'), 2, 0b11, 0, op_f32_le),
+    OP66(ax_s6('F', '3', '2', 'C', 'm', 'p'), 2, 0b11, 0, op_f32_cmp),
+    OP66(ax_s6('F', '3', '2', 'N', 'a', 't'), 1, 0b1, 0, op_f32_nat),
+    OP66(ax_s7('F', '3', '2', 'N', 'e', 'g', 'N'), 1, 0b1, 0, op_f32_negn),
+    OP66(ax_s6('F', '3', '2', 'R', 'a', 't'), 3, 0b111, 0, op_f32_rat),
+    OP66(ax_s6('F', '3', '2', 'T', 'o', 'N'), 1, 0b1, 0, op_f32_ton),
+    /* Exact rational & 2D affine geometry primops (appended at tail). */
+    OP66(ax_s3('G', 'c', 'd'), 2, 0b11, 0, op_gcd),
+    OP66(ax_s6('R', 'a', 't', 'A', 'd', 'd'), 2, 0b11, 0b11, op_rat_add),
+    OP66(ax_s6('R', 'a', 't', 'S', 'u', 'b'), 2, 0b11, 0b11, op_rat_sub),
+    OP66(ax_s6('R', 'a', 't', 'M', 'u', 'l'), 2, 0b11, 0b11, op_rat_mul),
+    OP66(ax_s6('R', 'a', 't', 'D', 'i', 'v'), 2, 0b11, 0b11, op_rat_div),
+    OP66(ax_s6('R', 'a', 't', 'C', 'm', 'p'), 2, 0b11, 0b11, op_rat_cmp),
+    OP66(ax_s6('M', 'a', 't', 'M', 'u', 'l'), 2, 0b11, 0b11, op_mat_mul),
 };
+
+#define PL_F32_OP_COUNT 29u
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
 
@@ -1452,13 +2276,6 @@ static bool nat_name_eq(pl_val v, const char* s) {
   return true;
 }
 
-enum {
-  PL_MESA_OP_COUNT = 0
-#define MESA_OP(name) +1
-#include "../../mesa/include/ops.def"
-#undef MESA_OP
-};
-
 int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
   pl_opbucket b = pl_op_lookup_bucket(opset, argc);
   for (size_t j = 0; j < b.n; j++) {
@@ -1470,9 +2287,19 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
                           : (pl_is_nat63(name) && d->name == name))
       return (int)i;
   }
-  if (opset == 83 && argc == 2) {
-    for (size_t i = pl_nops - PL_MESA_OP_COUNT; i < pl_nops; i++)
-      if (nat_name_eq(name, pl_ops[i].name_c))
+  /* Appended families start at the stable end of the original core table.
+   * Match opset and arity as well as name; appending must not move prior ops.
+   */
+  if (opset == 66 && pl_is_nat63(name)) {
+    for (size_t i = pl_nops - PL_F32_OP_COUNT; i < pl_nops; i++)
+      if (pl_ops[i].opset == 66 && pl_ops[i].argc == argc &&
+          pl_ops[i].name == name)
+        return (int)i;
+  }
+  if (opset == 83) {
+    for (size_t i = 159; i < pl_nops; i++)
+      if (pl_ops[i].opset == 83 && pl_ops[i].argc == argc &&
+          pl_ops[i].name_c != NULL && nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;
   }
   return -1;

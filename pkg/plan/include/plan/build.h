@@ -118,8 +118,11 @@ static inline ax_always_inline uint64_t pl_arity(pl_val v) {
       return pl_law_arity(pl_ptr(body));
     return 1; /* pinned nat: 1; pinned app/pin: 1, error at exec */
   }
-  case PL_TAG_APP:
-    return pl_app_need(pl_ptr(v));
+  case PL_TAG_APP: {
+    pl_cell* p = pl_ptr(v);
+    pl_check(p != NULL, "null app pointer");
+    return pl_app_need(p);
+  }
   default:
     pl_invariant_failed(__FILE__, __LINE__, __func__,
                         "pl_arity on a non-WHNF value");

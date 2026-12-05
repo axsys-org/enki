@@ -1,0 +1,8 @@
+(#bind std (#module std))
+(#import std)
+;; Cooperative wall-clock containment; result follows Try's (0 value)/(1 fault).
+;; Effects must still be excluded by the caller's environment. No rollback of IO.
+(define primitive (#pin 83))
+(define (run milliseconds function argument)
+  (primitive ("TryTimed" milliseconds function argument)))
+(#export run)

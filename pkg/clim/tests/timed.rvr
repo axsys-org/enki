@@ -1,0 +1,18 @@
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind budget (#module clim-budget))
+(define (forever x) (forever (Inc x)))
+assert(Equal (0 42) (budget:run 1000 (lambda (x) (Inc x)) 41))
+assert(Equal (1 "ordinary") (budget:run 1000 (lambda (x) (error "ordinary")) 0))
+assert(Equal (1 "timeout") (budget:run 0 (lambda (x) (error "must-not-run")) 0))
+assert(Equal (1 "timeout") (budget:run 5 forever 0))
+;; An ordinary Try cannot swallow the enclosing timeout.
+assert(Equal (1 "timeout") (budget:run 5 (lambda (x) (Try forever x)) 0))
+;; The earliest enclosing deadline wins, even if the inner budget is longer.
+assert(Equal (1 "timeout") (budget:run 5 (lambda (x) (budget:run 1000 forever x)) 0))
+assert(Equal (0 (1 "timeout")) (budget:run 1000 (lambda (x) (budget:run 5 forever x)) 0))
+;; A timed failure's blackholes and timer state must not poison later work.
+assert(Equal (0 17) (budget:run 1000 (lambda (x) x) 17))
+(Print "CLIM timed passed")

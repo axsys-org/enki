@@ -1,0 +1,159 @@
+{
+  "status": "candidate; human review pending",
+  "font_sha256": "8bd787bf3048548345b304d61421c6c0de92b0f0108906845b0ac3f7ba6a3bf3",
+  "time_seconds": 0,
+  "renderer": "Metal / linear RGBA8 converted to sRGB",
+  "machine": "Apple M5 Pro, macOS 26.3",
+  "captures": {
+    "crop-button-states.png": {
+      "width": 1320,
+      "height": 90,
+      "sha256": "c175798d3248b9788c8e48c97705bcf977a9e3af34befbfa01d7bf8f2bf80fef"
+    },
+    "crop-field-selection.png": {
+      "width": 500,
+      "height": 35,
+      "sha256": "173cbe398d424c24c04b1eb6e1b1f8c4df0f00e921d6151bc205facb90887bef"
+    },
+    "crop-fields.png": {
+      "width": 800,
+      "height": 350,
+      "sha256": "55de5d0fb6cbcb168d4ac80e453df3911bcd87c5c7c8e95b9b985aa5f281587b"
+    },
+    "crop-focus-borders.png": {
+      "width": 220,
+      "height": 90,
+      "sha256": "7ec655185190fec2f66fcb644f208772cffd871f3e80572c671c2093a9a690e4"
+    },
+    "crop-scrollbar.png": {
+      "width": 25,
+      "height": 385,
+      "sha256": "750c0061032477db3ae60a92511cf39beece152d6116d169e58c665fabb00e89"
+    },
+    "crop-table-header.png": {
+      "width": 1045,
+      "height": 65,
+      "sha256": "5ab929c387ac4fe0a2dbab86fc627ae7425e7fcebf47f5380338ab90dc8c6871"
+    },
+    "crop-title-tab.png": {
+      "width": 720,
+      "height": 64,
+      "sha256": "aaf8346d971892e1bb12f3e99655c4ff1eaeaaf07e49bbf6d09677a78bbd7e60"
+    },
+    "ui-Collections.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "71758bdb734e7344586197737e38d975fea82af2fc4cf7759ab987006a410942"
+    },
+    "ui-Paint.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "b3d3f3c18bddf376bd52d9fd8a87a48824273a738b217c648fe225b546e51c25"
+    },
+    "ui-Windows.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "843dfafd454917916be938971118ab5561f11c1c3dfb74ea1cfe81be749bdc60"
+    },
+    "ui-authored.png": {
+      "width": 256,
+      "height": 128,
+      "sha256": "ed5afe045e7815188d187762b0b8b59f647f6f570caed933939061081a2f76de"
+    },
+    "ui-bevel-1.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "1adfa03dd2b13ee0a5d3a0cd515f394aa20f40265bedfa0f88d9087108ed867d"
+    },
+    "ui-bevel-2.png": {
+      "width": 2560,
+      "height": 1600,
+      "sha256": "29502868b57bbf2f0182f6bda3c1c0c9768c85c4e405c406f4b4437a06e3f652"
+    },
+    "ui-fractional.png": {
+      "width": 1920,
+      "height": 1200,
+      "sha256": "6df157b617bef06d25fe865afc45df394fc07ea492444b0ad6d162f689a07f80"
+    },
+    "ui-narrow-1024.png": {
+      "width": 1024,
+      "height": 640,
+      "sha256": "f12f3cbf05125925ad30172cfe0833ffbeaa2f575ce2ba509a385bc8a5ac7d0b"
+    },
+    "ui-narrow-800.png": {
+      "width": 800,
+      "height": 600,
+      "sha256": "e930b8b49bcc27f295a4b1df0680e74a8812d13da26ed86263806370be14f56a"
+    },
+    "ui-popup.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "0fdfe6fd5a1acc5478a1c33cddb9e3b61d02ead0009094b4d2e537d988e46b22"
+    },
+    "ui-selection.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "2cf361a3e5dfddacb3bea07964129e3bb00100913182fe30b05a798065d5385e"
+    },
+    "ui-shader-after.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "c5b01a01d8bc79d5857dbf6efb9a4dc71ceacbb537fa5c164745bc072bd30111"
+    },
+    "ui-shader-before.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "8ce9055eea225da10105b8596975579ae8b44fb78b3b47ee995fb3428e37fa5a"
+    },
+    "ui-shader-failed.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "52203cb463ed16e95b57ab8f0e35b942b06997d4a60fe56bce468a6adb016f5a"
+    },
+    "ui-shader-recovery.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "03ce5927defa41f2fb7831712c9a568e6e01475169e199af14220fb6fa119daa"
+    },
+    "ui-wireframe-1.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "7371f422e315fffe8272c1293098c6f5d64132f7b8f6b2a496a24cbee188a6cd"
+    },
+    "ui-wireframe-2.png": {
+      "width": 2560,
+      "height": 1600,
+      "sha256": "096a4b800f1e145a2931b9f66756697ae2f598e3b32b1587157232c275a46e3c"
+    },
+    "ui-workshop-1.png": {
+      "width": 1280,
+      "height": 800,
+      "sha256": "1843ccef75b7cacb63a7ad1876557664beb7cab8b6ba2abab355a700cfc8bbc1"
+    },
+    "ui-workshop-2.png": {
+      "width": 2560,
+      "height": 1600,
+      "sha256": "a18fcc91b0256c3e8df9787cdcf5ea65710efa7845600dda2de7c2243958ed59"
+    },
+    "workbench-before.png": {
+      "width": 1400,
+      "height": 1000,
+      "sha256": "061884059ebd63f280c2ce9d7f348072062fe8bde3853f966c82a4e1c8190328"
+    },
+    "workbench-bevel.png": {
+      "width": 1400,
+      "height": 1000,
+      "sha256": "edda72ccc8f59dc0b5edca4af195a5204d9e7af4b592a50f45b20dfff3d2b3d0"
+    },
+    "workbench-wireframe.png": {
+      "width": 1400,
+      "height": 1000,
+      "sha256": "8e9e572068303ffa7ec428b879edb666a9e78c10fb6d9d8a5381771c2ff02120"
+    },
+    "workbench-workshop.png": {
+      "width": 1400,
+      "height": 1000,
+      "sha256": "a65cf886eb9f2169bec8ad54320fcaee1705209d12000e763ae149d7602719cb"
+    }
+  }
+}

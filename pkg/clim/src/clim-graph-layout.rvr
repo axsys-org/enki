@@ -1,0 +1,35 @@
+;; A generic grid layout. Node/edge contents remain ordinary presentation
+;; requests; this module never knows their types, commands or application frame.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind g (#module clim-geometry))
+(#bind m (#module clim-medium))
+(define (point options i)
+  [(g:integer (Add 12 (Mul (_1 options) (Mod i (max 1 (_0 options))))))
+   (g:integer (Add 42 (Mul (_2 options) (Div i (max 1 (_0 options))))))])
+(define (place request xy)
+  (snoc [g:one g:zero g:zero g:one (_0 xy) (_1 xy)] request))
+;; edges=[presentationRequest fromNodeIndex toNodeIndex].
+(define (layout-with options title nodes edges)
+  (define valid (filter (lambda (edge)
+    (And (Lt (_1 edge) (Sz nodes)) (Lt (_2 edge) (Sz nodes)))) edges))
+  (define color [(g:scalar 0 2 5) (g:scalar 0 3 5) (g:scalar 0 4 5) g:one])
+  (define drawing (m:group (map (lambda (edge)
+    (define a (point options (_1 edge)))
+    (define b (point options (_2 edge)))
+    (m:stroke (If (Eq (_1 edge) (_2 edge))
+      [("Move" a) ("Cubic" [(g:sub (_0 a) (g:integer 38)) (g:sub (_1 a) (g:integer 32))]
+        [(g:add (_0 a) (g:integer 38)) (g:sub (_1 a) (g:integer 32))] a)]
+      [("Move" a) ("Line" b)]) color
+      (m:pen g:one "Miter" "Butt" (g:integer 4)))) valid)))
+  [title
+   (Weld (map (lambda (edge)
+     (define a (point options (_1 edge)))
+     (define b (point options (_2 edge)))
+     (place (_0 edge) [(g:div (g:add (_0 a) (_0 b)) (g:integer 2))
+                      (g:add (g:integer 24) (g:div (g:add (_1 a) (_1 b)) (g:integer 2)))])) valid)
+     (gen (Sz nodes) (lambda (i) (place (Ix i nodes) (point options i))))) drawing])
+(define (layout title nodes edges) (layout-with [3 140 88] title nodes edges))
+(#export layout layout-with)

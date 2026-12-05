@@ -1,3 +1,4 @@
+#include "plan/bytebuffer.h"
 #include "plan/heap.h"
 
 #include <inttypes.h>
@@ -10,6 +11,7 @@
 #include "axsys/assume.h"
 #include "axsys/perf.h"
 #include "internal.h"
+#include "plan/nogfx.h"
 #include "plan/store.h"
 
 #ifdef PL_CACHE_STATS
@@ -28,18 +30,31 @@ static const char* const pl_cache_kind_names[PL_CACHE_KIND_CAP] = {
 };
 
 static const char* const pl_cache_frame_names[PL_CACHE_FRAME_CAP] = {
-    [PL_F_UPDATE] = "UPDATE",   [PL_F_APPLY] = "APPLY",
-    [PL_F_SEQ] = "SEQ",         [PL_F_KAL] = "KAL",
-    [PL_F_KAPP] = "KAPP",       [PL_F_OPENT] = "OPENT",
-    [PL_F_OPARG] = "OPARG",     [PL_F_OPDEEP] = "OPDEEP",
-    [PL_F_NF] = "NF",           [PL_F_NFOBJ] = "NFOBJ",
-    [PL_F_EXEC] = "EXEC",       [PL_F_EXECV] = "EXECV",
-    [PL_F_HOST] = "HOST",       [PL_F_STRICT] = "STRICT",
-    [PL_F_OPHOST] = "OPHOST",   [PL_F_CAPS] = "CAPS",
-    [PL_F_CAPITEM] = "CAPITEM", [PL_F_UPD] = "UPD",
-    [PL_F_TRY] = "TRY",         [PL_F_JUDGE] = "JUDGE",
-    [PL_F_NIL] = "NIL",         [PL_F_PROF] = "PROF",
-    [PL_F_APPLYN] = "APPLYN",   [PL_F_MEMO] = "MEMO",
+    [PL_F_UPDATE] = "UPDATE",
+    [PL_F_APPLY] = "APPLY",
+    [PL_F_SEQ] = "SEQ",
+    [PL_F_KAL] = "KAL",
+    [PL_F_KAPP] = "KAPP",
+    [PL_F_OPENT] = "OPENT",
+    [PL_F_OPARG] = "OPARG",
+    [PL_F_OPDEEP] = "OPDEEP",
+    [PL_F_NF] = "NF",
+    [PL_F_NFOBJ] = "NFOBJ",
+    [PL_F_EXEC] = "EXEC",
+    [PL_F_EXECV] = "EXECV",
+    [PL_F_HOST] = "HOST",
+    [PL_F_STRICT] = "STRICT",
+    [PL_F_OPHOST] = "OPHOST",
+    [PL_F_CAPS] = "CAPS",
+    [PL_F_CAPITEM] = "CAPITEM",
+    [PL_F_UPD] = "UPD",
+    [PL_F_TRY] = "TRY",
+    [PL_F_JUDGE] = "JUDGE",
+    [PL_F_TRY_TIMED] = "TRY_TIMED",
+    [PL_F_NIL] = "NIL",
+    [PL_F_PROF] = "PROF",
+    [PL_F_APPLYN] = "APPLYN",
+    [PL_F_MEMO] = "MEMO",
 };
 
 static const char* const pl_cache_move_names[PL_CACHE_MOVE_COUNT] = {
@@ -574,7 +589,7 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
   h->free = gc.target_free;
 }
 
-static void pl_gc_collect(pl_thread* t, pl_heap* h) {
+static void pl_gc_scavenge(pl_thread* t, pl_heap* h) {
   pl_space_reuse(h->to, h->cells);
   pl_collect_into(t, h, h->to);
   pl_cell* old_from = h->from;
@@ -585,11 +600,24 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h) {
   pl_space_discard(h->to, h->cells);
 }
 
+/* Keep at least one live-set worth of allocation space after growth/trim.
+ * Checked arithmetic also bounds the byte size passed to mmap. */
+static size_t pl_gc_target_cells(size_t live, size_t need, size_t minimum) {
+  const size_t max_cells = SIZE_MAX / sizeof(pl_cell);
+  ax_assume(need <= max_cells - 4096 && live <= (max_cells - need - 4096) / 2,
+            "heap target size overflow");
+  size_t target = 2 * live + need + 4096;
+  size_t want = minimum;
+  while (want < target) {
+    ax_assume(want <= max_cells / 2, "heap capacity overflow");
+    want *= 2;
+  }
+  return want;
+}
+
 static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
   size_t old_cells = h->cells;
-  size_t want = h->cells;
-  while (want < h->live_cells + need_cells + (h->live_cells / 2) + 4096)
-    want *= 2;
+  size_t want = pl_gc_target_cells(h->live_cells, need_cells, h->cells);
   pl_cell* nfrom = pl_space_alloc(want);
   pl_cell* nto = pl_space_alloc(want);
   /* live data currently sits in h->from; evacuate it into nfrom */
@@ -604,6 +632,16 @@ static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
   pl_space_free(old_to, old_cells);
 }
 
+static void pl_gc_collect(pl_thread* t, pl_heap* h, size_t need_cells) {
+  pl_gc_scavenge(t, h);
+  /* Copying a large live set for less than one live-set of new allocation
+   * causes long, frequent pauses. Grow at ceil(cells/2), with slack so the
+   * next collection cannot immediately grow again for the same survivors. */
+  if (h->live_cells >= h->cells - h->cells / 2 ||
+      need_cells > (size_t)(h->limit - h->free))
+    pl_gc_grow(t, h, need_cells);
+}
+
 void pl_invariant_failed(const char* file, int line, const char* func,
                          const char* what) {
   fprintf(stderr, "%s:%d: %s: Assertion failed: %s\n", file, line, func, what);
@@ -613,14 +651,11 @@ void pl_invariant_failed(const char* file, int line, const char* func,
 
 void pl_gc_reserve_slow(pl_thread* t, size_t cells) {
   pl_heap* h = t->heap;
-#ifdef PL_GC_STRESS
-  pl_gc_collect(t, h);
-#endif
+#ifndef PL_GC_STRESS
   if (ax_likely(h->free + cells <= h->limit))
     return;
-  pl_gc_collect(t, h);
-  if (h->free + cells > h->limit)
-    pl_gc_grow(t, h, cells);
+#endif
+  pl_gc_collect(t, h, cells);
   ax_assume(h->free + cells <= h->limit, "heap exhausted after grow");
 }
 
@@ -643,20 +678,18 @@ bool pl_gc_collect_if_pressure(pl_thread* t, size_t allocation_floor_cells) {
                          : allocation_floor_cells;
   if (allocated_cells == 0 || allocated_cells < threshold)
     return false;
-  pl_gc_collect(t, h);
+  pl_gc_collect(t, h, 0);
   return true;
 }
 
 void pl_gc_collect_now(pl_thread* t) {
-  pl_gc_collect(t, t->heap);
+  pl_gc_collect(t, t->heap, 0);
 }
 
 void pl_gc_trim(pl_thread* t) {
   pl_heap* h = t->heap;
-  pl_gc_collect(t, h);
-  size_t want = 4096;
-  while (want < h->live_cells + 4096)
-    want *= 2;
+  pl_gc_collect(t, h, 0);
+  size_t want = pl_gc_target_cells(h->live_cells, 0, 4096);
   if (want >= h->cells)
     return;
   size_t old_cells = h->cells;
@@ -729,6 +762,8 @@ pl_thread* pl_thread_new(pl_heap* h) {
 void pl_thread_free(pl_thread* t) {
   if (t == NULL)
     return;
+  pl_nogfx_shutdown(t);
+  pl_buffer_shutdown(t);
   pl_profile_thread_free(t);
 #ifdef PL_CACHE_STATS
   pl_cache_stats_merge(&t->cache_stats);

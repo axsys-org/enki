@@ -1,0 +1,18 @@
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind g (#module clim-geometry))
+(#bind n (#module clim-native))
+(#bind app (#module clim-listener-app))
+;; Existing REPL evaluation is used for startup output. Replay selection and
+;; scrolling; native text edits must originate in the host mirror, not replay.
+(define trace
+  [["Pointer" 1 1 1 0 [1 "Down" [(g:integer 20) (g:integer 60)] 1 [] []]]
+   ["Pointer" 2 1 1 0 [1 "Up" [(g:integer 20) (g:integer 60)] 0 [] []]]
+   ["Scroll" 3 1 0 0 [[g:zero g:zero] [g:zero (g:negative 20)] 1 5 0]]])
+(define result (app:run 4 trace))
+assert(Equal [0 0 0] (_1 result))
+assert(Equal 2 (Sz (_0 (_0 (_0 result)))))
+assert(Equal ("Value" 42) (_2 (Ix 1 (_0 (_0 (_0 result))))))
+(Print "CLIM listener-app passed")

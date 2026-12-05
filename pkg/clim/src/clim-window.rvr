@@ -1,0 +1,86 @@
+;; Transient native surface adapter. Never persist the returned session row.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind g (#module clim-geometry))
+(#bind n (#module clim-native))
+(#bind r (#module clim-render))
+(#bind b (#module bytebuffer))
+(#bind profile (#module clim-profile))
+(define (open title width height shader)
+  (define window (n:resource "InputOpenWindow" [] [(n:bar title) width height 8224]))
+  (define host (n:resource "InputSdlCreate" [] [1]))
+  (define surface (n:value "InputSdlAttach" [host window] []))
+  ;; Attach before returning even when a caller only uses the rendering device
+  ;; and host. A lazy surface ID otherwise leaves native input unregistered.
+  (Seq surface 0)
+  (define defaults (n:value "GfxDefaultDeviceDesc" [] []))
+  ;; Offscreen data are linear; sRGB attachment conversion occurs only here.
+  (define desc (Up 2 3 (Up 1 [1 0] defaults)))
+  (define device (n:resource "GfxCreateDevice" [window] [[1 desc]]))
+  (define pso (r:pipeline-format device shader 3))
+  (define pool (n:resource "GfxCreateCommandPool" [device] [0]))
+  (define timeline (n:resource "GfxCreateTimelineSemaphore" [device] [0]))
+  (define layer-pso (r:pipeline device shader))
+  (define buffer (b:create 0))
+  [window host surface device pso pool timeline layer-pso buffer])
+(define (close session)
+  (If (And (Gt (Sz session) 10) (Ix 10 session)) (begin
+    (n:unit "GfxDestroyPso" [(Ix 11 session)] [])
+    (n:unit "GfxDestroyPso" [(Ix 12 session)] [])) 0)
+  (b:close (Ix 8 session))
+  (n:unit "GfxWaitIdle" [(_3 session)] [])
+  (n:unit "GfxDestroyCommandPool" [(_5 session)] [])
+  (n:unit "GfxDestroyTimelineSemaphore" [(_6 session)] [])
+  (n:unit "GfxDestroyPso" [(_4 session)] [])
+  (n:unit "GfxDestroyPso" [(_7 session)] [])
+  (n:unit "GfxDestroyDevice" [(_3 session)] [])
+  (n:unit "InputSdlDetach" [(_1 session)] [(_2 session)])
+  (n:unit "InputSdlDestroy" [(_1 session)] [])
+  (n:unit "InputCloseWindow" [(_0 session)] []))
+(define (events session timeout-ms)
+  (n:value "InputWait" [(_1 session)] [timeout-ms])
+  (define batch (n:value "InputPoll" [(_1 session)] []))
+  (n:unit "InputConsume" [(_1 session)] [(_0 batch) (Sz (_1 batch))])
+  (_1 batch))
+(define (pixel-matrix width height extent)
+  [(g:div (g:integer (_0 extent)) (g:integer width)) g:zero g:zero
+   (g:div (g:integer (_1 extent)) (g:integer height)) g:zero g:zero])
+(define (present-cached session serial context width height drawing cache)
+  (If (Or (Nil width) (Nil height)) [0 cache]
+    (begin
+      (n:unit "GfxResetCommandPool" [(_5 session)] [])
+      (define commands (n:resource "GfxBeginCommands" [(_5 session)] []))
+      (define acquired (n:call "GfxAcquire" [commands] []))
+      (define data (_1 acquired))
+      (Ifz (_0 (_1 data)) [0 cache]
+        (begin
+          (define view (_0 (_2 acquired)))
+          (define extent (_0 data))
+          ;; Acquire supplies physical pixels, while the scene and hit testing
+          ;; use logical points. Recompute even after a display-scale change.
+          (define frame-time (If (Eq (Hd drawing) "FramePaint") (_0 drawing) g:zero))
+          (define frame-drawing (If (Eq (Hd drawing) "FramePaint") (_1 drawing) drawing))
+          (define preview (Eq (Hd frame-drawing) "PaintPreview"))
+          (define prior (If (And (Sz cache) (Eq (Hd cache) "PaintPreview")) (_0 cache) cache))
+          (define base-cache (r:record-cached-buffer-at (_3 session) commands (_4 session) (_7 session) context view
+            (_0 extent) (_1 extent) (pixel-matrix width height extent) (If preview (_0 frame-drawing) frame-drawing) prior 1 (Ix 8 session) frame-time))
+          (define next-cache (If (And preview (And (Gt (Sz session) 10) (Ix 10 session)))
+            (let ((overlay (r:record-cached-buffer-at (_3 session) commands (Ix 11 session) (Ix 12 session) context view
+              (_0 extent) (_1 extent) (pixel-matrix width height extent) (_1 frame-drawing)
+              (If (Eq (Hd cache) "PaintPreview") (_1 cache) []) 2 (Ix 8 session) frame-time)))
+              ("PaintPreview" base-cache overlay)) base-cache))
+          (DeepSeq next-cache 0)
+          (n:unit "GfxEndCommands" [commands] [])
+          (define submit-start (profile:now 0))
+          (Seq submit-start 0)
+          (n:unit "GfxSubmitAndPresent" [(_3 session) commands (_6 session)]
+            [[1 [[1 1]] [] [1 [1 2] serial]]])
+          ;; This fence protects command-pool reuse; no pixel readback follows.
+          (n:unit "GfxWaitTimeline" [(_6 session)] [serial])
+          (profile:finish "gpu.submit-wait" submit-start)
+          [1 next-cache])))))
+(define (present session serial context width height drawing)
+  (_0 (present-cached session serial context width height drawing [])))
+(#export open close events present present-cached pixel-matrix)

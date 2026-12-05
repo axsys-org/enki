@@ -72,6 +72,7 @@ typedef enum {
   PL_F_OPHOST,     /* host arguments, including capability rows */
   PL_F_CAPS,       /* force the capability row spine */
   PL_F_CAPITEM,    /* a: copied row, k: host-evaluated element */
+  PL_F_TRY_TIMED,  /* a: monotonic deadline (us), b: previous timed fsp */
   PL_F_KIND_COUNT, /* sentinel: sizes pl_run's RETURN dispatch table    */
 } pl_frame_kind;
 
@@ -210,6 +211,8 @@ struct pl_thread {
    * stack, and these slots.  All pl_val fields here are root slots.
    */
   uint64_t fuel;         /* reductions remaining this quantum */
+  size_t timed_top;      /* 1-based frame index; no timed evaluation when 0 */
+  size_t timed_expired;  /* target barrier; bypass inner exception handlers */
   uint32_t centry_depth; /* >0: native frames below us — suspension deferred */
   bool suspendable;      /* true only while pl_thread_run drives this thread */
   bool pending_yield;    /* fuel hit 0 inside a C-entry region */
@@ -237,6 +240,8 @@ struct pl_thread {
 
   /* The reference vMode: op 82 (rplan I/O) is callable only in RPLAN
    * mode (REPL / snapshot execution), never while assembling modules. */
+  uint64_t nogfx_session;  /* unique native-resource scope, allocated lazily */
+  void* buffer_session;    /* independent CPU buffer scope, allocated lazily */
   bool rplan_no_resources; /* record/replay cannot encode native handles */
   bool rplan_f;
 
@@ -443,6 +448,8 @@ static inline ax_always_inline pl_cell* pl_bump(pl_thread* t, size_t cells) {
 size_t pl_gc_headroom(pl_thread* t);
 /* Cells of live data after the last collection (diagnostics). */
 size_t pl_gc_live_cells(pl_heap* h);
+/* Collections grow at 50% survival. Growth/trim reserve at least another
+ * live-set worth of space plus the pending allocation and a small reserve. */
 /*
  * Collect at a safe host boundary only after enough allocation has happened
  * to amortize copying the current live set.  The allocation floor prevents

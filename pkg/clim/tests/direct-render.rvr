@@ -1,0 +1,160 @@
+;; Capture only at the test boundary; the live record path never reads pixels.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind g (#module clim-geometry))
+(#bind m (#module clim-medium))
+(#bind n (#module clim-native))
+(#bind r (#module clim-render))
+(#bind w (#module clim-window))
+(#bind gallery (#module clim-playground))
+(define (main unused)
+  (define context (n:resource "FontCreate" [] []))
+  (define sans-face (n:resource "FontOpenFace" [context] [(ReadFile "font.ttf") 0]))
+  (define serif-face (n:resource "FontOpenFace" [context] [(ReadFile "serif.ttf") 0]))
+  (define sans (n:resource "FontOpenFont" [sans-face] [[0]]))
+  (define serif (n:resource "FontOpenFont" [serif-face] [[0]]))
+  (define scene (gallery:scene sans serif))
+  (DeepSeq scene 0)
+  (n:unit "FontCloseFont" [sans] [])
+  (n:unit "FontCloseFont" [serif] [])
+  (n:unit "FontCloseFace" [sans-face] [])
+  (n:unit "FontCloseFace" [serif-face] [])
+  (define device (n:resource "GfxCreateDevice" [] [[0]]))
+  (define shader (ReadFile "medium.metallib"))
+  (define linear (r:pipeline device shader))
+  (define srgb (r:pipeline-format device shader 3))
+  (define (capture-cached width height logical-width logical-height format drawing cache)
+    (define desc [1 1 [width height 1] 1 1 format 0 20])
+    (define need (n:value "GfxGetTextureSizeAlign" [device] [desc]))
+    (define heap (n:resource "GfxCreateTextureHeap" [device] [(_0 need)]))
+    (define texture (n:resource "GfxCreateTexture" [device heap] [desc 0]))
+    (define view (n:resource "GfxCreateRenderView" [texture] [[0]]))
+    (define bytes (Mul 4 (Mul width height)))
+    (define read-heap (n:resource "GfxCreateGpuHeap" [device] [bytes 2]))
+    (define cpu (n:resource "GfxGpuHeapCpuRange" [read-heap] []))
+    (define gpu (n:resource "GfxGpuHeapRange" [read-heap] []))
+    (define pool (n:resource "GfxCreateCommandPool" [device] [0]))
+    (define timeline (n:resource "GfxCreateTimelineSemaphore" [device] [0]))
+    (define commands (n:resource "GfxBeginCommands" [pool] []))
+    (n:unit "GfxInitializeTexture" [commands texture] [])
+    (define next-cache (r:record-cached device commands (If (Eq format 3) srgb linear) linear context view
+      width height (w:pixel-matrix logical-width logical-height [width height]) drawing cache))
+    (DeepSeq next-cache 0)
+    (n:unit "GfxBarrier" [commands] [128 32 512 1])
+    (n:unit "GfxCopyTextureToMemory" [commands texture gpu] [[0]])
+    (n:unit "GfxBarrier" [commands] [512 2 1024 1024])
+    (n:unit "GfxEndCommands" [commands] [])
+    (n:unit "GfxSubmit" [device commands timeline] [[1 [[1 1]] [] [1 [1 2] 1]] 0])
+    (n:unit "GfxWaitTimeline" [timeline] [1])
+    (define pixels (n:value "GfxReadback" [cpu] [0 bytes]))
+    (Seq pixels 0)
+    (n:unit "GfxDestroyCommandPool" [pool] [])
+    (n:unit "GfxDestroyTimelineSemaphore" [timeline] [])
+    (n:unit "GfxRelease" [cpu] [])
+    (n:unit "GfxRelease" [gpu] [])
+    (n:unit "GfxDestroyGpuHeap" [read-heap] [])
+    (n:unit "GfxDestroyRenderView" [view] [])
+    (n:unit "GfxDestroyTexture" [texture] [])
+    (n:unit "GfxDestroyTextureHeap" [heap] [])
+    [pixels next-cache])
+  (define (capture width height logical-width logical-height format drawing)
+    (_0 (capture-cached width height logical-width logical-height format drawing [])))
+  ;; Glyphs, paths, affine clips, strokes, and overlapping opacity children
+  ;; must match the reference at native 1x, fractional, and Retina resolutions.
+  (foldl (lambda (unused extent)
+    (define width (_0 extent))
+    (define height (_1 extent))
+    (define actual (capture width height 384 240 9 scene))
+    assert(Equal actual (r:render device linear context width height
+      (g:div (g:integer width) (g:integer 384)) scene))) 0 [[384 240] [576 360] [768 480]])
+  (define retina (capture 768 480 384 240 9 scene))
+  assert(WriteFile "direct-retina.rgba" retina)
+  (define low (r:render device linear context 384 240 g:one scene))
+  (define upscaled (m:image ("RGBA8" 384 240 low)
+    [g:zero g:zero (g:integer 384) (g:integer 240)] "Linear"))
+  assert(Ne retina (r:render device linear context 768 480 (g:integer 2) upscaled))
+  ;; Compare culling to an uncullable primitive reference: apply the clip only
+  ;; after glyph preparation, leaving the GPU to discard invisible samples.
+  (define label (Ix 1 (_0 scene)))
+  (foldl (lambda (unused matrix)
+    (define transformed (m:transform matrix label))
+    (define primitives (r:prepare context (lambda (x) (error "unexpected-layer")) g:identity [] transformed))
+    (foldl (lambda (unused rect)
+      (define expected (r:frame device linear 384 240
+        (map (lambda (primitive) (Up 5 [[g:identity rect]] primitive)) primitives)))
+      assert(Equal expected (r:render device linear context 384 240 g:one (m:clip rect transformed))))
+      0 [[g:zero g:zero (g:integer 64) (g:integer 28)]
+         [g:zero (g:integer 40) (g:integer 100) (g:integer 60)]
+         [(g:scalar 0 49 4) (g:integer 8) (g:integer 200) (g:scalar 0 95 4)]]))
+    0 [g:identity [(g:negative 1) g:zero g:zero g:one (g:integer 384) g:zero]
+       [g:one (g:scalar 0 1 5) (g:scalar 1 1 5) g:one g:zero g:zero]])
+  ;; Nested isolation is not equivalent to multiplying each child's alpha.
+  (define solid (gallery:rectangle 0 0 32 32 [g:one g:one g:one g:one]))
+  (define nested (m:opacity (g:scalar 0 1 2)
+    (m:group [solid (m:opacity (g:scalar 0 1 2) (m:group [solid solid]))])))
+  assert(Equal (capture 64 64 32 32 9 nested)
+    (r:render device linear context 64 64 (g:integer 2) nested))
+  ;; Replay cached blocks across identical frames, transforms, clips, changed
+  ;; paint, GPU-only opacity, and drawable-size changes against fresh output.
+  (foldl (lambda (cache entry)
+    (define width (_0 entry))
+    (define height (_1 entry))
+    (define drawing (_2 entry))
+    (define result (capture-cached width height 384 240 9 drawing cache))
+    assert(Equal (_0 result) (capture width height 384 240 9 drawing))
+    (_1 result)) []
+    [[384 240 scene] [384 240 scene]
+     [384 240 (m:transform [g:one g:zero g:zero g:one (g:integer 5) g:zero] scene)]
+     [384 240 (m:clip [g:zero g:zero (g:integer 140) (g:integer 200)] scene)]
+     [384 240 (m:group [scene (gallery:rectangle 0 0 80 40 [g:one g:zero g:zero g:one])])]
+     [384 240 (m:opacity (g:scalar 0 1 2) scene)] [768 480 scene] [768 480 scene]])
+  ;; The public push/pop stream applies transforms only within each scope.
+  ;; Exercise deferred composition, nested clips, singular scopes, images and
+  ;; layer isolation against the independently flattened reference renderer.
+  (define translation [g:one g:zero g:zero g:one (g:integer 12) (g:integer 9)])
+  (define shear [g:one (g:scalar 0 1 4) (g:scalar 1 1 8) g:one (g:integer 20) g:zero])
+  (define reflection [(g:negative 1) g:zero g:zero g:one (g:integer 64) g:zero])
+  (define singular [g:zero g:zero g:zero g:zero g:zero g:zero])
+  (define scoped (m:from-commands [(m:push-transform translation)
+    (m:push-transform shear) solid m:pop-transform
+    (m:push-transform reflection) (m:clip [g:zero g:zero (g:integer 24) (g:integer 24)] solid) m:pop-transform
+    m:pop-transform (m:push-transform singular) solid m:pop-transform
+    (m:transform [g:one g:zero g:zero g:one (g:integer 4) (g:integer 48)] solid)]))
+  (foldl (lambda (unused scale)
+    (define extent (Mul 128 scale))
+    assert(Equal (capture extent extent 128 128 9 scoped)
+      (r:render device linear context extent extent (g:integer scale) scoped))) 0 [1 2])
+  (define image-scene (m:clip [g:zero g:zero (g:integer 100) (g:integer 100)]
+    (m:transform shear (m:group [upscaled (m:opacity (g:scalar 0 1 2) solid)]))))
+  assert(Equal (capture 128 128 128 128 9 image-scene)
+    (r:render device linear context 128 128 g:one image-scene))
+  ;; Fill preparation needs a native context. Reusing a cached local block with
+  ;; an invalid context proves a scope change does not invoke path encoding.
+  (define no-layer (lambda (x) (error "unexpected-layer")))
+  (define local-cache (r:prepare-scoped context no-layer g:identity [] solid []))
+  (define moved-cache (r:prepare-scoped 0 no-layer translation [] solid local-cache))
+  assert(Equal (map _1 (_2 local-cache)) (map _1 (_2 moved-cache)))
+  assert(Nil (Equal (map _0 (_2 local-cache)) (map _0 (_2 moved-cache))))
+  ;; Leaving and re-entering the viewport retains the encoded local block.
+  (define outside [[g:identity [(g:integer 200) (g:integer 200) (g:integer 220) (g:integer 220)]]])
+  (define hidden-cache (r:prepare-scoped 0 no-layer translation outside solid moved-cache))
+  assert(Equal [] (_2 hidden-cache))
+  (define shown-cache (r:prepare-scoped 0 no-layer translation [] solid hidden-cache))
+  assert(Equal (_2 moved-cache) (_2 shown-cache))
+  (define (fails f) (Truth (Hd (Try f 0))))
+  assert(fails (lambda (x) (r:prepare-scoped 0 no-layer translation []
+    (gallery:rectangle 0 0 32 32 [g:one g:zero g:zero g:one]) shown-cache)))
+  ;; Window-format blending stays linear; sRGB conversion occurs at the target.
+  (define gray (gallery:rectangle 0 0 32 32
+    [(g:scalar 0 1 2) (g:scalar 0 1 2) (g:scalar 0 1 2) g:one]))
+  (define encoded (capture 32 32 32 32 3 gray))
+  assert(Equal 4290559164 (n:load32 (Mul 4 (Add 16 (Mul 16 32))) encoded))
+  (n:unit "GfxDestroyPso" [srgb] [])
+  (n:unit "GfxDestroyPso" [linear] [])
+  (n:unit "GfxDestroyDevice" [device] [])
+  (n:unit "FontDestroy" [context] [])
+  assert(Equal [0 0 0] (n:value "GfxResourceStats" [] []))
+  (Print "CLIM direct-render passed"))
+(main 0)
