@@ -236,31 +236,36 @@
               value = mkCheck buildType;
             })
             testBuildTypes)
-          // (lib.optionalAttrs (stdenv.isLinux) (lib.listToAttrs (map
-            (buildType: {
-              name = "tests-${buildType}";
-              value = mkCheck buildType;
-            })
-            linuxTestBuildTypes)))
+          // (lib.optionalAttrs (stdenv.hostPlatform.isLinux) (
+            (lib.listToAttrs (map
+              (buildType: {
+                name = "tests-${buildType}";
+                value = mkCheck buildType;
+              })
+              linuxTestBuildTypes))
+            // {
+              # Upstream compiler-rt 21.1.8 ASan hangs and TSan SIGSEGVs before
+              # main() on macOS 26; keep both active on Linux.
+              bundles-asan = mkWithCompiler "asan" {
+                pname = "enki-bundles-asan";
+                buildType = "asan";
+                makeTarget = "test-bundle-suite";
+                installPackage = false;
+              };
+              bundles-tsan = mkWithCompiler "tsan" {
+                pname = "enki-bundles-tsan";
+                buildType = "tsan";
+                makeTarget = "test-bundle-suite";
+                installPackage = false;
+              };
+            }
+          ))
           // {
-            # Keep bundle validation and executable/signing tests in all three
-            # sanitizer legs, including ASan/TSan where the older full suite
-            # has separate lifecycle/platform limitations.
-            bundles-asan = mkWithCompiler "asan" {
-              pname = "enki-bundles-asan";
-              buildType = "asan";
-              makeTarget = "test-bundle-suite";
-              installPackage = false;
-            };
+            # Keep bundle validation and executable/signing tests in sanitizer
+            # legs (ASan/TSan run on Linux above).
             bundles-ubsan = mkWithCompiler "ubsan" {
               pname = "enki-bundles-ubsan";
               buildType = "ubsan";
-              makeTarget = "test-bundle-suite";
-              installPackage = false;
-            };
-            bundles-tsan = mkWithCompiler "tsan" {
-              pname = "enki-bundles-tsan";
-              buildType = "tsan";
               makeTarget = "test-bundle-suite";
               installPackage = false;
             };

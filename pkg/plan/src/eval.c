@@ -814,6 +814,8 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
       [PL_F_CAPITEM] = &&ret_capitem,
   };
 
+  if (entry == PL_RES_RAISE)
+    pl_raise(t, v);
   if (entry == PL_RES_RETURN)
     goto ret;
   if (entry == PL_RES_RUN)
@@ -2610,6 +2612,11 @@ void pl_thread_deposit(pl_thread* t, pl_val response) {
   t->status = PL_RUN_YIELDED;
 }
 
+void pl_thread_deposit_exception(pl_thread* t, pl_val exception) {
+  pl_thread_deposit(t, exception);
+  t->resume_kind = PL_RES_RAISE;
+}
+
 pl_val pl_thread_result(pl_thread* t) {
   ax_assume(t->status == PL_RUN_DONE, "pl_thread_result: thread not done");
   return t->result;
@@ -2656,10 +2663,9 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
   pl_run_status s;
   switch (t->resume_kind) {
   case PL_RES_EVAL:
-    s = pl_run_caught(t, t->resume_val, t->base_fsp, PL_RES_EVAL);
-    break;
   case PL_RES_RETURN:
-    s = pl_run_caught(t, t->resume_val, t->base_fsp, PL_RES_RETURN);
+  case PL_RES_RAISE:
+    s = pl_run_caught(t, t->resume_val, t->base_fsp, t->resume_kind);
     break;
   case PL_RES_RUN:
     s = pl_run_caught(t, 0, t->base_fsp, PL_RES_RUN);
