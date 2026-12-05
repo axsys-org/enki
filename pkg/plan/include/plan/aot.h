@@ -20,18 +20,20 @@ extern "C" {
 typedef uint32_t (*pl_aot_fn)(pl_thread* t, pl_frame* fr, uint32_t pc);
 
 typedef struct pl_aot_entry {
-  uint8_t hash[32];  /* canonical 32-byte BLAKE3 pin hash */
-  uint32_t nops;     /* expected decoded pl_code->nops */
-  uint64_t code_fp;  /* structural fingerprint of ops + batches */
-  pl_aot_fn fn;      /* native AOT function */
+  uint8_t hash[32]; /* canonical 32-byte BLAKE3 pin hash */
+  uint32_t nops;    /* expected decoded pl_code->nops */
+  uint64_t code_fp; /* structural fingerprint of ops + batches */
+  pl_aot_fn fn;     /* native AOT function */
 } pl_aot_entry;
 
 /* Register a hash-sorted static table of AOT-compiled laws before execution.
- * Safe to call multiple times (last table wins; table memory must stay static). */
+ * Safe to call multiple times (last table wins; table memory must stay static).
+ */
 void pl_aot_register(const pl_aot_entry* table, size_t count);
 
 /* Structural fingerprint of a decoded pl_code (independent of runtime addresses
- * and pl_ops table indices). Used to verify AOT entries match decoded bytecode. */
+ * and pl_ops table indices). Used to verify AOT entries match decoded bytecode.
+ */
 uint64_t pl_aot_code_fingerprint(const pl_code* c);
 
 /* Attach a registered AOT function (if present and fingerprint matches) to a
@@ -39,8 +41,8 @@ uint64_t pl_aot_code_fingerprint(const pl_code* c);
 void pl_aot_attach(pl_code* c, const uint8_t hash[32]);
 
 /* Emit a standalone C function for a decoded pl_code into `out`.
- * Returns true if the law had at least one AOT-compilable region and was emitted.
- * `fn_name` is the C identifier (e.g. "aot_0123456789abcdef"). */
+ * Returns true if the law had at least one AOT-compilable region and was
+ * emitted. `fn_name` is the C identifier (e.g. "aot_0123456789abcdef"). */
 bool pl_aot_emit_code(FILE* out, const pl_code* c, const char* fn_name,
                       const char* comment);
 

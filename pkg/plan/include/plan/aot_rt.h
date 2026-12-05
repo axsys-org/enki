@@ -60,8 +60,7 @@ bool pl_aot_resolve_whnf_slow(pl_val* vp, uint64_t* fuelp, uint32_t steps,
 bool pl_aot_force_top_slow(pl_val* sp, pl_val* base, uint64_t* fuelp);
 pl_val* pl_aot_run_batch(pl_thread* t, pl_frame* fr, pl_val* sp, pl_val* vs,
                          pl_val* base, const pl_op_t* ops, uint32_t batch_idx);
-pl_val* pl_aot_mk_thk(pl_thread* t, pl_val* sp, pl_val* base,
-                      const pl_op_t* o);
+pl_val* pl_aot_mk_thk(pl_thread* t, pl_val* sp, pl_val* base, const pl_op_t* o);
 
 #define AOT_INLINE static inline __attribute__((always_inline))
 
@@ -86,9 +85,8 @@ AOT_INLINE bool aot_small_nat(pl_val* vp) {
 }
 
 AOT_INLINE bool aot_force_top(pl_val* sp, pl_val* base, uint64_t* fuelp) {
-  if (__builtin_expect(sp >= base + 1 && *fuelp > 1 &&
-                           pl_tag(sp[-1]) != PL_TAG_DEFER,
-                       1)) {
+  if (__builtin_expect(
+          sp >= base + 1 && *fuelp > 1 && pl_tag(sp[-1]) != PL_TAG_DEFER, 1)) {
     (*fuelp)--;
     return true;
   }
@@ -98,7 +96,10 @@ AOT_INLINE bool aot_force_top(pl_val* sp, pl_val* base, uint64_t* fuelp) {
 AOT_INLINE pl_val* aot_mk_row_inline(pl_thread* t, pl_val* sp, pl_val* base,
                                      uint32_t argc) {
 #if defined(PL_GC_STRESS) || defined(PL_CACHE_STATS)
-  (void)t; (void)sp; (void)base; (void)argc;
+  (void)t;
+  (void)sp;
+  (void)base;
+  (void)argc;
   return NULL;
 #else
   uint32_t count = argc + 1u;
@@ -126,27 +127,110 @@ AOT_INLINE pl_val* aot_mk_row_inline(pl_thread* t, pl_val* sp, pl_val* base,
 
 typedef enum pl_aot_prim {
   AP_NONE = 0,
-  AP_Inc, AP_Dec, AP_Add, AP_Sub, AP_Mul, AP_Div, AP_Mod,
-  AP_Rsh, AP_Lsh, AP_Test, AP_Nib, AP_Load8, AP_LoadVar, AP_Store8,
-  AP_Set, AP_Clear, AP_Bex, AP_Trunc8, AP_Trunc16, AP_Trunc32, AP_Trunc64,
-  AP_Trunc, AP_Bits, AP_Bytes,
-  AP_Nil, AP_Truth,
-  AP_Eq, AP_Ne, AP_Lt, AP_Le, AP_Gt, AP_Ge, AP_Cmp,
-  AP_Nat, AP_Type, AP_IsPin, AP_IsLaw, AP_IsApp, AP_IsNat,
-  AP_Arity, AP_Name, AP_Body, AP_Unpin,
-  AP_Hd, AP_Sz, AP_Last, AP_Ix,
-  AP_Ix0, AP_Ix1, AP_Ix2, AP_Ix3, AP_Ix4, AP_Ix5, AP_Ix6, AP_Ix7,
-  AP_Or, AP_Nor, AP_And, AP_If, AP_Ifz,
-  AP_Seq, AP_Seq2, AP_Seq3,
-  AP_Case, AP_Case2, AP_Case3, AP_Case4, AP_Case5, AP_Case6, AP_Case7,
-  AP_Case8, AP_Case9, AP_Case10, AP_Case11, AP_Case12, AP_Case13,
-  AP_Case14, AP_Case15, AP_Case16,
-  AP_Force, AP_DeepSeq, AP_Equal,
-  AP_F32Add, AP_F32Sub, AP_F32Mul, AP_F32Div, AP_F32Fma,
-  AP_F32Neg, AP_F32Abs, AP_F32Min, AP_F32Max,
-  AP_F32Sqrt, AP_F32Flor, AP_F32Ceil, AP_F32Trnc, AP_F32Rnd,
-  AP_F32Eq, AP_F32Lt, AP_F32Le, AP_F32Cmp,
-  AP_F32Nat, AP_F32NegN, AP_F32Rat, AP_F32ToN,
+  AP_Inc,
+  AP_Dec,
+  AP_Add,
+  AP_Sub,
+  AP_Mul,
+  AP_Div,
+  AP_Mod,
+  AP_Rsh,
+  AP_Lsh,
+  AP_Test,
+  AP_Nib,
+  AP_Load8,
+  AP_LoadVar,
+  AP_Store8,
+  AP_Set,
+  AP_Clear,
+  AP_Bex,
+  AP_Trunc8,
+  AP_Trunc16,
+  AP_Trunc32,
+  AP_Trunc64,
+  AP_Trunc,
+  AP_Bits,
+  AP_Bytes,
+  AP_Nil,
+  AP_Truth,
+  AP_Eq,
+  AP_Ne,
+  AP_Lt,
+  AP_Le,
+  AP_Gt,
+  AP_Ge,
+  AP_Cmp,
+  AP_Nat,
+  AP_Type,
+  AP_IsPin,
+  AP_IsLaw,
+  AP_IsApp,
+  AP_IsNat,
+  AP_Arity,
+  AP_Name,
+  AP_Body,
+  AP_Unpin,
+  AP_Hd,
+  AP_Sz,
+  AP_Last,
+  AP_Ix,
+  AP_Ix0,
+  AP_Ix1,
+  AP_Ix2,
+  AP_Ix3,
+  AP_Ix4,
+  AP_Ix5,
+  AP_Ix6,
+  AP_Ix7,
+  AP_Or,
+  AP_Nor,
+  AP_And,
+  AP_If,
+  AP_Ifz,
+  AP_Seq,
+  AP_Seq2,
+  AP_Seq3,
+  AP_Case,
+  AP_Case2,
+  AP_Case3,
+  AP_Case4,
+  AP_Case5,
+  AP_Case6,
+  AP_Case7,
+  AP_Case8,
+  AP_Case9,
+  AP_Case10,
+  AP_Case11,
+  AP_Case12,
+  AP_Case13,
+  AP_Case14,
+  AP_Case15,
+  AP_Case16,
+  AP_Force,
+  AP_DeepSeq,
+  AP_Equal,
+  AP_F32Add,
+  AP_F32Sub,
+  AP_F32Mul,
+  AP_F32Div,
+  AP_F32Fma,
+  AP_F32Neg,
+  AP_F32Abs,
+  AP_F32Min,
+  AP_F32Max,
+  AP_F32Sqrt,
+  AP_F32Flor,
+  AP_F32Ceil,
+  AP_F32Trnc,
+  AP_F32Rnd,
+  AP_F32Eq,
+  AP_F32Lt,
+  AP_F32Le,
+  AP_F32Cmp,
+  AP_F32Nat,
+  AP_F32NegN,
+  AP_F32Rat,
+  AP_F32ToN,
 } pl_aot_prim;
 
 #define AOT_F32_QNAN UINT32_C(0x7fc00000)
@@ -172,11 +256,10 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
                                  pl_aot_prim prim, uint32_t argc,
                                  uint32_t smask, bool thunk, bool ready,
                                  bool tail, bool spec_body) {
-  uint32_t steps =
-      thunk ? 0u
-            : 1u + (uint32_t)__builtin_popcount(smask) + (uint32_t)tail +
-                  (prim == AP_Equal ? 2u : 0u) +
-                  (prim == AP_DeepSeq ? 1u : 0u);
+  uint32_t steps = thunk ? 0u
+                         : 1u + (uint32_t)__builtin_popcount(smask) +
+                               (uint32_t)tail + (prim == AP_Equal ? 2u : 0u) +
+                               (prim == AP_DeepSeq ? 1u : 0u);
   if (__builtin_expect((size_t)(sp - base) < argc, 0))
     return NULL;
   if (steps && __builtin_expect(*fuelp <= steps, 0))
@@ -186,46 +269,65 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
   pl_val r0 = src[0];
   pl_val r1 = argc > 1 ? src[1] : 0;
   pl_val r4 = argc > 2 ? src[2] : 0;
-  bool numeric =
-      (prim <= AP_Bytes) || (prim >= AP_Eq && prim <= AP_Cmp) ||
-      (prim >= AP_F32Add && prim <= AP_F32ToN);
+  bool numeric = (prim <= AP_Bytes) || (prim >= AP_Eq && prim <= AP_Cmp) ||
+                 (prim >= AP_F32Add && prim <= AP_F32ToN);
   if (numeric) {
-    if (!ready && !aot_resolve_whnf(&r0, &fuel, steps, !thunk)) return NULL;
-    if (thunk ? !pl_is_nat63(r0) : !aot_small_nat(&r0)) return NULL;
+    if (!ready && !aot_resolve_whnf(&r0, &fuel, steps, !thunk))
+      return NULL;
+    if (thunk ? !pl_is_nat63(r0) : !aot_small_nat(&r0))
+      return NULL;
     if (argc > 1) {
-      if (!ready && !aot_resolve_whnf(&r1, &fuel, steps, !thunk)) return NULL;
-      if (thunk ? !pl_is_nat63(r1) : !aot_small_nat(&r1)) return NULL;
+      if (!ready && !aot_resolve_whnf(&r1, &fuel, steps, !thunk))
+        return NULL;
+      if (thunk ? !pl_is_nat63(r1) : !aot_small_nat(&r1))
+        return NULL;
     }
     if (argc > 2) {
-      if (!ready && !aot_resolve_whnf(&r4, &fuel, steps, !thunk)) return NULL;
-      if (thunk ? !pl_is_nat63(r4) : !aot_small_nat(&r4)) return NULL;
+      if (!ready && !aot_resolve_whnf(&r4, &fuel, steps, !thunk))
+        return NULL;
+      if (thunk ? !pl_is_nat63(r4) : !aot_small_nat(&r4))
+        return NULL;
     }
   } else {
     if (smask & 1u) {
-      if (!ready && !aot_resolve_whnf(&r0, &fuel, steps, !thunk)) return NULL;
-      if (thunk && !spec_body) { if (!pl_is_nat63(r0)) return NULL; }
-      else if (ready && pl_tag(r0) == PL_TAG_DEFER) return NULL;
+      if (!ready && !aot_resolve_whnf(&r0, &fuel, steps, !thunk))
+        return NULL;
+      if (thunk && !spec_body) {
+        if (!pl_is_nat63(r0))
+          return NULL;
+      } else if (ready && pl_tag(r0) == PL_TAG_DEFER)
+        return NULL;
     }
     if (argc > 1 && (smask & 2u)) {
-      if (!ready && !aot_resolve_whnf(&r1, &fuel, steps, !thunk)) return NULL;
-      if (thunk && !spec_body) { if (!pl_is_nat63(r1)) return NULL; }
-      else if (ready && pl_tag(r1) == PL_TAG_DEFER) return NULL;
+      if (!ready && !aot_resolve_whnf(&r1, &fuel, steps, !thunk))
+        return NULL;
+      if (thunk && !spec_body) {
+        if (!pl_is_nat63(r1))
+          return NULL;
+      } else if (ready && pl_tag(r1) == PL_TAG_DEFER)
+        return NULL;
     }
     if (argc > 2 && (smask & 4u)) {
-      if (!ready && !aot_resolve_whnf(&r4, &fuel, steps, !thunk)) return NULL;
-      if (thunk && !spec_body) { if (!pl_is_nat63(r4)) return NULL; }
-      else if (ready && pl_tag(r4) == PL_TAG_DEFER) return NULL;
+      if (!ready && !aot_resolve_whnf(&r4, &fuel, steps, !thunk))
+        return NULL;
+      if (thunk && !spec_body) {
+        if (!pl_is_nat63(r4))
+          return NULL;
+      } else if (ready && pl_tag(r4) == PL_TAG_DEFER)
+        return NULL;
     }
   }
   pl_val r2 = 0;
   switch (prim) {
   case AP_Inc:
     r2 = r0 + 1;
-    if (!pl_is_nat63(r2)) return NULL;
+    if (!pl_is_nat63(r2))
+      return NULL;
     break;
   case AP_Add:
     r2 = r0 + r1;
-    if (!pl_is_nat63(r2)) return NULL;
+    if (!pl_is_nat63(r2))
+      return NULL;
     break;
   case AP_Dec:
     r2 = r0 > 0 ? r0 - 1 : 0;
@@ -241,26 +343,31 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
     break;
   }
   case AP_Div:
-    if (r1 == 0) return NULL;
+    if (r1 == 0)
+      return NULL;
     r2 = r0 / r1;
     break;
   case AP_Mod:
-    if (r1 == 0) return NULL;
+    if (r1 == 0)
+      return NULL;
     r2 = r0 % r1;
     break;
   case AP_Lsh:
-    if (r1 >= 63 || r0 > (PL_NAT63_MAX >> r1)) return NULL;
+    if (r1 >= 63 || r0 > (PL_NAT63_MAX >> r1))
+      return NULL;
     r2 = r0 << r1;
     break;
   case AP_Rsh:
     r2 = r1 >= 63 ? 0 : (r0 >> r1);
     break;
   case AP_Bex:
-    if (r0 >= 63) return NULL;
+    if (r0 >= 63)
+      return NULL;
     r2 = UINT64_C(1) << r0;
     break;
   case AP_Set:
-    if (r0 >= 63) return NULL;
+    if (r0 >= 63)
+      return NULL;
     r2 = (UINT64_C(1) << r0) | r1;
     break;
   case AP_Clear:
@@ -275,10 +382,18 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
   case AP_Load8:
     r2 = r0 >= 8 ? 0 : ((r1 >> (r0 << 3)) & 0xffu);
     break;
-  case AP_Trunc8:  r2 = r0 & 0xffu; break;
-  case AP_Trunc16: r2 = r0 & 0xffffu; break;
-  case AP_Trunc32: r2 = r0 & UINT32_MAX; break;
-  case AP_Trunc64: r2 = r0 & PL_NAT63_MAX; break;
+  case AP_Trunc8:
+    r2 = r0 & 0xffu;
+    break;
+  case AP_Trunc16:
+    r2 = r0 & 0xffffu;
+    break;
+  case AP_Trunc32:
+    r2 = r0 & UINT32_MAX;
+    break;
+  case AP_Trunc64:
+    r2 = r0 & PL_NAT63_MAX;
+    break;
   case AP_Trunc:
     r2 = r0 >= 63 ? r1 : (r1 & ((UINT64_C(1) << r0) - 1u));
     break;
@@ -292,10 +407,12 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
     }
     break;
   case AP_Store8: {
-    if (r0 >= 8) return NULL;
+    if (r0 >= 8)
+      return NULL;
     uint64_t sh = r0 << 3;
     r2 = (r4 & ~(UINT64_C(0xff) << sh)) | ((r1 & 0xffu) << sh);
-    if (!pl_is_nat63(r2)) return NULL;
+    if (!pl_is_nat63(r2))
+      return NULL;
     break;
   }
   case AP_Bits:
@@ -304,27 +421,54 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
   case AP_Bytes:
     r2 = r0 == 0 ? 0 : ((uint64_t)(64 - __builtin_clzll(r0)) + 7u) >> 3;
     break;
-  case AP_Eq: r2 = (r0 == r1) ? 1u : 0u; break;
-  case AP_Ne: r2 = (r0 != r1) ? 1u : 0u; break;
-  case AP_Lt: r2 = (r0 <  r1) ? 1u : 0u; break;
-  case AP_Le: r2 = (r0 <= r1) ? 1u : 0u; break;
-  case AP_Gt: r2 = (r0 >  r1) ? 1u : 0u; break;
-  case AP_Ge: r2 = (r0 >= r1) ? 1u : 0u; break;
-  case AP_Cmp: r2 = (r0 < r1) ? 0u : ((r0 == r1) ? 1u : 2u); break;
-  case AP_Nil:   r2 = (r0 == 0) ? 1u : 0u; break;
-  case AP_Truth: r2 = (r0 != 0) ? 1u : 0u; break;
+  case AP_Eq:
+    r2 = (r0 == r1) ? 1u : 0u;
+    break;
+  case AP_Ne:
+    r2 = (r0 != r1) ? 1u : 0u;
+    break;
+  case AP_Lt:
+    r2 = (r0 < r1) ? 1u : 0u;
+    break;
+  case AP_Le:
+    r2 = (r0 <= r1) ? 1u : 0u;
+    break;
+  case AP_Gt:
+    r2 = (r0 > r1) ? 1u : 0u;
+    break;
+  case AP_Ge:
+    r2 = (r0 >= r1) ? 1u : 0u;
+    break;
+  case AP_Cmp:
+    r2 = (r0 < r1) ? 0u : ((r0 == r1) ? 1u : 2u);
+    break;
+  case AP_Nil:
+    r2 = (r0 == 0) ? 1u : 0u;
+    break;
+  case AP_Truth:
+    r2 = (r0 != 0) ? 1u : 0u;
+    break;
   case AP_Nat:
     r2 = (pl_is_nat63(r0) || pl_tag(r0) == PL_TAG_NAT) ? r0 : 0;
     break;
   case AP_IsNat:
     r2 = (pl_is_nat63(r0) || pl_tag(r0) == PL_TAG_NAT) ? 1u : 0u;
     break;
-  case AP_IsPin: r2 = (pl_tag(r0) == PL_TAG_PIN) ? 1u : 0u; break;
-  case AP_IsLaw: r2 = (pl_tag(r0) == PL_TAG_LAW) ? 1u : 0u; break;
-  case AP_IsApp: r2 = (pl_tag(r0) == PL_TAG_APP) ? 1u : 0u; break;
+  case AP_IsPin:
+    r2 = (pl_tag(r0) == PL_TAG_PIN) ? 1u : 0u;
+    break;
+  case AP_IsLaw:
+    r2 = (pl_tag(r0) == PL_TAG_LAW) ? 1u : 0u;
+    break;
+  case AP_IsApp:
+    r2 = (pl_tag(r0) == PL_TAG_APP) ? 1u : 0u;
+    break;
   case AP_Type: {
     uint64_t tg = pl_tag(r0);
-    r2 = tg == PL_TAG_PIN ? 1u : tg == PL_TAG_LAW ? 2u : tg == PL_TAG_APP ? 3u : 0u;
+    r2 = tg == PL_TAG_PIN   ? 1u
+         : tg == PL_TAG_LAW ? 2u
+         : tg == PL_TAG_APP ? 3u
+                            : 0u;
     break;
   }
   case AP_Arity:
@@ -362,7 +506,8 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
     }
     break;
   case AP_Ix:
-    if (!aot_small_nat(&r0)) return NULL;
+    if (!aot_small_nat(&r0))
+      return NULL;
     if (pl_tag(r1) == PL_TAG_APP) {
       pl_cell* p = pl_ptr(r1);
       uint32_t sz = pl_hdr_cells(p[0]) - 2u;
@@ -371,8 +516,14 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
       r2 = 0;
     }
     break;
-  case AP_Ix0: case AP_Ix1: case AP_Ix2: case AP_Ix3:
-  case AP_Ix4: case AP_Ix5: case AP_Ix6: case AP_Ix7: {
+  case AP_Ix0:
+  case AP_Ix1:
+  case AP_Ix2:
+  case AP_Ix3:
+  case AP_Ix4:
+  case AP_Ix5:
+  case AP_Ix6:
+  case AP_Ix7: {
     uint32_t idx = (uint32_t)(prim - AP_Ix0);
     if (pl_tag(r0) == PL_TAG_APP) {
       pl_cell* p = pl_ptr(r0);
@@ -392,29 +543,43 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
       r2 = r4;
     }
     break;
-  case AP_Or:  r2 = r0 != 0 ? r0 : r1; break;
-  case AP_And: r2 = r0 != 0 ? r1 : 0; break;
-  case AP_If:  r2 = r0 != 0 ? r1 : r4; break;
-  case AP_Ifz: r2 = r0 == 0 ? r1 : r4; break;
+  case AP_Or:
+    r2 = r0 != 0 ? r0 : r1;
+    break;
+  case AP_And:
+    r2 = r0 != 0 ? r1 : 0;
+    break;
+  case AP_If:
+    r2 = r0 != 0 ? r1 : r4;
+    break;
+  case AP_Ifz:
+    r2 = r0 == 0 ? r1 : r4;
+    break;
   case AP_Nor:
     if (r0 != 0) {
       r2 = 0;
     } else {
-      if (!aot_resolve_whnf(&r1, &fuel, steps, true)) return NULL;
+      if (!aot_resolve_whnf(&r1, &fuel, steps, true))
+        return NULL;
       r2 = (r1 == 0) ? 1u : 0u;
     }
     break;
   case AP_Equal:
-    if (!pl_is_nat63(r0) || !pl_is_nat63(r1)) return NULL;
+    if (!pl_is_nat63(r0) || !pl_is_nat63(r1))
+      return NULL;
     r2 = (r0 == r1) ? 1u : 0u;
     break;
   case AP_Force:
   case AP_DeepSeq:
-    if (!aot_resolve_whnf(&r0, &fuel, steps, true)) return NULL;
-    if (!pl_is_nat63(r0)) return NULL;
+    if (!aot_resolve_whnf(&r0, &fuel, steps, true))
+      return NULL;
+    if (!pl_is_nat63(r0))
+      return NULL;
     r2 = prim == AP_Force ? r0 : r1;
     break;
-  case AP_Seq: case AP_Seq2: case AP_Seq3:
+  case AP_Seq:
+  case AP_Seq2:
+  case AP_Seq3:
     r2 = sp[-1];
     break;
   case AP_F32Add:
@@ -440,12 +605,14 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
     break;
   case AP_F32Neg: {
     uint32_t u = (uint32_t)r0;
-    r2 = isnan(aot_f32_from_bits(u)) ? AOT_F32_QNAN : (u ^ UINT32_C(0x80000000));
+    r2 =
+        isnan(aot_f32_from_bits(u)) ? AOT_F32_QNAN : (u ^ UINT32_C(0x80000000));
     break;
   }
   case AP_F32Abs: {
     uint32_t u = (uint32_t)r0;
-    r2 = isnan(aot_f32_from_bits(u)) ? AOT_F32_QNAN : (u & UINT32_C(0x7fffffff));
+    r2 =
+        isnan(aot_f32_from_bits(u)) ? AOT_F32_QNAN : (u & UINT32_C(0x7fffffff));
     break;
   }
   case AP_F32Min: {
@@ -487,15 +654,18 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
     break;
   case AP_F32Eq:
     r2 = (aot_f32_from_bits((uint32_t)r0) == aot_f32_from_bits((uint32_t)r1))
-             ? 1u : 0u;
+             ? 1u
+             : 0u;
     break;
   case AP_F32Lt:
     r2 = (aot_f32_from_bits((uint32_t)r0) < aot_f32_from_bits((uint32_t)r1))
-             ? 1u : 0u;
+             ? 1u
+             : 0u;
     break;
   case AP_F32Le:
     r2 = (aot_f32_from_bits((uint32_t)r0) <= aot_f32_from_bits((uint32_t)r1))
-             ? 1u : 0u;
+             ? 1u
+             : 0u;
     break;
   case AP_F32Cmp: {
     float fa = aot_f32_from_bits((uint32_t)r0);
@@ -507,7 +677,9 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
     r2 = aot_f32_to_bits((float)(uint64_t)r0);
     break;
   case AP_F32NegN:
-    r2 = r0 == 0 ? 0u : (aot_f32_to_bits((float)(uint64_t)r0) | UINT32_C(0x80000000));
+    r2 = r0 == 0
+             ? 0u
+             : (aot_f32_to_bits((float)(uint64_t)r0) | UINT32_C(0x80000000));
     break;
   case AP_F32Rat: {
     uint32_t sign = r0 != 0 ? UINT32_C(0x80000000) : 0u;
@@ -570,8 +742,8 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
   do {                                                                         \
     if (__builtin_expect(t->fsp >= 2 && fr == &t->fstack[t->fsp - 1], 1)) {    \
       pl_frame* _cf = &t->fstack[t->fsp - 2];                                  \
-      if (__builtin_expect(                                                    \
-              _cf->kind == PL_F_EXEC || _cf->kind == PL_F_EXECV, 1)) {         \
+      if (__builtin_expect(_cf->kind == PL_F_EXEC || _cf->kind == PL_F_EXECV,  \
+                           1)) {                                               \
         pl_code* _cc = _cf->code;                                              \
         uint32_t _cpc = _cf->k;                                                \
         size_t _nvsp =                                                         \
@@ -628,7 +800,9 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
   pl_val* _vb = NULL;                                                          \
   pl_heap* _bh = NULL;                                                         \
   pl_cell* _bc = NULL;                                                         \
-  (void)_vb; (void)_bh; (void)_bc;                                             \
+  (void)_vb;                                                                   \
+  (void)_bh;                                                                   \
+  (void)_bc;                                                                   \
   AOT_LEAVE(pc)
 #else
 #define AOT_UBATCH_GUARD(pc, depth, extra, vars, cells)                        \
@@ -639,17 +813,20 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
   (void)_vb;                                                                   \
   if (vars) {                                                                  \
     if (__builtin_expect(fr->argc != 0, 1)) {                                  \
-      if (__builtin_expect(fr->argc < (vars), 0)) AOT_LEAVE(pc);               \
+      if (__builtin_expect(fr->argc < (vars), 0))                              \
+        AOT_LEAVE(pc);                                                         \
       _vb = vs + (size_t)fr->b;                                                \
     } else {                                                                   \
       pl_cell* _env = pl_ptr(fr->a);                                           \
-      if (__builtin_expect(pl_hdr_cells(_env[0]) <= (vars), 0)) AOT_LEAVE(pc); \
+      if (__builtin_expect(pl_hdr_cells(_env[0]) <= (vars), 0))                \
+        AOT_LEAVE(pc);                                                         \
       _vb = _env + 1;                                                          \
     }                                                                          \
   }                                                                            \
   pl_heap* _bh = t->heap;                                                      \
   pl_cell* _bc = _bh->free;                                                    \
-  if (__builtin_expect((size_t)(_bh->limit - _bc) < (cells), 0)) AOT_LEAVE(pc)
+  if (__builtin_expect((size_t)(_bh->limit - _bc) < (cells), 0))               \
+  AOT_LEAVE(pc)
 #endif
 
 #define AOT_BATCH_STEP_AUX(bidx, k)                                            \
@@ -657,21 +834,25 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
 
 #define AOT_PUSH_LIT(pc)                                                       \
   do {                                                                         \
-    if (__builtin_expect(sp >= vlim, 0)) AOT_LEAVE(pc);                        \
+    if (__builtin_expect(sp >= vlim, 0))                                       \
+      AOT_LEAVE(pc);                                                           \
     *sp++ = ops[(pc) + 1];                                                     \
   } while (0)
 
 #define AOT_PUSH_SLOT(pc, slot)                                                \
   do {                                                                         \
-    if (__builtin_expect(sp >= vlim || base + (slot) >= sp, 0)) AOT_LEAVE(pc); \
+    if (__builtin_expect(sp >= vlim || base + (slot) >= sp, 0))                \
+      AOT_LEAVE(pc);                                                           \
     *sp++ = base[(slot)];                                                      \
   } while (0)
 
 #define AOT_PUSH_VAR(pc, slot)                                                 \
   do {                                                                         \
-    if (__builtin_expect(sp >= vlim, 0)) AOT_LEAVE(pc);                        \
+    if (__builtin_expect(sp >= vlim, 0))                                       \
+      AOT_LEAVE(pc);                                                           \
     if (__builtin_expect(fr->argc != 0, 1)) {                                  \
-      if (__builtin_expect((slot) >= fr->argc, 0)) AOT_LEAVE(pc);              \
+      if (__builtin_expect((slot) >= fr->argc, 0))                             \
+        AOT_LEAVE(pc);                                                         \
       *sp++ = vs[(size_t)fr->b + (slot)];                                      \
     } else {                                                                   \
       pl_cell* _env = pl_ptr(fr->a);                                           \
@@ -683,18 +864,21 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
 
 #define AOT_FORCE(pc)                                                          \
   do {                                                                         \
-    if (__builtin_expect(!aot_force_top(sp, base, &fuel), 0)) AOT_LEAVE(pc);   \
+    if (__builtin_expect(!aot_force_top(sp, base, &fuel), 0))                  \
+      AOT_LEAVE(pc);                                                           \
   } while (0)
 
 #define AOT_RET(pc)                                                            \
   do {                                                                         \
-    if (__builtin_expect(!aot_force_top(sp, base, &fuel), 0)) AOT_LEAVE(pc);   \
+    if (__builtin_expect(!aot_force_top(sp, base, &fuel), 0))                  \
+      AOT_LEAVE(pc);                                                           \
     AOT_RETURN_VAL();                                                          \
   } while (0)
 
 #define AOT_RET_READY(pc)                                                      \
   do {                                                                         \
-    if (__builtin_expect(sp < base + 1 || fuel <= 1, 0)) AOT_LEAVE(pc);        \
+    if (__builtin_expect(sp < base + 1 || fuel <= 1, 0))                       \
+      AOT_LEAVE(pc);                                                           \
     fuel--;                                                                    \
     AOT_RETURN_VAL();                                                          \
   } while (0)
@@ -702,21 +886,24 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
 #define AOT_BATCH(pc, bidx)                                                    \
   do {                                                                         \
     pl_val* _nsp = pl_aot_run_batch(t, fr, sp, vs, base, ops, (bidx));         \
-    if (__builtin_expect(_nsp == NULL, 0)) AOT_LEAVE(pc);                      \
+    if (__builtin_expect(_nsp == NULL, 0))                                     \
+      AOT_LEAVE(pc);                                                           \
     sp = _nsp;                                                                 \
   } while (0)
 
 #define AOT_MK_ROW(pc, argc)                                                   \
   do {                                                                         \
     pl_val* _nsp = aot_mk_row_inline(t, sp, base, (argc));                     \
-    if (__builtin_expect(_nsp == NULL, 0)) AOT_LEAVE(pc);                      \
+    if (__builtin_expect(_nsp == NULL, 0))                                     \
+      AOT_LEAVE(pc);                                                           \
     sp = _nsp;                                                                 \
   } while (0)
 
 #define AOT_MK_THK(pc)                                                         \
   do {                                                                         \
     pl_val* _nsp = pl_aot_mk_thk(t, sp, base, ops + (pc));                     \
-    if (__builtin_expect(_nsp == NULL, 0)) AOT_LEAVE(pc);                      \
+    if (__builtin_expect(_nsp == NULL, 0))                                     \
+      AOT_LEAVE(pc);                                                           \
     sp = _nsp;                                                                 \
   } while (0)
 
@@ -724,9 +911,11 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
   do {                                                                         \
     pl_val* _nsp = aot_exec_prim(sp, base, &fuel, (prim), (argc), (smask),     \
                                  false, (ready), (tail), false);               \
-    if (__builtin_expect(_nsp == NULL, 0)) AOT_LEAVE(pc);                      \
+    if (__builtin_expect(_nsp == NULL, 0))                                     \
+      AOT_LEAVE(pc);                                                           \
     sp = _nsp;                                                                 \
-    if (tail) AOT_RETURN_VAL();                                                \
+    if (tail)                                                                  \
+      AOT_RETURN_VAL();                                                        \
   } while (0)
 
 #define AOT_SPEC_THK(pc, prim, argc, smask, spec_body)                         \
@@ -737,7 +926,8 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
       sp = _nsp;                                                               \
     } else {                                                                   \
       _nsp = pl_aot_mk_thk(t, sp, base, ops + (pc));                           \
-      if (__builtin_expect(_nsp == NULL, 0)) AOT_LEAVE(pc);                    \
+      if (__builtin_expect(_nsp == NULL, 0))                                   \
+        AOT_LEAVE(pc);                                                         \
       sp = _nsp;                                                               \
     }                                                                          \
   } while (0)

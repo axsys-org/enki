@@ -1364,8 +1364,10 @@ static pl_val op_f32_ton(pl_thread* t, size_t ab) {
 /* ── Exact rational & 2D affine geometry primops (op 66) ───────────────── */
 
 static uint64_t op_u64_gcd(uint64_t u, uint64_t v) {
-  if (u == 0) return v;
-  if (v == 0) return u;
+  if (u == 0)
+    return v;
+  if (v == 0)
+    return u;
   unsigned sh = (unsigned)__builtin_ctzll(u | v);
   u >>= (unsigned)__builtin_ctzll(u);
   do {
@@ -1419,8 +1421,10 @@ static pl_val op_gcd(pl_thread* t, size_t ab) {
   pl_val b = pl_nat_coerce(ARG(1));
   if (pl_is_nat63(a) && pl_is_nat63(b))
     return (pl_val)op_u64_gcd((uint64_t)a, (uint64_t)b);
-  if (pl_nat_is_zero(a)) return b;
-  if (pl_nat_is_zero(b)) return a;
+  if (pl_nat_is_zero(a))
+    return b;
+  if (pl_nat_is_zero(b))
+    return a;
   mpz_t ma, mb, mg;
   op_mpz_from_nat(ma, a);
   op_mpz_from_nat(mb, b);
@@ -1591,8 +1595,14 @@ static pl_val op_rat_add_vals(pl_thread* t, pl_val av, pl_val bv, bool sub_b) {
     on = bneg;
   }
   pl_val res = op_rat_pack_mpz(t, a.brand, on, om, od);
-  mpz_clear(ma); mpz_clear(da); mpz_clear(mb); mpz_clear(db);
-  mpz_clear(x); mpz_clear(y); mpz_clear(om); mpz_clear(od);
+  mpz_clear(ma);
+  mpz_clear(da);
+  mpz_clear(mb);
+  mpz_clear(db);
+  mpz_clear(x);
+  mpz_clear(y);
+  mpz_clear(om);
+  mpz_clear(od);
   return res;
 }
 
@@ -1630,8 +1640,12 @@ static pl_val op_rat_mul_vals(pl_thread* t, pl_val av, pl_val bv, bool div_b) {
   mpz_mul(om, ma, mb);
   mpz_mul(od, da, db);
   pl_val res = op_rat_pack_mpz(t, a.brand, on, om, od);
-  mpz_clear(ma); mpz_clear(da); mpz_clear(mb); mpz_clear(db);
-  mpz_clear(om); mpz_clear(od);
+  mpz_clear(ma);
+  mpz_clear(da);
+  mpz_clear(mb);
+  mpz_clear(db);
+  mpz_clear(om);
+  mpz_clear(od);
   return res;
 }
 
@@ -1679,8 +1693,12 @@ static pl_val op_rat_cmp(pl_thread* t, size_t ab) {
     mpz_mul(x, ma, db);
     mpz_mul(y, mb, da);
     cmp = mpz_cmp(x, y);
-    mpz_clear(ma); mpz_clear(da); mpz_clear(mb); mpz_clear(db);
-    mpz_clear(x); mpz_clear(y);
+    mpz_clear(ma);
+    mpz_clear(da);
+    mpz_clear(mb);
+    mpz_clear(db);
+    mpz_clear(x);
+    mpz_clear(y);
   }
   if (a.neg)
     cmp = -cmp;
@@ -1689,17 +1707,21 @@ static pl_val op_rat_cmp(pl_thread* t, size_t ab) {
 
 static bool op_rat_is_zero_val(pl_val v) {
   v = pl_resolve(v);
-  if (pl_tag(v) != PL_TAG_APP) return false;
+  if (pl_tag(v) != PL_TAG_APP)
+    return false;
   pl_cell* p = pl_ptr(v);
-  if (pl_app_n(p) != 3) return false;
+  if (pl_app_n(p) != 3)
+    return false;
   return pl_nat_is_zero(pl_resolve(pl_app_args(p)[1]));
 }
 
 static bool op_rat_is_one_val(pl_val v) {
   v = pl_resolve(v);
-  if (pl_tag(v) != PL_TAG_APP) return false;
+  if (pl_tag(v) != PL_TAG_APP)
+    return false;
   pl_cell* p = pl_ptr(v);
-  if (pl_app_n(p) != 3) return false;
+  if (pl_app_n(p) != 3)
+    return false;
   pl_val* a = pl_app_args(p);
   return pl_nat_is_zero(pl_resolve(a[0])) && pl_resolve(a[1]) == 1u &&
          pl_resolve(a[2]) == 1u;
@@ -1738,13 +1760,13 @@ static pl_val op_mat_mul(pl_thread* t, size_t ab) {
     pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[1]);
     pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[2]);
     pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[3]);
-    pl_val tx = op_rat_add_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[4],
-                                pl_app_args(pl_ptr(t->vstack[base + 1]))[4],
-                                false);
+    pl_val tx =
+        op_rat_add_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[4],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[4], false);
     pl_vpush(t, tx);
-    pl_val ty = op_rat_add_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[5],
-                                pl_app_args(pl_ptr(t->vstack[base + 1]))[5],
-                                false);
+    pl_val ty =
+        op_rat_add_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[5],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[5], false);
     pl_vpush(t, ty);
   } else if (m2_trans && op_rat_is_zero_val(a[1]) && op_rat_is_zero_val(a[2])) {
     /* Scale+translate * translate (the hot prepare_acc glyph path!):
@@ -1753,22 +1775,23 @@ static pl_val op_mat_mul(pl_thread* t, size_t ab) {
     pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[1]);
     pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[2]);
     pl_vpush(t, pl_app_args(pl_ptr(t->vstack[base]))[3]);
-    pl_val sx_tx = op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[0],
-                                   pl_app_args(pl_ptr(t->vstack[base + 1]))[4],
-                                   false);
+    pl_val sx_tx =
+        op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[0],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[4], false);
     pl_vpush(t, sx_tx);
     pl_val tx = op_rat_add_vals(t, t->vstack[t->vsp - 1],
                                 pl_app_args(pl_ptr(t->vstack[base]))[4], false);
     t->vstack[t->vsp - 1] = tx;
-    pl_val sy_ty = op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[3],
-                                   pl_app_args(pl_ptr(t->vstack[base + 1]))[5],
-                                   false);
+    pl_val sy_ty =
+        op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[3],
+                        pl_app_args(pl_ptr(t->vstack[base + 1]))[5], false);
     pl_vpush(t, sy_ty);
     pl_val ty = op_rat_add_vals(t, t->vstack[t->vsp - 1],
                                 pl_app_args(pl_ptr(t->vstack[base]))[5], false);
     t->vstack[t->vsp - 1] = ty;
   } else {
-    /* General 2D affine composition: compute fields in order a, b, c, d, tx, ty */
+    /* General 2D affine composition: compute fields in order a, b, c, d, tx, ty
+     */
     static const uint8_t idx_a1[4] = {0, 1, 0, 1};
     static const uint8_t idx_b1[4] = {0, 0, 2, 2};
     static const uint8_t idx_a2[4] = {2, 3, 2, 3};
@@ -1790,21 +1813,21 @@ static pl_val op_mat_mul(pl_thread* t, size_t ab) {
     /* tx = a1*tx2 + c1*ty2 + tx1; ty = b1*tx2 + d1*ty2 + ty1 */
     for (int k = 0; k < 2; k++) {
       uint8_t ia = (uint8_t)k, ic = (uint8_t)(k + 2), it = (uint8_t)(k + 4);
-      pl_val t1 = op_rat_mul_vals(
-          t, pl_app_args(pl_ptr(t->vstack[base]))[ia],
-          pl_app_args(pl_ptr(t->vstack[base + 1]))[4], false);
+      pl_val t1 =
+          op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[ia],
+                          pl_app_args(pl_ptr(t->vstack[base + 1]))[4], false);
       pl_vpush(t, t1);
-      pl_val t2 = op_rat_mul_vals(
-          t, pl_app_args(pl_ptr(t->vstack[base]))[ic],
-          pl_app_args(pl_ptr(t->vstack[base + 1]))[5], false);
+      pl_val t2 =
+          op_rat_mul_vals(t, pl_app_args(pl_ptr(t->vstack[base]))[ic],
+                          pl_app_args(pl_ptr(t->vstack[base + 1]))[5], false);
       pl_vpush(t, t2);
       pl_val s1 = op_rat_add_vals(t, t->vstack[t->vsp - 2],
                                   t->vstack[t->vsp - 1], false);
       t->vsp -= 1;
       t->vstack[t->vsp - 1] = s1;
-      pl_val s2 = op_rat_add_vals(t, t->vstack[t->vsp - 1],
-                                  pl_app_args(pl_ptr(t->vstack[base]))[it],
-                                  false);
+      pl_val s2 =
+          op_rat_add_vals(t, t->vstack[t->vsp - 1],
+                          pl_app_args(pl_ptr(t->vstack[base]))[it], false);
       t->vstack[t->vsp - 1] = s2;
     }
   }
@@ -2257,7 +2280,8 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
       return (int)i;
   }
   /* Appended families start at the stable end of the original core table.
-   * Match opset and arity as well as name; appending must not move prior ops. */
+   * Match opset and arity as well as name; appending must not move prior ops.
+   */
   if (opset == 66 && pl_is_nat63(name)) {
     for (size_t i = pl_nops - PL_F32_OP_COUNT; i < pl_nops; i++)
       if (pl_ops[i].opset == 66 && pl_ops[i].argc == argc &&

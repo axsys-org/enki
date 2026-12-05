@@ -202,7 +202,11 @@ CPPFLAGS_ALL += -DPL_NOGFX $(shell $(PKG_CONFIG) --cflags nogfx shrine-input-sdl
 LDFLAGS_ALL := $(shell $(PKG_CONFIG) --libs nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n) $(LDFLAGS_ALL)
 PLAN_OBJS += $(BUILD_DIR)/pkg/nogfx/src/bridge.o
 ifeq ($(UNAME_S),Darwin)
+ifneq (,$(findstring clang,$(shell $(CC) --version 2>/dev/null)))
 LDFLAGS_ALL += -lc++ -mmacosx-version-min=26.0
+else
+LDFLAGS_ALL += -lstdc++ -mmacosx-version-min=26.0
+endif
 else
 LDFLAGS_ALL += -lstdc++
 endif

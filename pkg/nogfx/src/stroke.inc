@@ -61,8 +61,10 @@ V stroke_path(Ctx& c, const V& d) {
           break;
         }
         const auto& next = path.segments[j];
-        unsigned count = next.op == SF_LINE ? 1 : next.op == SF_QUAD ? 2 :
-                         next.op == SF_CUBIC ? 3 : 0;
+        unsigned count = next.op == SF_LINE    ? 1
+                         : next.op == SF_QUAD  ? 2
+                         : next.op == SF_CUBIC ? 3
+                                               : 0;
         require(count, "invalid stroke segment");
         for (unsigned k = 0; k < count; ++k) {
           auto q = point(next.p[k]);

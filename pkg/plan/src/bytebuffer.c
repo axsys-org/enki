@@ -530,13 +530,19 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
     pl_val bds = at(pr, 2);
     pl_val col = at(pr, 3);
     const char* err = NULL;
-    if (!err) err = bb_put_f32(s, dst + 48, at(m, 0)); /* a */
-    if (!err) err = bb_put_f32(s, dst + 52, at(m, 2)); /* c */
-    if (!err) err = bb_put_f32(s, dst + 56, at(m, 4)); /* tx */
+    if (!err)
+      err = bb_put_f32(s, dst + 48, at(m, 0)); /* a */
+    if (!err)
+      err = bb_put_f32(s, dst + 52, at(m, 2)); /* c */
+    if (!err)
+      err = bb_put_f32(s, dst + 56, at(m, 4)); /* tx */
     put_uint(dst + 60, 0, 4);
-    if (!err) err = bb_put_f32(s, dst + 64, at(m, 1)); /* b */
-    if (!err) err = bb_put_f32(s, dst + 68, at(m, 3)); /* d */
-    if (!err) err = bb_put_f32(s, dst + 72, at(m, 5)); /* ty */
+    if (!err)
+      err = bb_put_f32(s, dst + 64, at(m, 1)); /* b */
+    if (!err)
+      err = bb_put_f32(s, dst + 68, at(m, 3)); /* d */
+    if (!err)
+      err = bb_put_f32(s, dst + 72, at(m, 5)); /* ty */
     put_uint(dst + 76, 0, 4);
     for (size_t k = 0; k < 4 && !err; k++)
       err = bb_put_f32(s, dst + 80 + 4 * k, at(bds, k));
@@ -557,13 +563,19 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
       pl_val inv = at(cl, 0);
       pl_val rect = at(cl, 1);
       uint8_t* cdst = dst + 128u + 48u * ci;
-      if (!err) err = bb_put_f32(s, cdst + 0, at(inv, 0));
-      if (!err) err = bb_put_f32(s, cdst + 4, at(inv, 2));
-      if (!err) err = bb_put_f32(s, cdst + 8, at(inv, 4));
+      if (!err)
+        err = bb_put_f32(s, cdst + 0, at(inv, 0));
+      if (!err)
+        err = bb_put_f32(s, cdst + 4, at(inv, 2));
+      if (!err)
+        err = bb_put_f32(s, cdst + 8, at(inv, 4));
       put_uint(cdst + 12, 0, 4);
-      if (!err) err = bb_put_f32(s, cdst + 16, at(inv, 1));
-      if (!err) err = bb_put_f32(s, cdst + 20, at(inv, 3));
-      if (!err) err = bb_put_f32(s, cdst + 24, at(inv, 5));
+      if (!err)
+        err = bb_put_f32(s, cdst + 16, at(inv, 1));
+      if (!err)
+        err = bb_put_f32(s, cdst + 20, at(inv, 3));
+      if (!err)
+        err = bb_put_f32(s, cdst + 24, at(inv, 5));
       put_uint(cdst + 28, 0, 4);
       if (app_arity(rect, 4)) {
         for (size_t k = 0; k < 4 && !err; k++)

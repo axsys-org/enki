@@ -24,29 +24,29 @@ checks at an interactive world.
    controls, Enter/Space activates, Escape dismisses transient surfaces. Disabled
    actions report a reason. The Collections tab has 10,000 virtualized records;
    click Name to reverse sorting and drag its proportional scrollbar.
-2. In Windows, drag either title tab to raise/move its window, resize the active
+1. In Windows, drag either title tab to raise/move its window, resize the active
    utility with its grip, and open a confirmation or context menu. Drag in the
    marquee region, then drag the object toward the drop target. Hover Help for
    a tooltip; click it for a popover.
-3. In the workbench, expand the real authority and `/app` rows. Select a source
+1. In the workbench, expand the real authority and `/app` rows. Select a source
    definition and use Source/F7. Commands/F1 and Inspect/F6 use the existing
    typed-command route. F3 cycles presentation views, F4 shows provenance;
    Ctrl-F6 opens the second semantic view. Drag pane splitters and scrollbars.
-4. Select editor text and start a typed command. Open Paint or Shift-F2.
+1. Select editor text and start a typed command. Open Paint or Shift-F2.
    F2 switches Wireframe → Bevel → Workshop. Escape closes paint while keeping
    the underlying editor and acquisition. The original M9 operator flow remains
    in `M9_OPERATOR.md`; all its extension keys remain available outside paint.
-5. Alt-click a visible component to inspect its paint role. Pick a role/scope
+1. Alt-click a visible component to inspect its paint role. Pick a role/scope
    and edit a schema-generated parameter. Subtree scope applies to the picked
    component and its current descendants. Without a picked component it applies
    to the selected role. Session/window scope covers this demonstration window.
-6. Replace the source with the hatch function in `M10_MATERIAL_ABI.md`. Use
+1. Replace the source with the hatch function in `M10_MATERIAL_ABI.md`. Use
    Compile & preview, inspect the isolated tile, then Activate. Try subtree
    activation, then session activation. Text and hit geometry stay unchanged.
-7. Replace the return expression with `missing_symbol`, Compile, and observe the
+1. Replace the return expression with `missing_symbol`, Compile, and observe the
    real compiler diagnostic. The previous material stays active. Rollback swaps
    the previous material. F12 restores built-in Wireframe independently of source.
-8. Save from the toolbar. In a real world this commits
+1. Save from the toolbar. In a real world this commits
    `/<authority>/app/appearance/theme`; inspect that ordinary namespace record.
    Restart the same world to reload it. Only a source with a matching local
    trust receipt is automatically recompiled. A source edited elsewhere needs

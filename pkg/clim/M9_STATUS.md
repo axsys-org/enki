@@ -102,8 +102,7 @@ by the normalized native replay, not claimed as a complete manual CUA run.
 ## Reproduce
 
 From the repository root, build the SLJIT/no-gfx binary with the development shell.
-Then use `pkg/clim/tools/run.py --wisp build/nogfx-release-sljit/bin/wisp
---reaver ../reaver-two/src <test>`. Reuse the printed `--session` for subsequent
+Then use `pkg/clim/tools/run.py --wisp build/nogfx-release-sljit/bin/wisp --reaver ../reaver-two/src <test>`. Reuse the printed `--session` for subsequent
 runs; shader/font-dependent tests run inside `nix develop` with `--gpu` on the
 first native run. Do not run two tests concurrently in one session.
 

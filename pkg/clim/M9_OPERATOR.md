@@ -15,12 +15,12 @@ Tab changes pane focus; wheel scrolling moves the focused semantic/editor pane.
 ## A. Follow an occurrence to its implementation
 
 1. Click **Definition A** in the browser. The inspector says `Definition A`.
-2. Press **F4**. The upper-right pane shows its explanation, including the
+1. Press **F4**. The upper-right pane shows its explanation, including the
    selected `definition-text` presenter and rejected candidates.
-3. Click **Presenter definition-text @ 1** in that explanation, then **F7**.
+1. Click **Presenter definition-text @ 1** in that explanation, then **F7**.
    The existing editor opens the actual source. The status names the local
    overlay and base revision. This uses the registered Edit definition command.
-4. To inspect any trace field structurally, click it and press **F3** to cycle
+1. To inspect any trace field structurally, click it and press **F3** to cycle
    the ordinary inspector to **Raw**. Raw bypasses authored presenters.
 
 ## B. Author the dependency view
@@ -40,31 +40,31 @@ result presenter as one atomic candidate set. They may also be authored as
 separate descriptor lists if desired.
 
 1. Select all text in the source editor and paste that expression.
-2. Press **F9**. The secondary pane displays an actual candidate rendering.
+1. Press **F9**. The secondary pane displays an actual candidate rendering.
    The status names `dependency-lab`, the base revision and the activation key.
    At least two distinct matching objects are used; the active registry has
    not changed.
-3. Press **F10**. Click **Definition A** in the browser. Press **F3** twice
+1. Press **F10**. Click **Definition A** in the browser. Press **F3** twice
    (`Summary → Raw → dependencies`). The graph contains ordinary presented
    definitions and reference edges, including H's self-loop.
-4. Press **Ctrl-F6** to open the same semantic value as an independent textual
+1. Press **Ctrl-F6** to open the same semantic value as an independent textual
    presentation. To keep D as the second endpoint, click browser **Definition D**,
    press Ctrl-F6, then click browser **Definition A** again.
 
 ## C. Compose typed interactions
 
 1. Press **F1**, use Up/Down to choose **Find dependency path**, then Enter.
-2. Click A's node in the graph, then `Definition D` in the textual second pane.
+1. Click A's node in the graph, then `Definition D` in the textual second pane.
    Eligible records are highlighted and acquired values appear in the bottom
    prompt. Press Enter. The result is `A → B → D` (the deterministic shortest
    path); its nodes are ordinary Definition presentations.
-3. Open F1, choose **Inspect definition**, select D in the result, press Enter.
-4. Return to browser A and the dependencies view. Start Find dependency path
+1. Open F1, choose **Inspect definition**, select D in the result, press Enter.
+1. Return to browser A and the dependencies view. Start Find dependency path
    again and click the `-> B` edge. It is ineligible before a translator exists.
-5. Click the source editor; replace its text with the exact contents of
+1. Click the source editor; replace its text with the exact contents of
    [`extensions/reference-target.rvr`](extensions/reference-target.rvr).
    F9 previews, F10 activates. Any active acquisition is explicitly cancelled.
-6. Restart Find dependency path and click the edge. The prompt identifies
+1. Restart Find dependency path and click the edge. The prompt identifies
    **Definition B**. Equal-ranked translators, if added, open a choice menu;
    Up/Down and Enter select explicitly. Escape cancels acquisition.
 
@@ -73,17 +73,17 @@ separate descriptor lists if desired.
 1. Click the dependency graph's heading, then F4. Follow its graph presenter
    definition to its source just as in Scene A. Translator definitions also
    appear as semantic candidates in the generic trace.
-2. Replace the editor contents with
+1. Replace the editor contents with
    [`extensions/metapresenter.rvr`](extensions/metapresenter.rvr), then F9/F10.
-3. Click the dependency graph heading and press F4 again. The explanation is
+1. Click the dependency graph heading and press F4 again. The explanation is
    now the newly authored **Provenance** graph, with scope, selected and
    shadowed definition nodes.
-4. Click that graph's **Provenance** heading and press F4. Its explanation now
+1. Click that graph's **Provenance** heading and press F4. Its explanation now
    includes **Presenter compact-provenance** as a normal definition node.
-5. Click that definition node and press F7. The editor opens the source that
+1. Click that definition node and press F7. The editor opens the source that
    just rendered the explanation. Change the literal `Provenance` to
    `Edited provenance` in that buffer. F9/F10.
-6. Explain the explanation again. Its title changes and its selected presenter
+1. Explain the explanation again. Its title changes and its selected presenter
    identifies the newly activated revision. The automated replay checks revision
    4 after the three initial activations and this edit. No restart occurs.
 

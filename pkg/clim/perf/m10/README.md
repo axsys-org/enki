@@ -39,5 +39,4 @@ one intentional failure), 100 cache hits, one binary cache entry, three retained
 metallibs, and zero live native resources at exit. These are different processes
 from the interaction benchmark.
 
-Reproduce with `ui-performance --gpu --profile --measure-memory
---forbid-readback`, then `tools/ui-report.py SESSION --machine DESCRIPTION`.
+Reproduce with `ui-performance --gpu --profile --measure-memory --forbid-readback`, then `tools/ui-report.py SESSION --machine DESCRIPTION`.

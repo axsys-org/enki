@@ -175,7 +175,6 @@ The no-readback replay, focus/resize/reopen lifecycle test and full workbench
 editing/saving/inspection/registry acceptance also passed. The 1× and 2×
 playground golden captures have zero differing channel values.
 
-
 ## Mutable byte-buffer uploads
 
 Measured on 2026-11-27 with the same release SLJIT/Metal workbench interaction

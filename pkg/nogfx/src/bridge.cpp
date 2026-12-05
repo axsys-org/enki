@@ -873,8 +873,7 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       size_t gcount = length(at(d, 1));
       const sf_gid* gids = c.array<sf_gid>(at(d, 1));
       sf_font* font = (sf_font*)p->ptr;
-      uint64_t opt_key =
-          (uint64_t(input.kind) << 32) | uint64_t(input.palette);
+      uint64_t opt_key = (uint64_t(input.kind) << 32) | uint64_t(input.palette);
       auto& fc = font_glyph_cache[font][opt_key];
       std::vector<sf_gid> missing;
       if (!fc.has_encoding || gcount > 0) {
@@ -1349,7 +1348,8 @@ struct ShrinePerfState {
 static ShrinePerfState g_perf;
 static inline uint64_t perf_now_ns() {
   using namespace std::chrono;
-  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch())
+      .count();
 }
 static ng_reply* call_impl(const char* name, ng_handle* const* handles,
                            size_t count, const uint8_t* data, size_t size,
@@ -1376,7 +1376,9 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
     // Share affinity metadata with the PLAN dispatcher. CPU text analysis
     // must remain callable from a foot/worker as well as the root actor.
     bool local = false;
-#define NG_OP(op, ui) if (strcmp(name, op) == 0) local = !(ui);
+#define NG_OP(op, ui)                                                          \
+  if (strcmp(name, op) == 0)                                                   \
+    local = !(ui);
 #include "../include/ops.def"
 #include "../include/buffer_ops.def"
 #undef NG_OP
@@ -1408,7 +1410,8 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
     } else if (name[0] == 'G') {
       if (!strcmp(name, "GfxResetCommandPool")) {
         g_perf.t_frame_start = perf_t0;
-        if (g_perf.t_wake && perf_t0 > g_perf.t_wake && (perf_t0 - g_perf.t_wake) < 200000000ULL)
+        if (g_perf.t_wake && perf_t0 > g_perf.t_wake &&
+            (perf_t0 - g_perf.t_wake) < 200000000ULL)
           g_perf.foil_pre_ns += (perf_t0 - g_perf.t_wake);
         g_perf.cur_draws = 0;
         g_perf.cur_prims = 0;
@@ -1455,7 +1458,8 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
             if (g_perf.cur_admitted && act > g_perf.admit_max_ns)
               g_perf.admit_max_ns = act;
           }
-          if (g_perf.t_prev_done && (perf_t1 - g_perf.t_prev_done) < 200000000ULL) {
+          if (g_perf.t_prev_done &&
+              (perf_t1 - g_perf.t_prev_done) < 200000000ULL) {
             g_perf.cadence_ns += (perf_t1 - g_perf.t_prev_done);
             g_perf.cadence_frames++;
           }
@@ -1470,48 +1474,56 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
           if (g_perf.total_frames == 1 || g_perf.frames >= 60) {
             double n = (double)g_perf.frames;
             double cad_ms = g_perf.cadence_frames
-                ? (double)g_perf.cadence_ns / (1e6 * (double)g_perf.cadence_frames)
-                : (double)g_perf.active_ns / (1e6 * n);
+                                ? (double)g_perf.cadence_ns /
+                                      (1e6 * (double)g_perf.cadence_frames)
+                                : (double)g_perf.active_ns / (1e6 * n);
             double fps = cad_ms > 0.01 ? 1000.0 / cad_ms : 0.0;
             double p99_ms = 0.0;
             if (g_perf.frame_active_n > 0) {
               uint64_t sorted[64];
               uint32_t m = g_perf.frame_active_n;
-              for (uint32_t i = 0; i < m; ++i) sorted[i] = g_perf.frame_active_ns[i];
+              for (uint32_t i = 0; i < m; ++i)
+                sorted[i] = g_perf.frame_active_ns[i];
               for (uint32_t i = 1; i < m; ++i) {
                 uint64_t v = sorted[i];
                 uint32_t j = i;
-                while (j > 0 && sorted[j - 1] > v) { sorted[j] = sorted[j - 1]; --j; }
+                while (j > 0 && sorted[j - 1] > v) {
+                  sorted[j] = sorted[j - 1];
+                  --j;
+                }
                 sorted[j] = v;
               }
               uint32_t p99_idx = (m * 99) / 100;
-              if (p99_idx >= m) p99_idx = m - 1;
+              if (p99_idx >= m)
+                p99_idx = m - 1;
               p99_ms = (double)sorted[p99_idx] / 1e6;
             }
             double idle_ms = g_perf.gpu_idle_frames
-                ? (double)g_perf.gpu_idle_ns / (1e6 * (double)g_perf.gpu_idle_frames)
-                : 0.0;
-            fprintf(stderr,
-                    "[ShrinePerf] #%u n=%u cadence=%.2fms(%.1ffps) active=%.2fms p99=%.2fms "
-                    "admit_max=%.2fms foil=%.2fms acq=%.2fms enc=%.2fms up=%.2fms "
-                    "gpu_wait=%.2fms gpu_idle=%.2fms polls=%.1f draws=%.1f prims=%.0f "
-                    "rebuild=%u shift=%u\n",
-                    g_perf.total_frames, g_perf.frames, cad_ms, fps,
-                    (double)g_perf.active_ns / (1e6 * n), p99_ms,
-                    (double)g_perf.admit_max_ns / 1e6,
-                    (double)g_perf.foil_pre_ns / (1e6 * n),
-                    (double)g_perf.acq_ns / (1e6 * n),
-                    (double)g_perf.enc_ns / (1e6 * n),
-                    (double)g_perf.upload_ns / (1e6 * n),
-                    (double)g_perf.gpu_wait_ns / (1e6 * n),
-                    idle_ms,
-                    (double)g_perf.sum_polls / n,
-                    (double)g_perf.sum_draws / n,
-                    (double)g_perf.sum_prims / n,
-                    g_perf.rebuilds, g_perf.shifts);
+                                 ? (double)g_perf.gpu_idle_ns /
+                                       (1e6 * (double)g_perf.gpu_idle_frames)
+                                 : 0.0;
+            fprintf(
+                stderr,
+                "[ShrinePerf] #%u n=%u cadence=%.2fms(%.1ffps) active=%.2fms "
+                "p99=%.2fms "
+                "admit_max=%.2fms foil=%.2fms acq=%.2fms enc=%.2fms up=%.2fms "
+                "gpu_wait=%.2fms gpu_idle=%.2fms polls=%.1f draws=%.1f "
+                "prims=%.0f "
+                "rebuild=%u shift=%u\n",
+                g_perf.total_frames, g_perf.frames, cad_ms, fps,
+                (double)g_perf.active_ns / (1e6 * n), p99_ms,
+                (double)g_perf.admit_max_ns / 1e6,
+                (double)g_perf.foil_pre_ns / (1e6 * n),
+                (double)g_perf.acq_ns / (1e6 * n),
+                (double)g_perf.enc_ns / (1e6 * n),
+                (double)g_perf.upload_ns / (1e6 * n),
+                (double)g_perf.gpu_wait_ns / (1e6 * n), idle_ms,
+                (double)g_perf.sum_polls / n, (double)g_perf.sum_draws / n,
+                (double)g_perf.sum_prims / n, g_perf.rebuilds, g_perf.shifts);
             fflush(stderr);
             g_perf.foil_pre_ns = g_perf.acq_ns = g_perf.enc_ns = 0;
-            g_perf.upload_ns = g_perf.gpu_wait_ns = g_perf.gpu_idle_ns = g_perf.active_ns = 0;
+            g_perf.upload_ns = g_perf.gpu_wait_ns = g_perf.gpu_idle_ns =
+                g_perf.active_ns = 0;
             g_perf.gpu_idle_frames = g_perf.frame_active_n = 0;
             g_perf.admit_max_ns = 0;
             g_perf.cadence_ns = 0;

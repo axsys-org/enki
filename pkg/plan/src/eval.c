@@ -799,19 +799,19 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
 #endif
   };
   static void* const ret_tbl[PL_F_KIND_COUNT] = {
-      [PL_F_UPDATE] = &&ret_update, [PL_F_APPLY] = &&ret_apply,
-      [PL_F_SEQ] = &&ret_seq,       [PL_F_KAL] = &&ret_kal,
-      [PL_F_KAPP] = &&ret_kapp,     [PL_F_OPENT] = &&ret_opent,
-      [PL_F_OPARG] = &&ret_oparg,   [PL_F_OPDEEP] = &&ret_opdeep,
-      [PL_F_NF] = &&ret_nf,         [PL_F_NFOBJ] = &&ret_nfobj,
-      [PL_F_EXEC] = &&ret_exec,     [PL_F_EXECV] = &&ret_exec,
-      [PL_F_UPD] = &&ret_upd,       [PL_F_TRY] = &&ret_try,
-      [PL_F_TRY_TIMED] = &&ret_try,
-      [PL_F_JUDGE] = &&ret_judge,   [PL_F_NIL] = &&ret_nil,
-      [PL_F_PROF] = &&ret_prof,     [PL_F_APPLYN] = &&ret_applyn,
-      [PL_F_MEMO] = &&ret_memo,     [PL_F_HOST] = &&ret_host,
-      [PL_F_STRICT] = &&ret_strict, [PL_F_OPHOST] = &&ret_ophost,
-      [PL_F_CAPS] = &&ret_caps,     [PL_F_CAPITEM] = &&ret_capitem,
+      [PL_F_UPDATE] = &&ret_update,   [PL_F_APPLY] = &&ret_apply,
+      [PL_F_SEQ] = &&ret_seq,         [PL_F_KAL] = &&ret_kal,
+      [PL_F_KAPP] = &&ret_kapp,       [PL_F_OPENT] = &&ret_opent,
+      [PL_F_OPARG] = &&ret_oparg,     [PL_F_OPDEEP] = &&ret_opdeep,
+      [PL_F_NF] = &&ret_nf,           [PL_F_NFOBJ] = &&ret_nfobj,
+      [PL_F_EXEC] = &&ret_exec,       [PL_F_EXECV] = &&ret_exec,
+      [PL_F_UPD] = &&ret_upd,         [PL_F_TRY] = &&ret_try,
+      [PL_F_TRY_TIMED] = &&ret_try,   [PL_F_JUDGE] = &&ret_judge,
+      [PL_F_NIL] = &&ret_nil,         [PL_F_PROF] = &&ret_prof,
+      [PL_F_APPLYN] = &&ret_applyn,   [PL_F_MEMO] = &&ret_memo,
+      [PL_F_HOST] = &&ret_host,       [PL_F_STRICT] = &&ret_strict,
+      [PL_F_OPHOST] = &&ret_ophost,   [PL_F_CAPS] = &&ret_caps,
+      [PL_F_CAPITEM] = &&ret_capitem,
   };
 
   if (entry == PL_RES_RETURN)

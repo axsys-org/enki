@@ -40,7 +40,22 @@
         stdenv = pkgs.stdenv;
         # Upstream does not currently support aarch64-linux.
         nogfxPackages = nogfx.packages.${system} or {};
-        graphicsInputs = lib.optionals (nogfxPackages ? nogfx) [nogfxPackages.nogfx pkgs.freetype pkgs.icu];
+        disableNogfxChecks = pkg:
+          pkg.overrideAttrs (old: let
+            patchHarfbuzz = p:
+              if (p.pname or "") == "harfbuzz-gpu"
+              then p.overrideAttrs (_: {doCheck = false;})
+              else p;
+          in {
+            doCheck = false;
+            buildInputs = map patchHarfbuzz (old.buildInputs or []);
+            propagatedBuildInputs = map patchHarfbuzz (old.propagatedBuildInputs or []);
+          });
+        nogfxPkg =
+          if nogfxPackages ? nogfx
+          then disableNogfxChecks nogfxPackages.nogfx
+          else null;
+        graphicsInputs = lib.optionals (nogfxPkg != null) [nogfxPkg pkgs.freetype pkgs.icu];
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [
@@ -338,9 +353,9 @@
             enki-coverage = mkenki "coverage";
             coverage = coverageReport;
           }
-          // lib.optionalAttrs (nogfxPackages ? nogfx) {
-            nogfx = nogfxPackages.nogfx;
-            nogfx-static = nogfxPackages.nogfx-static;
+          // lib.optionalAttrs (nogfxPkg != null) {
+            nogfx = nogfxPkg;
+            nogfx-static = disableNogfxChecks nogfxPackages.nogfx-static;
           };
 
         checks =

@@ -51,221 +51,431 @@ static pl_aot_prim aot_primitive(const pl_op_t* o, const pl_opdesc** desc) {
     return AP_NONE;
   *desc = d;
   switch (d->name) {
-  case ax_s3('I', 'n', 'c'): return AP_Inc;
-  case ax_s3('D', 'e', 'c'): return AP_Dec;
-  case ax_s3('A', 'd', 'd'): return AP_Add;
-  case ax_s3('S', 'u', 'b'): return AP_Sub;
-  case ax_s3('M', 'u', 'l'): return AP_Mul;
-  case ax_s3('D', 'i', 'v'): return AP_Div;
-  case ax_s3('M', 'o', 'd'): return AP_Mod;
-  case ax_s3('R', 's', 'h'): return AP_Rsh;
-  case ax_s3('L', 's', 'h'): return AP_Lsh;
-  case ax_s4('T', 'e', 's', 't'): return AP_Test;
-  case ax_s3('N', 'i', 'b'): return AP_Nib;
-  case ax_s5('L', 'o', 'a', 'd', '8'): return AP_Load8;
-  case ax_s7('L', 'o', 'a', 'd', 'V', 'a', 'r'): return AP_LoadVar;
-  case ax_s6('S', 't', 'o', 'r', 'e', '8'): return AP_Store8;
-  case ax_s3('S', 'e', 't'): return AP_Set;
-  case ax_s5('C', 'l', 'e', 'a', 'r'): return AP_Clear;
-  case ax_s3('B', 'e', 'x'): return AP_Bex;
-  case ax_s6('T', 'r', 'u', 'n', 'c', '8'): return AP_Trunc8;
-  case ax_s7('T', 'r', 'u', 'n', 'c', '1', '6'): return AP_Trunc16;
-  case ax_s7('T', 'r', 'u', 'n', 'c', '3', '2'): return AP_Trunc32;
-  case ax_s7('T', 'r', 'u', 'n', 'c', '6', '4'): return AP_Trunc64;
-  case ax_s5('T', 'r', 'u', 'n', 'c'): return AP_Trunc;
-  case ax_s4('B', 'i', 't', 's'): return AP_Bits;
-  case ax_s5('B', 'y', 't', 'e', 's'): return AP_Bytes;
-  case ax_s3('N', 'i', 'l'): return AP_Nil;
-  case ax_s5('T', 'r', 'u', 't', 'h'): return AP_Truth;
-  case ax_s2('E', 'q'): return AP_Eq;
-  case ax_s2('N', 'e'): return AP_Ne;
-  case ax_s2('L', 't'): return AP_Lt;
-  case ax_s2('L', 'e'): return AP_Le;
-  case ax_s2('G', 't'): return AP_Gt;
-  case ax_s2('G', 'e'): return AP_Ge;
-  case ax_s3('C', 'm', 'p'): return AP_Cmp;
-  case ax_s3('N', 'a', 't'): return AP_Nat;
-  case ax_s4('T', 'y', 'p', 'e'): return AP_Type;
-  case ax_s5('I', 's', 'P', 'i', 'n'): return AP_IsPin;
-  case ax_s5('I', 's', 'L', 'a', 'w'): return AP_IsLaw;
-  case ax_s5('I', 's', 'A', 'p', 'p'): return AP_IsApp;
-  case ax_s5('I', 's', 'N', 'a', 't'): return AP_IsNat;
-  case ax_s5('A', 'r', 'i', 't', 'y'): return AP_Arity;
-  case ax_s4('N', 'a', 'm', 'e'): return AP_Name;
-  case ax_s4('B', 'o', 'd', 'y'): return AP_Body;
-  case ax_s5('U', 'n', 'p', 'i', 'n'): return AP_Unpin;
-  case ax_s2('H', 'd'): return AP_Hd;
-  case ax_s2('S', 'z'): return AP_Sz;
-  case ax_s4('L', 'a', 's', 't'): return AP_Last;
-  case ax_s2('I', 'x'): return AP_Ix;
-  case ax_s3('I', 'x', '0'): return AP_Ix0;
-  case ax_s3('I', 'x', '1'): return AP_Ix1;
-  case ax_s3('I', 'x', '2'): return AP_Ix2;
-  case ax_s3('I', 'x', '3'): return AP_Ix3;
-  case ax_s3('I', 'x', '4'): return AP_Ix4;
-  case ax_s3('I', 'x', '5'): return AP_Ix5;
-  case ax_s3('I', 'x', '6'): return AP_Ix6;
-  case ax_s3('I', 'x', '7'): return AP_Ix7;
-  case ax_s2('O', 'r'): return AP_Or;
-  case ax_s3('N', 'o', 'r'): return AP_Nor;
-  case ax_s3('A', 'n', 'd'): return AP_And;
-  case ax_s2('I', 'f'): return AP_If;
-  case ax_s3('I', 'f', 'z'): return AP_Ifz;
-  case ax_s3('S', 'e', 'q'): return AP_Seq;
-  case ax_s4('S', 'e', 'q', '2'): return AP_Seq2;
-  case ax_s4('S', 'e', 'q', '3'): return AP_Seq3;
-  case ax_s4('C', 'a', 's', 'e'): return AP_Case;
-  case ax_s5('C', 'a', 's', 'e', '2'): return AP_Case2;
-  case ax_s5('C', 'a', 's', 'e', '3'): return AP_Case3;
-  case ax_s5('C', 'a', 's', 'e', '4'): return AP_Case4;
-  case ax_s5('C', 'a', 's', 'e', '5'): return AP_Case5;
-  case ax_s5('C', 'a', 's', 'e', '6'): return AP_Case6;
-  case ax_s5('C', 'a', 's', 'e', '7'): return AP_Case7;
-  case ax_s5('C', 'a', 's', 'e', '8'): return AP_Case8;
-  case ax_s5('C', 'a', 's', 'e', '9'): return AP_Case9;
-  case ax_s6('C', 'a', 's', 'e', '1', '0'): return AP_Case10;
-  case ax_s6('C', 'a', 's', 'e', '1', '1'): return AP_Case11;
-  case ax_s6('C', 'a', 's', 'e', '1', '2'): return AP_Case12;
-  case ax_s6('C', 'a', 's', 'e', '1', '3'): return AP_Case13;
-  case ax_s6('C', 'a', 's', 'e', '1', '4'): return AP_Case14;
-  case ax_s6('C', 'a', 's', 'e', '1', '5'): return AP_Case15;
-  case ax_s6('C', 'a', 's', 'e', '1', '6'): return AP_Case16;
-  case ax_s5('F', 'o', 'r', 'c', 'e'): return AP_Force;
-  case ax_s7('D', 'e', 'e', 'p', 'S', 'e', 'q'): return AP_DeepSeq;
-  case ax_s5('E', 'q', 'u', 'a', 'l'): return AP_Equal;
-  case ax_s6('F', '3', '2', 'A', 'd', 'd'): return AP_F32Add;
-  case ax_s6('F', '3', '2', 'S', 'u', 'b'): return AP_F32Sub;
-  case ax_s6('F', '3', '2', 'M', 'u', 'l'): return AP_F32Mul;
-  case ax_s6('F', '3', '2', 'D', 'i', 'v'): return AP_F32Div;
-  case ax_s6('F', '3', '2', 'F', 'm', 'a'): return AP_F32Fma;
-  case ax_s6('F', '3', '2', 'N', 'e', 'g'): return AP_F32Neg;
-  case ax_s6('F', '3', '2', 'A', 'b', 's'): return AP_F32Abs;
-  case ax_s6('F', '3', '2', 'M', 'i', 'n'): return AP_F32Min;
-  case ax_s6('F', '3', '2', 'M', 'a', 'x'): return AP_F32Max;
-  case ax_s7('F', '3', '2', 'S', 'q', 'r', 't'): return AP_F32Sqrt;
-  case ax_s7('F', '3', '2', 'F', 'l', 'o', 'r'): return AP_F32Flor;
-  case ax_s7('F', '3', '2', 'C', 'e', 'i', 'l'): return AP_F32Ceil;
-  case ax_s7('F', '3', '2', 'T', 'r', 'n', 'c'): return AP_F32Trnc;
-  case ax_s6('F', '3', '2', 'R', 'n', 'd'): return AP_F32Rnd;
-  case ax_s5('F', '3', '2', 'E', 'q'): return AP_F32Eq;
-  case ax_s5('F', '3', '2', 'L', 't'): return AP_F32Lt;
-  case ax_s5('F', '3', '2', 'L', 'e'): return AP_F32Le;
-  case ax_s6('F', '3', '2', 'C', 'm', 'p'): return AP_F32Cmp;
-  case ax_s6('F', '3', '2', 'N', 'a', 't'): return AP_F32Nat;
-  case ax_s7('F', '3', '2', 'N', 'e', 'g', 'N'): return AP_F32NegN;
-  case ax_s6('F', '3', '2', 'R', 'a', 't'): return AP_F32Rat;
-  case ax_s6('F', '3', '2', 'T', 'o', 'N'): return AP_F32ToN;
-  default: return AP_NONE;
+  case ax_s3('I', 'n', 'c'):
+    return AP_Inc;
+  case ax_s3('D', 'e', 'c'):
+    return AP_Dec;
+  case ax_s3('A', 'd', 'd'):
+    return AP_Add;
+  case ax_s3('S', 'u', 'b'):
+    return AP_Sub;
+  case ax_s3('M', 'u', 'l'):
+    return AP_Mul;
+  case ax_s3('D', 'i', 'v'):
+    return AP_Div;
+  case ax_s3('M', 'o', 'd'):
+    return AP_Mod;
+  case ax_s3('R', 's', 'h'):
+    return AP_Rsh;
+  case ax_s3('L', 's', 'h'):
+    return AP_Lsh;
+  case ax_s4('T', 'e', 's', 't'):
+    return AP_Test;
+  case ax_s3('N', 'i', 'b'):
+    return AP_Nib;
+  case ax_s5('L', 'o', 'a', 'd', '8'):
+    return AP_Load8;
+  case ax_s7('L', 'o', 'a', 'd', 'V', 'a', 'r'):
+    return AP_LoadVar;
+  case ax_s6('S', 't', 'o', 'r', 'e', '8'):
+    return AP_Store8;
+  case ax_s3('S', 'e', 't'):
+    return AP_Set;
+  case ax_s5('C', 'l', 'e', 'a', 'r'):
+    return AP_Clear;
+  case ax_s3('B', 'e', 'x'):
+    return AP_Bex;
+  case ax_s6('T', 'r', 'u', 'n', 'c', '8'):
+    return AP_Trunc8;
+  case ax_s7('T', 'r', 'u', 'n', 'c', '1', '6'):
+    return AP_Trunc16;
+  case ax_s7('T', 'r', 'u', 'n', 'c', '3', '2'):
+    return AP_Trunc32;
+  case ax_s7('T', 'r', 'u', 'n', 'c', '6', '4'):
+    return AP_Trunc64;
+  case ax_s5('T', 'r', 'u', 'n', 'c'):
+    return AP_Trunc;
+  case ax_s4('B', 'i', 't', 's'):
+    return AP_Bits;
+  case ax_s5('B', 'y', 't', 'e', 's'):
+    return AP_Bytes;
+  case ax_s3('N', 'i', 'l'):
+    return AP_Nil;
+  case ax_s5('T', 'r', 'u', 't', 'h'):
+    return AP_Truth;
+  case ax_s2('E', 'q'):
+    return AP_Eq;
+  case ax_s2('N', 'e'):
+    return AP_Ne;
+  case ax_s2('L', 't'):
+    return AP_Lt;
+  case ax_s2('L', 'e'):
+    return AP_Le;
+  case ax_s2('G', 't'):
+    return AP_Gt;
+  case ax_s2('G', 'e'):
+    return AP_Ge;
+  case ax_s3('C', 'm', 'p'):
+    return AP_Cmp;
+  case ax_s3('N', 'a', 't'):
+    return AP_Nat;
+  case ax_s4('T', 'y', 'p', 'e'):
+    return AP_Type;
+  case ax_s5('I', 's', 'P', 'i', 'n'):
+    return AP_IsPin;
+  case ax_s5('I', 's', 'L', 'a', 'w'):
+    return AP_IsLaw;
+  case ax_s5('I', 's', 'A', 'p', 'p'):
+    return AP_IsApp;
+  case ax_s5('I', 's', 'N', 'a', 't'):
+    return AP_IsNat;
+  case ax_s5('A', 'r', 'i', 't', 'y'):
+    return AP_Arity;
+  case ax_s4('N', 'a', 'm', 'e'):
+    return AP_Name;
+  case ax_s4('B', 'o', 'd', 'y'):
+    return AP_Body;
+  case ax_s5('U', 'n', 'p', 'i', 'n'):
+    return AP_Unpin;
+  case ax_s2('H', 'd'):
+    return AP_Hd;
+  case ax_s2('S', 'z'):
+    return AP_Sz;
+  case ax_s4('L', 'a', 's', 't'):
+    return AP_Last;
+  case ax_s2('I', 'x'):
+    return AP_Ix;
+  case ax_s3('I', 'x', '0'):
+    return AP_Ix0;
+  case ax_s3('I', 'x', '1'):
+    return AP_Ix1;
+  case ax_s3('I', 'x', '2'):
+    return AP_Ix2;
+  case ax_s3('I', 'x', '3'):
+    return AP_Ix3;
+  case ax_s3('I', 'x', '4'):
+    return AP_Ix4;
+  case ax_s3('I', 'x', '5'):
+    return AP_Ix5;
+  case ax_s3('I', 'x', '6'):
+    return AP_Ix6;
+  case ax_s3('I', 'x', '7'):
+    return AP_Ix7;
+  case ax_s2('O', 'r'):
+    return AP_Or;
+  case ax_s3('N', 'o', 'r'):
+    return AP_Nor;
+  case ax_s3('A', 'n', 'd'):
+    return AP_And;
+  case ax_s2('I', 'f'):
+    return AP_If;
+  case ax_s3('I', 'f', 'z'):
+    return AP_Ifz;
+  case ax_s3('S', 'e', 'q'):
+    return AP_Seq;
+  case ax_s4('S', 'e', 'q', '2'):
+    return AP_Seq2;
+  case ax_s4('S', 'e', 'q', '3'):
+    return AP_Seq3;
+  case ax_s4('C', 'a', 's', 'e'):
+    return AP_Case;
+  case ax_s5('C', 'a', 's', 'e', '2'):
+    return AP_Case2;
+  case ax_s5('C', 'a', 's', 'e', '3'):
+    return AP_Case3;
+  case ax_s5('C', 'a', 's', 'e', '4'):
+    return AP_Case4;
+  case ax_s5('C', 'a', 's', 'e', '5'):
+    return AP_Case5;
+  case ax_s5('C', 'a', 's', 'e', '6'):
+    return AP_Case6;
+  case ax_s5('C', 'a', 's', 'e', '7'):
+    return AP_Case7;
+  case ax_s5('C', 'a', 's', 'e', '8'):
+    return AP_Case8;
+  case ax_s5('C', 'a', 's', 'e', '9'):
+    return AP_Case9;
+  case ax_s6('C', 'a', 's', 'e', '1', '0'):
+    return AP_Case10;
+  case ax_s6('C', 'a', 's', 'e', '1', '1'):
+    return AP_Case11;
+  case ax_s6('C', 'a', 's', 'e', '1', '2'):
+    return AP_Case12;
+  case ax_s6('C', 'a', 's', 'e', '1', '3'):
+    return AP_Case13;
+  case ax_s6('C', 'a', 's', 'e', '1', '4'):
+    return AP_Case14;
+  case ax_s6('C', 'a', 's', 'e', '1', '5'):
+    return AP_Case15;
+  case ax_s6('C', 'a', 's', 'e', '1', '6'):
+    return AP_Case16;
+  case ax_s5('F', 'o', 'r', 'c', 'e'):
+    return AP_Force;
+  case ax_s7('D', 'e', 'e', 'p', 'S', 'e', 'q'):
+    return AP_DeepSeq;
+  case ax_s5('E', 'q', 'u', 'a', 'l'):
+    return AP_Equal;
+  case ax_s6('F', '3', '2', 'A', 'd', 'd'):
+    return AP_F32Add;
+  case ax_s6('F', '3', '2', 'S', 'u', 'b'):
+    return AP_F32Sub;
+  case ax_s6('F', '3', '2', 'M', 'u', 'l'):
+    return AP_F32Mul;
+  case ax_s6('F', '3', '2', 'D', 'i', 'v'):
+    return AP_F32Div;
+  case ax_s6('F', '3', '2', 'F', 'm', 'a'):
+    return AP_F32Fma;
+  case ax_s6('F', '3', '2', 'N', 'e', 'g'):
+    return AP_F32Neg;
+  case ax_s6('F', '3', '2', 'A', 'b', 's'):
+    return AP_F32Abs;
+  case ax_s6('F', '3', '2', 'M', 'i', 'n'):
+    return AP_F32Min;
+  case ax_s6('F', '3', '2', 'M', 'a', 'x'):
+    return AP_F32Max;
+  case ax_s7('F', '3', '2', 'S', 'q', 'r', 't'):
+    return AP_F32Sqrt;
+  case ax_s7('F', '3', '2', 'F', 'l', 'o', 'r'):
+    return AP_F32Flor;
+  case ax_s7('F', '3', '2', 'C', 'e', 'i', 'l'):
+    return AP_F32Ceil;
+  case ax_s7('F', '3', '2', 'T', 'r', 'n', 'c'):
+    return AP_F32Trnc;
+  case ax_s6('F', '3', '2', 'R', 'n', 'd'):
+    return AP_F32Rnd;
+  case ax_s5('F', '3', '2', 'E', 'q'):
+    return AP_F32Eq;
+  case ax_s5('F', '3', '2', 'L', 't'):
+    return AP_F32Lt;
+  case ax_s5('F', '3', '2', 'L', 'e'):
+    return AP_F32Le;
+  case ax_s6('F', '3', '2', 'C', 'm', 'p'):
+    return AP_F32Cmp;
+  case ax_s6('F', '3', '2', 'N', 'a', 't'):
+    return AP_F32Nat;
+  case ax_s7('F', '3', '2', 'N', 'e', 'g', 'N'):
+    return AP_F32NegN;
+  case ax_s6('F', '3', '2', 'R', 'a', 't'):
+    return AP_F32Rat;
+  case ax_s6('F', '3', '2', 'T', 'o', 'N'):
+    return AP_F32ToN;
+  default:
+    return AP_NONE;
   }
 }
 
 static const char* aot_prim_name(pl_aot_prim p) {
   switch (p) {
-  case AP_Inc: return "AP_Inc";
-  case AP_Dec: return "AP_Dec";
-  case AP_Add: return "AP_Add";
-  case AP_Sub: return "AP_Sub";
-  case AP_Mul: return "AP_Mul";
-  case AP_Div: return "AP_Div";
-  case AP_Mod: return "AP_Mod";
-  case AP_Rsh: return "AP_Rsh";
-  case AP_Lsh: return "AP_Lsh";
-  case AP_Test: return "AP_Test";
-  case AP_Nib: return "AP_Nib";
-  case AP_Load8: return "AP_Load8";
-  case AP_LoadVar: return "AP_LoadVar";
-  case AP_Store8: return "AP_Store8";
-  case AP_Set: return "AP_Set";
-  case AP_Clear: return "AP_Clear";
-  case AP_Bex: return "AP_Bex";
-  case AP_Trunc8: return "AP_Trunc8";
-  case AP_Trunc16: return "AP_Trunc16";
-  case AP_Trunc32: return "AP_Trunc32";
-  case AP_Trunc64: return "AP_Trunc64";
-  case AP_Trunc: return "AP_Trunc";
-  case AP_Bits: return "AP_Bits";
-  case AP_Bytes: return "AP_Bytes";
-  case AP_Nil: return "AP_Nil";
-  case AP_Truth: return "AP_Truth";
-  case AP_Eq: return "AP_Eq";
-  case AP_Ne: return "AP_Ne";
-  case AP_Lt: return "AP_Lt";
-  case AP_Le: return "AP_Le";
-  case AP_Gt: return "AP_Gt";
-  case AP_Ge: return "AP_Ge";
-  case AP_Cmp: return "AP_Cmp";
-  case AP_Nat: return "AP_Nat";
-  case AP_Type: return "AP_Type";
-  case AP_IsPin: return "AP_IsPin";
-  case AP_IsLaw: return "AP_IsLaw";
-  case AP_IsApp: return "AP_IsApp";
-  case AP_IsNat: return "AP_IsNat";
-  case AP_Arity: return "AP_Arity";
-  case AP_Name: return "AP_Name";
-  case AP_Body: return "AP_Body";
-  case AP_Unpin: return "AP_Unpin";
-  case AP_Hd: return "AP_Hd";
-  case AP_Sz: return "AP_Sz";
-  case AP_Last: return "AP_Last";
-  case AP_Ix: return "AP_Ix";
-  case AP_Ix0: return "AP_Ix0";
-  case AP_Ix1: return "AP_Ix1";
-  case AP_Ix2: return "AP_Ix2";
-  case AP_Ix3: return "AP_Ix3";
-  case AP_Ix4: return "AP_Ix4";
-  case AP_Ix5: return "AP_Ix5";
-  case AP_Ix6: return "AP_Ix6";
-  case AP_Ix7: return "AP_Ix7";
-  case AP_Or: return "AP_Or";
-  case AP_Nor: return "AP_Nor";
-  case AP_And: return "AP_And";
-  case AP_If: return "AP_If";
-  case AP_Ifz: return "AP_Ifz";
-  case AP_Seq: return "AP_Seq";
-  case AP_Seq2: return "AP_Seq2";
-  case AP_Seq3: return "AP_Seq3";
-  case AP_Case: return "AP_Case";
-  case AP_Case2: return "AP_Case2";
-  case AP_Case3: return "AP_Case3";
-  case AP_Case4: return "AP_Case4";
-  case AP_Case5: return "AP_Case5";
-  case AP_Case6: return "AP_Case6";
-  case AP_Case7: return "AP_Case7";
-  case AP_Case8: return "AP_Case8";
-  case AP_Case9: return "AP_Case9";
-  case AP_Case10: return "AP_Case10";
-  case AP_Case11: return "AP_Case11";
-  case AP_Case12: return "AP_Case12";
-  case AP_Case13: return "AP_Case13";
-  case AP_Case14: return "AP_Case14";
-  case AP_Case15: return "AP_Case15";
-  case AP_Case16: return "AP_Case16";
-  case AP_Force: return "AP_Force";
-  case AP_DeepSeq: return "AP_DeepSeq";
-  case AP_Equal: return "AP_Equal";
-  case AP_F32Add: return "AP_F32Add";
-  case AP_F32Sub: return "AP_F32Sub";
-  case AP_F32Mul: return "AP_F32Mul";
-  case AP_F32Div: return "AP_F32Div";
-  case AP_F32Fma: return "AP_F32Fma";
-  case AP_F32Neg: return "AP_F32Neg";
-  case AP_F32Abs: return "AP_F32Abs";
-  case AP_F32Min: return "AP_F32Min";
-  case AP_F32Max: return "AP_F32Max";
-  case AP_F32Sqrt: return "AP_F32Sqrt";
-  case AP_F32Flor: return "AP_F32Flor";
-  case AP_F32Ceil: return "AP_F32Ceil";
-  case AP_F32Trnc: return "AP_F32Trnc";
-  case AP_F32Rnd: return "AP_F32Rnd";
-  case AP_F32Eq: return "AP_F32Eq";
-  case AP_F32Lt: return "AP_F32Lt";
-  case AP_F32Le: return "AP_F32Le";
-  case AP_F32Cmp: return "AP_F32Cmp";
-  case AP_F32Nat: return "AP_F32Nat";
-  case AP_F32NegN: return "AP_F32NegN";
-  case AP_F32Rat: return "AP_F32Rat";
-  case AP_F32ToN: return "AP_F32ToN";
-  default: return "AP_NONE";
+  case AP_Inc:
+    return "AP_Inc";
+  case AP_Dec:
+    return "AP_Dec";
+  case AP_Add:
+    return "AP_Add";
+  case AP_Sub:
+    return "AP_Sub";
+  case AP_Mul:
+    return "AP_Mul";
+  case AP_Div:
+    return "AP_Div";
+  case AP_Mod:
+    return "AP_Mod";
+  case AP_Rsh:
+    return "AP_Rsh";
+  case AP_Lsh:
+    return "AP_Lsh";
+  case AP_Test:
+    return "AP_Test";
+  case AP_Nib:
+    return "AP_Nib";
+  case AP_Load8:
+    return "AP_Load8";
+  case AP_LoadVar:
+    return "AP_LoadVar";
+  case AP_Store8:
+    return "AP_Store8";
+  case AP_Set:
+    return "AP_Set";
+  case AP_Clear:
+    return "AP_Clear";
+  case AP_Bex:
+    return "AP_Bex";
+  case AP_Trunc8:
+    return "AP_Trunc8";
+  case AP_Trunc16:
+    return "AP_Trunc16";
+  case AP_Trunc32:
+    return "AP_Trunc32";
+  case AP_Trunc64:
+    return "AP_Trunc64";
+  case AP_Trunc:
+    return "AP_Trunc";
+  case AP_Bits:
+    return "AP_Bits";
+  case AP_Bytes:
+    return "AP_Bytes";
+  case AP_Nil:
+    return "AP_Nil";
+  case AP_Truth:
+    return "AP_Truth";
+  case AP_Eq:
+    return "AP_Eq";
+  case AP_Ne:
+    return "AP_Ne";
+  case AP_Lt:
+    return "AP_Lt";
+  case AP_Le:
+    return "AP_Le";
+  case AP_Gt:
+    return "AP_Gt";
+  case AP_Ge:
+    return "AP_Ge";
+  case AP_Cmp:
+    return "AP_Cmp";
+  case AP_Nat:
+    return "AP_Nat";
+  case AP_Type:
+    return "AP_Type";
+  case AP_IsPin:
+    return "AP_IsPin";
+  case AP_IsLaw:
+    return "AP_IsLaw";
+  case AP_IsApp:
+    return "AP_IsApp";
+  case AP_IsNat:
+    return "AP_IsNat";
+  case AP_Arity:
+    return "AP_Arity";
+  case AP_Name:
+    return "AP_Name";
+  case AP_Body:
+    return "AP_Body";
+  case AP_Unpin:
+    return "AP_Unpin";
+  case AP_Hd:
+    return "AP_Hd";
+  case AP_Sz:
+    return "AP_Sz";
+  case AP_Last:
+    return "AP_Last";
+  case AP_Ix:
+    return "AP_Ix";
+  case AP_Ix0:
+    return "AP_Ix0";
+  case AP_Ix1:
+    return "AP_Ix1";
+  case AP_Ix2:
+    return "AP_Ix2";
+  case AP_Ix3:
+    return "AP_Ix3";
+  case AP_Ix4:
+    return "AP_Ix4";
+  case AP_Ix5:
+    return "AP_Ix5";
+  case AP_Ix6:
+    return "AP_Ix6";
+  case AP_Ix7:
+    return "AP_Ix7";
+  case AP_Or:
+    return "AP_Or";
+  case AP_Nor:
+    return "AP_Nor";
+  case AP_And:
+    return "AP_And";
+  case AP_If:
+    return "AP_If";
+  case AP_Ifz:
+    return "AP_Ifz";
+  case AP_Seq:
+    return "AP_Seq";
+  case AP_Seq2:
+    return "AP_Seq2";
+  case AP_Seq3:
+    return "AP_Seq3";
+  case AP_Case:
+    return "AP_Case";
+  case AP_Case2:
+    return "AP_Case2";
+  case AP_Case3:
+    return "AP_Case3";
+  case AP_Case4:
+    return "AP_Case4";
+  case AP_Case5:
+    return "AP_Case5";
+  case AP_Case6:
+    return "AP_Case6";
+  case AP_Case7:
+    return "AP_Case7";
+  case AP_Case8:
+    return "AP_Case8";
+  case AP_Case9:
+    return "AP_Case9";
+  case AP_Case10:
+    return "AP_Case10";
+  case AP_Case11:
+    return "AP_Case11";
+  case AP_Case12:
+    return "AP_Case12";
+  case AP_Case13:
+    return "AP_Case13";
+  case AP_Case14:
+    return "AP_Case14";
+  case AP_Case15:
+    return "AP_Case15";
+  case AP_Case16:
+    return "AP_Case16";
+  case AP_Force:
+    return "AP_Force";
+  case AP_DeepSeq:
+    return "AP_DeepSeq";
+  case AP_Equal:
+    return "AP_Equal";
+  case AP_F32Add:
+    return "AP_F32Add";
+  case AP_F32Sub:
+    return "AP_F32Sub";
+  case AP_F32Mul:
+    return "AP_F32Mul";
+  case AP_F32Div:
+    return "AP_F32Div";
+  case AP_F32Fma:
+    return "AP_F32Fma";
+  case AP_F32Neg:
+    return "AP_F32Neg";
+  case AP_F32Abs:
+    return "AP_F32Abs";
+  case AP_F32Min:
+    return "AP_F32Min";
+  case AP_F32Max:
+    return "AP_F32Max";
+  case AP_F32Sqrt:
+    return "AP_F32Sqrt";
+  case AP_F32Flor:
+    return "AP_F32Flor";
+  case AP_F32Ceil:
+    return "AP_F32Ceil";
+  case AP_F32Trnc:
+    return "AP_F32Trnc";
+  case AP_F32Rnd:
+    return "AP_F32Rnd";
+  case AP_F32Eq:
+    return "AP_F32Eq";
+  case AP_F32Lt:
+    return "AP_F32Lt";
+  case AP_F32Le:
+    return "AP_F32Le";
+  case AP_F32Cmp:
+    return "AP_F32Cmp";
+  case AP_F32Nat:
+    return "AP_F32Nat";
+  case AP_F32NegN:
+    return "AP_F32NegN";
+  case AP_F32Rat:
+    return "AP_F32Rat";
+  case AP_F32ToN:
+    return "AP_F32ToN";
+  default:
+    return "AP_NONE";
   }
 }
 
@@ -537,8 +747,7 @@ bool pl_aot_emit_code(FILE* out, const pl_code* c, const char* fn_name,
             }
             uint32_t dst_off = app ? 1u : (known ? 3u : 2u);
             for (uint32_t j = 0; j < count; j++) {
-              fprintf(out, "    _bc[%uu] = sp[-%u];\n", dst_off + j,
-                      count - j);
+              fprintf(out, "    _bc[%uu] = sp[-%u];\n", dst_off + j, count - j);
             }
             if (count == 0u) {
               fprintf(out, "    *sp++ = pl_make(%s, _bc); _bc += %uu;\n",
@@ -649,14 +858,16 @@ bool pl_aot_emit_code(FILE* out, const pl_code* c, const char* fn_name,
       break;
     case OP_TAILBLK: {
       uint64_t tgt = o[1], argc = o[2];
-      fprintf(out, "  if ((size_t)(sp - base) < %" PRIu64 "u) AOT_LEAVE(%zuu);\n",
+      fprintf(out,
+              "  if ((size_t)(sp - base) < %" PRIu64 "u) AOT_LEAVE(%zuu);\n",
               argc, pc);
       if (tgt <= pc)
         fprintf(out, "  if (fuel <= 1) AOT_LEAVE(%zuu);\n", pc);
       if (argc > 0) {
         fprintf(out,
                 "  { pl_val* _s = sp - %" PRIu64 "u; "
-                "for (uint32_t _k = 0; _k < %" PRIu64 "u; _k++) base[_k] = _s[_k]; }\n",
+                "for (uint32_t _k = 0; _k < %" PRIu64
+                "u; _k++) base[_k] = _s[_k]; }\n",
                 argc, argc);
       }
       fprintf(out, "  sp = base + %" PRIu64 "u;\n", argc);
@@ -756,7 +967,13 @@ bool pl_aot_force_top_slow(pl_val* sp, pl_val* base, uint64_t* fuelp) {
 pl_val* pl_aot_run_batch(pl_thread* t, pl_frame* fr, pl_val* sp, pl_val* vs,
                          pl_val* base, const pl_op_t* ops, uint32_t batch_idx) {
 #if defined(PL_GC_STRESS) || defined(PL_CACHE_STATS)
-  (void)t; (void)fr; (void)sp; (void)vs; (void)base; (void)ops; (void)batch_idx;
+  (void)t;
+  (void)fr;
+  (void)sp;
+  (void)vs;
+  (void)base;
+  (void)ops;
+  (void)batch_idx;
   return NULL;
 #else
   const pl_batch* b = fr->code->batches + batch_idx;
@@ -796,8 +1013,8 @@ pl_val* pl_aot_run_batch(pl_thread* t, pl_frame* fr, pl_val* sp, pl_val* vs,
       uint32_t count = s->arg + (app ? 1u : 0u);
       uint32_t cells = app ? PL_APP_CELLS(s->arg)
                            : PL_THKE_CELLS(s->arg + (known ? 1u : 0u));
-      cur[0] = pl_hdr_make(app ? PL_K_APP : PL_K_THKE, 0, app ? s->aux : 0,
-                           cells);
+      cur[0] =
+          pl_hdr_make(app ? PL_K_APP : PL_K_THKE, 0, app ? s->aux : 0, cells);
       if (!app) {
         cur[1] = known ? s->flags : (uint64_t)(pl_bane)s->flags;
         if (known)
@@ -821,7 +1038,10 @@ pl_val* pl_aot_run_batch(pl_thread* t, pl_frame* fr, pl_val* sp, pl_val* vs,
 pl_val* pl_aot_mk_thk(pl_thread* t, pl_val* sp, pl_val* base,
                       const pl_op_t* o) {
 #if defined(PL_GC_STRESS) || defined(PL_CACHE_STATS)
-  (void)t; (void)sp; (void)base; (void)o;
+  (void)t;
+  (void)sp;
+  (void)base;
+  (void)o;
   return NULL;
 #else
   uint32_t argc = (uint32_t)o[1];
@@ -857,7 +1077,8 @@ pl_val* pl_aot_mk_thk(pl_thread* t, pl_val* sp, pl_val* base,
       if (!missed)
         return NULL;
     } else {
-      bool all_nat = pl_is_nat63(args[0]) && (argc == 1 || pl_is_nat63(args[1]));
+      bool all_nat =
+          pl_is_nat63(args[0]) && (argc == 1 || pl_is_nat63(args[1]));
       if (all_nat)
         return NULL;
     }
@@ -969,8 +1190,12 @@ bool pl_aot_enter_law(pl_thread* t, pl_frame* caller, uint32_t count,
                       uint32_t continuation, pl_aot_fn* out_fn,
                       uint32_t* out_pc) {
 #if defined(TRACY_ENABLE) || defined(PL_GC_STRESS) || defined(PL_CACHE_STATS)
-  (void)t; (void)caller; (void)count; (void)continuation;
-  (void)out_fn; (void)out_pc;
+  (void)t;
+  (void)caller;
+  (void)count;
+  (void)continuation;
+  (void)out_fn;
+  (void)out_pc;
   return false;
 #else
   bool tail = continuation == PL_AOT_RETURN;
@@ -1108,8 +1333,12 @@ uint32_t pl_aot_op_strict_mask(uint32_t op_idx) {
 bool pl_aot_enter_law(pl_thread* t, pl_frame* caller, uint32_t count,
                       uint32_t continuation, pl_aot_fn* out_fn,
                       uint32_t* out_pc) {
-  (void)t; (void)caller; (void)count; (void)continuation;
-  (void)out_fn; (void)out_pc;
+  (void)t;
+  (void)caller;
+  (void)count;
+  (void)continuation;
+  (void)out_fn;
+  (void)out_pc;
   return false;
 }
 

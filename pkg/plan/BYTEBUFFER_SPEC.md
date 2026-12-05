@@ -263,25 +263,25 @@ of mutable host state. Replayable buffer effects are future work.
    buffers; every width and boundary; malformed bars; overflow naturals;
    growth and shrink/regrow zeroing; overlapping self-copy; alias invalidation;
    idempotent close; deterministic limit/allocation failure without mutation.
-2. Add bulk packing. Compare bytes to existing CLIM encoders for realistic
+1. Add bulk packing. Compare bytes to existing CLIM encoders for realistic
    headers, scope records, instance tables and primitives. Cover ties, negative
    values, subnormals, exponent carry and overflow. Test invalid final records,
    overlapping fields, preserved padding, empty rows and size limits.
-3. Test runtime integration under normal and GC-stress builds: resources survive
+1. Test runtime integration under normal and GC-stress builds: resources survive
    moving GC, finalizers/close/teardown free exactly once, external accounting
    tracks capacity, Memo cannot hide fresh reads/writes, resource normalization
    and SendCaps reject buffers, RPLAN is gated, and `NOGFX=0` supports CPU calls.
    Exercise interpreted and compiled dispatch, including TryRecv/TryTimed.
-4. Add the two uploads and test byte equality against existing uploads,
+1. Add the two uploads and test byte equality against existing uploads,
    relocation offsets with a nonzero source offset, source immutability,
    rejected late relocations leaving destination unchanged, GPU hazards,
    dependency lifetime, invalid mixed handles, and queued upload/close races.
    Verify no frame-sized buffer enters bridge serialization or a decode vector.
-5. Migrate CLIM frame assembly to a reusable buffer. Preserve cached immutable
+1. Migrate CLIM frame assembly to a reusable buffer. Preserve cached immutable
    primitive bars initially; bulk-pack changing headers, transforms and tables,
    copy cached payloads into final offsets, then upload once. Keep handles out
    of normalized scene caches and persistent namespace data. Close on teardown.
-6. Compare existing and buffer paths on identical workbench scenes and input
+1. Compare existing and buffer paths on identical workbench scenes and input
    traces. Report packing, scalar conversion, bridge/CPU upload, GPU allocation,
    submission and input-to-present timings separately, with warm p50/p95 and
    cold startup distinguished. Report primop counts, bytes copied and memory
