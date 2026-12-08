@@ -4,6 +4,114 @@
  * checkpoint acquisition by independent inspectors. */
 #include "store_internal.h"
 
+#ifdef ENKI_WASM
+
+#include <stdio.h>
+
+pl_cell* pl_native_code_slots;
+
+static bool native_unavailable(char* err, size_t cap) {
+  if (err != NULL && cap != 0)
+    (void)snprintf(err, cap, "native persistence arena is unavailable in WASM");
+  return false;
+}
+
+void pl_native_set_fault(pl_store* s, pl_native_fault_fn fn, void* ctx) {
+  (void)s;
+  (void)fn;
+  (void)ctx;
+}
+
+bool pl_native_seal(pl_store* s, char* err, size_t cap) {
+  (void)s;
+  return native_unavailable(err, cap);
+}
+
+bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,
+                     const pl_val* subpins, uint32_t nsub, pl_val* out,
+                     char* err, size_t cap) {
+  (void)s;
+  (void)hash;
+  (void)body;
+  (void)subpins;
+  (void)nsub;
+  (void)out;
+  return native_unavailable(err, cap);
+}
+
+bool pl_native_load(pl_store* s, const uint8_t hash[32], pl_val* out, char* err,
+                    size_t cap) {
+  (void)s;
+  (void)hash;
+  (void)out;
+  return native_unavailable(err, cap);
+}
+
+bool pl_native_checkpoint(pl_store* s, const uint8_t hash[32], char* err,
+                          size_t cap) {
+  (void)s;
+  (void)hash;
+  return native_unavailable(err, cap);
+}
+
+pl_store* pl_store_new_native(const char* path, char* err, size_t cap) {
+  (void)path;
+  (void)native_unavailable(err, cap);
+  return NULL;
+}
+
+pl_store* pl_store_new_native_ro(const char* path, char* err, size_t cap) {
+  (void)path;
+  (void)native_unavailable(err, cap);
+  return NULL;
+}
+
+uint64_t pl_native_log_head(pl_store* s) {
+  (void)s;
+  return 0;
+}
+
+size_t pl_native_log(pl_store* s, uint64_t from, pl_store_root_entry* out,
+                     size_t cap) {
+  (void)s;
+  (void)from;
+  (void)out;
+  (void)cap;
+  return 0;
+}
+
+size_t pl_store_objects(pl_store* s, pl_store_silo_object_fn fn, void* ctx) {
+  (void)s;
+  (void)fn;
+  (void)ctx;
+  return 0;
+}
+
+bool pl_store_object_info(pl_store* s, const uint8_t hash[32], uint64_t* len,
+                          pl_hash** subpins, size_t* nsub, char* err,
+                          size_t cap) {
+  (void)s;
+  (void)hash;
+  (void)len;
+  (void)subpins;
+  (void)nsub;
+  return native_unavailable(err, cap);
+}
+
+bool pl_store_verify(pl_store* s, char* err, size_t cap) {
+  (void)s;
+  return native_unavailable(err, cap);
+}
+
+bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
+                        size_t cap) {
+  (void)s;
+  (void)out;
+  return native_unavailable(err, cap);
+}
+
+#else
+
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -1635,3 +1743,5 @@ bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
   pl_store_save_unlock(s);
   return ok || nerror(err, cap, "invalid native storage accounting");
 }
+
+#endif

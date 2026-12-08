@@ -1,27 +1,37 @@
 #include <ctype.h>
 #include <errno.h>
+#ifndef ENKI_WASM
 #include <fcntl.h>
+#endif
 #include <setjmp.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef ENKI_WASM
 #include <poll.h>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#endif
 
 #include "axsys/allocator.h"
 #include "axsys/assume.h"
 #include "axsys/profile.h"
 #include "axsys/util.h"
 #include "enki/actor.h"
+#ifndef ENKI_WASM
 #include "enki/bundle.h"
+#endif
 #include "enki/wisp.h"
 #include "plan/build.h"
 #include "plan/eval.h"
 #include "plan/nat.h"
 #include "plan/heap.h"
+#ifndef ENKI_WASM
+#include "plan/host_native.h"
+#endif
 #include "plan/store.h"
 #include "plan/rplan.h"
 
@@ -40,12 +50,17 @@
  * assembly is tens of MB (the compiled system lives in the store), so this
  * is sized for allocation throughput, not for the live set: halving it
  * again costs ~5% on the eden boot, and 512 MiB measured no faster. */
+#ifdef ENKI_WASM
+#define BOOT_HEAP_CELLS                ((size_t)1 << 20)
+#define BOOT_GC_ALLOCATION_FLOOR_CELLS ((size_t)1 << 18) /* 2 MiB */
+#else
 #define BOOT_HEAP_CELLS                ((size_t)1 << 25)
 #define BOOT_GC_ALLOCATION_FLOOR_CELLS ((size_t)1 << 20) /* 8 MiB */
+#endif
 // ./build/release/bin/wisp --file-root ../reaver/src ../reaver/src/plan
 // main  35.43s user 0.55s system 99% cpu 36.136 total
-#define BOOT_DEFAULT_FILE_ROOT         "./reaver/src"
-#define BOOT_DEFAULT_STORE_DIR         "./snap"
+#define BOOT_DEFAULT_FILE_ROOT "./reaver/src"
+#define BOOT_DEFAULT_STORE_DIR "./snap"
 #ifdef TRACY_ENABLE
 #define BOOT_TRACY_QUANTUM "18446744073709551615"
 #endif
@@ -70,6 +85,53 @@ typedef struct boot_ctx {
   bool bundled;
   int program_status;
 } boot_ctx;
+
+typedef char* (*boot_read_file_fn)(void* io_ctx, const ax_allocator* allocator,
+                                   const char* path);
+typedef void (*boot_emit_fn)(void* io_ctx, int channel, const char* bytes,
+                             size_t len);
+
+static boot_read_file_fn boot_read_file_hook;
+static boot_emit_fn boot_emit_hook;
+static void* boot_io_ctx;
+
+static void boot_io_set(void* io_ctx, boot_read_file_fn read_file,
+                        boot_emit_fn emit) {
+  boot_io_ctx = io_ctx;
+  boot_read_file_hook = read_file;
+  boot_emit_hook = emit;
+}
+
+static void boot_emit_bytes(int channel, const char* bytes, size_t len) {
+  if (boot_emit_hook != NULL) {
+    boot_emit_hook(boot_io_ctx, channel, bytes, len);
+    return;
+  }
+  FILE* file = channel == 1 ? stdout : stderr;
+  (void)fwrite(bytes, 1, len, file);
+}
+
+static void boot_emitf(int channel, const char* format, ...) {
+  char stack[512];
+  va_list ap;
+  va_start(ap, format);
+  int needed = vsnprintf(stack, sizeof(stack), format, ap);
+  va_end(ap);
+  if (needed < 0)
+    return;
+  if ((size_t)needed < sizeof(stack)) {
+    boot_emit_bytes(channel, stack, (size_t)needed);
+    return;
+  }
+  char* heap = malloc((size_t)needed + 1);
+  if (heap == NULL)
+    return;
+  va_start(ap, format);
+  (void)vsnprintf(heap, (size_t)needed + 1, format, ap);
+  va_end(ap);
+  boot_emit_bytes(channel, heap, (size_t)needed);
+  free(heap);
+}
 
 static void boot_trace_env(boot_ctx* ctx, pl_root_visit visit, void* gc_ctx,
                            en_env_entry* env) {
@@ -107,6 +169,15 @@ static void boot_collect_after_form(boot_ctx* ctx) {
    * still collects on exhaustion, so this is a space/throughput policy only.
    */
   (void)pl_gc_collect_if_pressure(ctx->w->t, BOOT_GC_ALLOCATION_FLOOR_CELLS);
+}
+
+static void boot_collect_after_invocation(boot_ctx* ctx) {
+  pl_gc_collect_now(ctx->w->t);
+  pl_store* store = pl_heap_store(ctx->w->t->heap);
+  if (store != NULL) {
+    pl_store_gc_collect(store);
+    pl_store_gc_wait(store);
+  }
 }
 
 /* ── Environment list helpers (host-side, allocator-backed) ────────────── */
@@ -265,9 +336,11 @@ static char* boot_module_path(boot_ctx* ctx, const char* mod_c) {
 }
 
 static char* boot_read_file(boot_ctx* ctx, const char* path_c) {
+  if (boot_read_file_hook != NULL)
+    return boot_read_file_hook(boot_io_ctx, ctx->loc_a, path_c);
   FILE* file = fopen(path_c, "rb");
   if (file == NULL) {
-    fprintf(stderr, "wisp: failed to open %s\n", path_c);
+    boot_emitf(2, "wisp: failed to open %s\n", path_c);
     return NULL;
   }
   if (fseek(file, 0, SEEK_END) != 0) {
@@ -318,7 +391,7 @@ static bool boot_process_form(boot_ctx* ctx, pl_val form) {
     char* out_c = en_wisp_print(w, out, NULL);
     if (out_c == NULL)
       return false;
-    fprintf(stderr, "%s\n", out_c);
+    boot_emitf(2, "%s\n", out_c);
     ax_free(ctx->loc_a, out_c);
   }
   boot_collect_after_form(ctx);
@@ -328,7 +401,7 @@ static bool boot_process_form(boot_ctx* ctx, pl_val form) {
 static en_env_entry* boot_load_module(boot_ctx* ctx, const char* mod_c) {
   en_wisp* w = ctx->w;
   if (!boot_ok_module_name(mod_c)) {
-    fprintf(stderr, "wisp: bad path: %s\n", mod_c);
+    boot_emitf(2, "wisp: bad path: %s\n", mod_c);
     return NULL;
   }
 
@@ -471,21 +544,23 @@ static bool boot_run_function(boot_ctx* ctx, pl_val fun, int argc,
   w->env = old_env;
   ctx->tmp_env_s = env_mark;
   if (ds != ER_DRIVE_DONE) {
-    fprintf(stderr, "wisp: runtime error: %s\n",
-            ds == ER_DRIVE_DEADLOCK ? "deadlock: every actor is blocked on Recv"
-            : w->t->exn_msg != NULL ? w->t->exn_msg
-                                    : "PLAN exception");
+    boot_emitf(2, "wisp: runtime error: %s\n",
+               ds == ER_DRIVE_DEADLOCK
+                   ? "deadlock: every actor is blocked on Recv"
+               : w->t->exn_msg != NULL ? w->t->exn_msg
+                                       : "PLAN exception");
     return false;
   }
   if (ctx->bundled) {
     pl_val result = pl_thread_result(w->t);
     if (!pl_is_nat(result) || pl_nat_u64_clamp(result) > 255) {
-      fprintf(stderr, "enki: program result must be a natural from 0 to 255\n");
+      boot_emitf(2, "enki: program result must be a natural from 0 to 255\n");
       return false;
     }
     ctx->program_status = (int)pl_nat_u64_clamp(result);
     return true;
   }
+#ifndef ENKI_WASM
   /* Piped input the program never read is the signature of running a
    * snapshot whose root is not the repl (a bench or serve run Saved
    * last): the session exits 0 in silence and the user loses an hour.
@@ -497,10 +572,11 @@ static bool boot_run_function(boot_ctx* ctx, pl_val fun, int argc,
      * a bare read() here blocks forever on a pipe that never closes */
     if (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0 &&
         read(0, &leftover, 1) == 1)
-      fprintf(stderr, "wisp: warning: the program exited without consuming its "
-                      "input — the snapshot root is probably not a repl "
-                      "(re-root with a fresh boot)\n");
+      boot_emitf(2, "wisp: warning: the program exited without consuming its "
+                    "input — the snapshot root is probably not a repl "
+                    "(re-root with a fresh boot)\n");
   }
+#endif
   return true;
 }
 
@@ -510,22 +586,23 @@ static bool boot_load_assembly(boot_ctx* ctx, const char* mod_c,
   w->env = NULL;
 
   pl_store* store = pl_heap_store(w->t->heap);
-  bool silo_root_f = (store->format == PL_STORE_FORMAT_SILO_V1 ||
-                      store->format == PL_STORE_FORMAT_NATIVE_V1) &&
-                     (strcmp(ctx->src_dir_c, "snap") == 0 ||
-                      strcmp(ctx->src_dir_c, "./snap") == 0) &&
-                     strcmp(mod_c, "root") == 0;
+  bool silo_root_f =
+      (pl_store_get_format(store) == PL_STORE_FORMAT_SILO_V1 ||
+       pl_store_get_format(store) == PL_STORE_FORMAT_NATIVE_V1) &&
+      (strcmp(ctx->src_dir_c, "snap") == 0 ||
+       strcmp(ctx->src_dir_c, "./snap") == 0) &&
+      strcmp(mod_c, "root") == 0;
   if (silo_root_f) {
     uint8_t hash[32];
     if (!pl_store_get_root(store, hash)) {
-      fprintf(stderr, "wisp: snapshot store has no root\n");
+      boot_emitf(2, "wisp: snapshot store has no root\n");
       return false;
     }
     pl_val root = pl_store_load(w->t, hash);
     if (fn_c == NULL)
       return true;
     if (strcmp(fn_c, "_") != 0) {
-      fprintf(stderr, "wisp: snapshot root only binds _\n");
+      boot_emitf(2, "wisp: snapshot root only binds _\n");
       return false;
     }
     /* A snapshot rooted at plain data (a value some non-repl run
@@ -534,10 +611,9 @@ static bool boot_load_assembly(boot_ctx* ctx, const char* mod_c,
     {
       pl_val prog = boot_repl_fun(root);
       if (pl_is_nat63(prog) || pl_arity(prog) == 0)
-        fprintf(stderr,
-                "wisp: warning: snapshot root is not a runnable program "
-                "(saved by a non-repl run?) — stdin will be ignored; "
-                "re-root with a fresh boot to get a repl\n");
+        boot_emitf(2, "wisp: warning: snapshot root is not a runnable program "
+                      "(saved by a non-repl run?) — stdin will be ignored; "
+                      "re-root with a fresh boot to get a repl\n");
     }
     return boot_run_function(ctx, root, argc, argv);
   }
@@ -555,11 +631,13 @@ static bool boot_load_assembly(boot_ctx* ctx, const char* mod_c,
   en_env_entry* ent = en_wisp_getenv(w, w->tmp_v[mark]);
   en_root_pop(w, mark);
   if (ent == NULL) {
-    fprintf(stderr, "wisp: program unbound: %s\n", fn_c);
+    boot_emitf(2, "wisp: program unbound: %s\n", fn_c);
     return false;
   }
   return boot_run_function(ctx, ent->val_v, argc, argv);
 }
+
+#ifndef ENKI_WISP_EMBEDDED
 
 static bool boot_parse_double(const char* s, double* out) {
   char* end = NULL;
@@ -988,7 +1066,12 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
     return 1;
   }
   pl_file_mounts file_mounts = {.entries = mounts, .count = mount_count};
-  w->t->rplan_file_root_c = file_root_c;
+#ifndef ENKI_WASM
+  pl_native_host_install();
+  pl_native_host_set_file_root(w->t, file_root_c);
+#else
+  pl_thread_set_host_scope(w->t, (void*)file_root_c);
+#endif
   w->t->rplan_file_mounts = file_mounts;
 
   /* the boot thread is the root actor (the reference withNewRts);
@@ -1041,3 +1124,4 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
   }
   return exit_code;
 }
+#endif

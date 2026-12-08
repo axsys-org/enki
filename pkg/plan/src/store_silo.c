@@ -48,6 +48,7 @@ typedef struct pack_reader {
 } pack_reader;
 
 struct pl_silo_batch {
+  bool is_common;
   silo_backend* backend;
   MDB_txn* txn;
   uint64_t pack_start;
@@ -419,6 +420,8 @@ static bool batch_append(pl_silo_batch* batch, const uint8_t* bytes, size_t len,
 
 bool pl_store_silo_batch_begin(pl_store* store, pl_silo_batch** out, char* err,
                                size_t err_cap) {
+  if (store != NULL && store->silo != NULL)
+    return pl_silo_common_batch_begin(store, out, err, err_cap);
   if (out == NULL)
     return pack_error(err, err_cap, "invalid Silo batch output");
   *out = NULL;
@@ -453,6 +456,8 @@ bool pl_store_silo_batch_begin(pl_store* store, pl_silo_batch** out, char* err,
 
 bool pl_store_silo_batch_contains(pl_silo_batch* batch, const uint8_t hash[32],
                                   bool* out, char* err, size_t err_cap) {
+  if (batch != NULL && batch->is_common)
+    return pl_silo_common_batch_contains(batch, hash, out, err, err_cap);
   if (batch == NULL || batch->txn == NULL || hash == NULL || out == NULL)
     return pack_error(err, err_cap, "invalid Silo batch query");
   pl_hash hash_key;
@@ -490,6 +495,8 @@ bool pl_store_silo_batch_contains(pl_silo_batch* batch, const uint8_t hash[32],
 bool pl_store_silo_batch_put(pl_silo_batch* batch, const uint8_t hash[32],
                              const uint8_t* bytes, size_t len, char* err,
                              size_t err_cap) {
+  if (batch != NULL && batch->is_common)
+    return pl_silo_common_batch_put(batch, hash, bytes, len, err, err_cap);
   if (batch == NULL || batch->txn == NULL || hash == NULL || bytes == NULL ||
       len == 0)
     return pack_error(err, err_cap, "invalid Silo batch object");
@@ -512,6 +519,10 @@ bool pl_store_silo_batch_put(pl_silo_batch* batch, const uint8_t hash[32],
 void pl_store_silo_batch_abort(pl_silo_batch* batch) {
   if (batch == NULL)
     return;
+  if (batch->is_common) {
+    pl_silo_common_batch_abort(batch);
+    return;
+  }
   if (batch->txn != NULL) {
     /* The active LMDB write transaction still owns the cross-process append
      * lock, so no cooperating writer can have appended behind this batch.
@@ -556,6 +567,8 @@ static bool batch_index(pl_silo_batch* batch, silo_index_entry* entries,
 bool pl_store_silo_batch_commit(pl_silo_batch* batch,
                                 const uint8_t root_hash[32], char* err,
                                 size_t err_cap) {
+  if (batch != NULL && batch->is_common)
+    return pl_silo_common_batch_commit(batch, root_hash, err, err_cap);
   /* Ice only stages offsets: retain the pack append, then abort the empty
    * LMDB transaction used as a cross-process append lock.  Save atomically
    * publishes all staged offsets/cache writes and the requested root. */
@@ -660,6 +673,8 @@ bool pl_store_silo_batch_commit(pl_silo_batch* batch,
 
 bool pl_store_silo_open(pl_store* store, const uint8_t hash[32],
                         pl_silo_reader* out, char* err, size_t err_cap) {
+  if (store != NULL && store->silo != NULL)
+    return pl_silo_common_open(store, hash, out, err, err_cap);
   if (store == NULL || store->format != PL_STORE_FORMAT_SILO_V1 || out == NULL)
     return pack_error(err, err_cap, "store is not a Silo backend");
   silo_backend* b = store->be.ctx;
@@ -712,6 +727,11 @@ bool pl_store_silo_open(pl_store* store, const uint8_t hash[32],
 void pl_store_silo_close_reader(pl_silo_reader* r) {
   if (r == NULL)
     return;
+  if (r->close != NULL) {
+    r->close(r->ctx);
+    memset(r, 0, sizeof(*r));
+    return;
+  }
   pack_reader* pr = r->ctx;
   if (pr != NULL) {
     (void)munmap(pr->mapping, pr->mapping_len);

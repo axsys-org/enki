@@ -6,12 +6,15 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <inttypes.h>
+#ifndef ENKI_WASM
 #include <pthread.h>
+#endif
 #include <string.h>
 
 #include "axsys/assume.h"
 #include "axsys/allocator.h"
 #include "axsys/perf.h"
+#include "host_internal.h"
 #include "internal.h"
 #include "jit.h"
 #include "plan/build.h"
@@ -34,7 +37,11 @@ static void pl_profile_drop_since_paused(pl_thread* t, uint64_t mark);
 
 /* ── Errors ────────────────────────────────────────────────────────────── */
 
+#ifdef ENKI_WASM
+static char pl_msgbuf[256];
+#else
 static _Thread_local char pl_msgbuf[256];
+#endif
 
 [[noreturn]] void pl_raise(pl_thread* t, pl_val v) {
   t->exn = v;
@@ -150,6 +157,9 @@ void pl_set_io_hook(pl_io_hook hook) {
 }
 
 pl_val pl_io_run(pl_thread* t, uint32_t op, size_t argbase) {
+  ax_assume(op < pl_nops, "pl_io_run: invalid op");
+  if (pl_ops[op].host_op != PL_HOST_OP_NONE)
+    return pl_host_effect_run(t, pl_ops[op].host_op, argbase);
   return pl_ops[op].body(t, argbase);
 }
 
@@ -419,7 +429,11 @@ static void pl_profile_tail_pop(pl_thread* t) {
 
 /* ── Explicit SPLAN profiling zones ───────────────────────────────────── */
 
+#ifdef ENKI_WASM
+static uint64_t pl_profile_active_lane;
+#else
 static _Thread_local uint64_t pl_profile_active_lane;
+#endif
 
 uint64_t pl_profile_current_lane(void) {
   return pl_profile_active_lane;
@@ -2380,17 +2394,25 @@ op_body_ready: {
   uint32_t opi = op_idx;
   size_t argbase = op_base;
   t->centry_depth++; /* op bodies are C-entry regions */
-  if (ax_unlikely(d->opset >= 82))
+  if (ax_unlikely(d->opset >= 82 || d->opset == 74))
     t->effect_epoch++; /* effect initiation: F_MEMO barriers above must
                         * not record (covers direct ops, the io hook,
                         * and coordination requests alike) */
   pl_val r;
   if (ax_unlikely(d->host_effect && t->rplan_effect_f != NULL))
     t->rplan_effect_f(t);
-  /* direct op-82 effects route through the record/replay seam */
-  if (!(d->opset == 82 && !d->coord && pl_io != NULL &&
-        pl_io(t, opi, argbase, &r)))
+  /* direct host effects route through per-thread / replay interceptors */
+  if (d->host_op != PL_HOST_OP_NONE) {
+    bool intercepted =
+        d->opset == 82 && ((t->effect_interceptor != NULL &&
+                            t->effect_interceptor(t->effect_interceptor_ctx, t,
+                                                  opi, argbase, &r)) ||
+                           (pl_io != NULL && pl_io(t, opi, argbase, &r)));
+    if (!intercepted)
+      r = pl_host_effect_run(t, d->host_op, argbase);
+  } else {
     r = d->body(t, argbase);
+  }
   t->centry_depth--;
   t->vsp = argbase - 1; /* drop args and the name slot */
   if (ax_unlikely(d->coord)) {
@@ -2528,6 +2550,16 @@ void pl_thread_start_call_nf(pl_thread* t, pl_val f, pl_val x) {
   pl_frame* fr = pl_fpush(t); /* applied first, then the NF descent */
   fr->kind = PL_F_APPLY;
   fr->b = x;
+}
+
+void pl_thread_start_apply(pl_thread* t, pl_val f, size_t argc,
+                           const pl_val* args) {
+  pl_thread_start_host(t, f);
+  for (size_t i = argc; i > 0; i--) {
+    pl_frame* fr = pl_fpush(t);
+    fr->kind = PL_F_APPLY;
+    fr->b = args[i - 1];
+  }
 }
 
 void pl_thread_abandon(pl_thread* t) {

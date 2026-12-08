@@ -3,10 +3,14 @@
 
 /* Private plan-layer declarations shared between eval.c, op.c, pin.c. */
 
+#include "axsys/allocator.h"
 #include "plan/build.h"
 #include "plan/eval.h"
 #include "plan/heap.h"
+#include "plan/host.h"
 #include "plan/value.h"
+
+char* pl_nat_decimal(const ax_allocator* a, pl_val v, size_t* out_len);
 
 /* Native law entry must preserve the evaluator's optional enter hook. */
 bool pl_enter_hook_active(void);
@@ -38,7 +42,7 @@ bool pl_enter_hook_active(void);
  * evaluating the body's result.  The name slot sits at vstack[ab - 1].
  */
 typedef struct pl_opdesc {
-  uint64_t opset;     /* 0, 66, 82 or 83 */
+  uint64_t opset;     /* 0, 66, 74, 82 or 83 */
   uint64_t name;      /* op0: subop number; op66: name mote */
   const char* name_c; /* non-NULL: match the name nat against this string
                          (op-82 names can exceed the 7-byte mote width) */
@@ -47,6 +51,7 @@ typedef struct pl_opdesc {
   uint32_t deep_mask;
   uint32_t host_mask; /* evaluate to WHNF or wormhole, never infer strict */
   uint32_t caps_mask; /* row spine to WHNF, each element to host value */
+  pl_host_op host_op; /* nonzero: direct effect routed through pl_host */
   bool host_effect;
   bool coord;
   pl_val (*body)(pl_thread* t, size_t ab);

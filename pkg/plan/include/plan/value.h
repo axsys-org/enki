@@ -317,6 +317,7 @@ static inline pl_val pl_pin_body(pl_cell* p) {
  * released only after all its evaluators have stopped. */
 extern pl_cell* pl_native_code_slots;
 static inline pl_cell* pl_pin_code_slot(pl_cell* p) {
+#ifndef ENKI_WASM
   uintptr_t addr = (uintptr_t)p & PL_ADDR_MASK;
   if (addr >= PL_NATIVE_BASE && addr < PL_NATIVE_BASE + PL_NATIVE_BYTES) {
     pl_cell* slots = __atomic_load_n(&pl_native_code_slots, __ATOMIC_ACQUIRE);
@@ -325,6 +326,7 @@ static inline pl_cell* pl_pin_code_slot(pl_cell* p) {
     if (slots != NULL)
       return slots + p[6];
   }
+#endif
   return &p[6];
 }
 

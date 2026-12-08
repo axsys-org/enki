@@ -1,4 +1,3 @@
-#include <sodium.h>
 #include "plan/bat.h"
 #include <setjmp.h>
 #include <stdio.h>
@@ -11,6 +10,7 @@
 #include "axsys/allocator.h"
 #include "axsys/assume.h"
 #include "axsys/base58.h"
+#include "axsys/sha256.h"
 #include "axsys/util.h"
 #include "internal.h"
 #include "plan/build.h"
@@ -19,6 +19,10 @@
 #include "plan/value.h"
 #include "plan/nat.h"
 #include "plan/store.h"
+#ifdef ENKI_WASM
+#include "plan/host.h"
+#include "plan/wasm_io.h"
+#endif
 #include "store_internal.h"
 
 /*
@@ -339,14 +343,14 @@ static pl_val op_bathash(pl_thread* t, size_t ab) {
     pl_raise(
         t, pl_nat_from_bytes(t, (const uint8_t*)message, sizeof(message) - 1));
   }
-  crypto_hash_sha256_state state;
-  crypto_hash_sha256_init(&state);
+  ax_sha256_ctx state;
+  ax_sha256_init(&state);
   uint8_t buf[16384], digest[33];
   size_t n;
   while ((n = pl_bat_read(&c, buf, sizeof(buf))) != 0)
-    crypto_hash_sha256_update(&state, buf, n);
+    ax_sha256_update(&state, buf, n);
   pl_bat_close(&c);
-  crypto_hash_sha256_final(&state, digest);
+  ax_sha256_final(&state, digest);
   digest[32] = 1; /* same byte-bar convention as Sha256 */
   return pl_nat_from_bytes(t, digest, sizeof(digest));
 }
@@ -999,13 +1003,70 @@ static pl_val op_compile(pl_thread* t, size_t ab) {
  * the canonical text whose SHA-256 is the pin hash, so any PLAN
  * assembler can resume from the snapshot directory.
  */
+#ifdef ENKI_WASM
+static const pl_wasm_io* save_wasm_io(pl_thread* t) {
+  const pl_host* host = pl_host_get();
+  const pl_wasm_io* io = host != NULL ? host->ctx : NULL;
+  if (io == NULL || io->write_file == NULL)
+    pl_raise_msg(t, "Save: browser I/O is not configured");
+  return io;
+}
+
+static bool save_wasm_exists(pl_thread* t, const char* path) {
+  const pl_wasm_io* io = save_wasm_io(t);
+  if (io->read_file == NULL)
+    return false;
+  uint8_t* bytes = NULL;
+  size_t len = 0;
+  bool ok = io->read_file(io->ctx, "", path, &bytes, &len);
+  free(bytes);
+  return ok;
+}
+
+static bool save_wasm_write(pl_thread* t, const char* path,
+                            const uint8_t* bytes, size_t len) {
+  const pl_wasm_io* io = save_wasm_io(t);
+  return io->write_file(io->ctx, "", path, bytes, len);
+}
+
+static bool save_wasm_append(pl_thread* t, const char* path,
+                             const uint8_t* bytes, size_t len) {
+  const pl_wasm_io* io = save_wasm_io(t);
+  uint8_t* old = NULL;
+  size_t old_len = 0;
+  if (io->read_file != NULL &&
+      !io->read_file(io->ctx, "", path, &old, &old_len)) {
+    old = NULL;
+    old_len = 0;
+  }
+  if (len > SIZE_MAX - old_len) {
+    free(old);
+    return false;
+  }
+  uint8_t* joined = malloc(old_len + len);
+  ax_assume(joined != NULL, "oom");
+  if (old_len > 0)
+    memcpy(joined, old, old_len);
+  if (len > 0)
+    memcpy(joined + old_len, bytes, len);
+  bool ok = io->write_file(io->ctx, "", path, joined, old_len + len);
+  free(joined);
+  free(old);
+  return ok;
+}
+#endif
+
 static void save_pin_only(pl_thread* t, pl_val pin) {
   pl_cell* p = pl_ptr(pin);
   char b58[AX_BASE58_CAP(32)];
   ax_base58(pl_pin_hash(pin), 32, b58);
   char path[AX_BASE58_CAP(32) + 16];
   (void)snprintf(path, sizeof(path), "snap/%s.plan", b58);
+#ifdef ENKI_WASM
+  if (save_wasm_exists(t, path))
+#else
   if (access(path, F_OK) == 0)
+#endif
     return;
 
   uint32_t np = pl_pin_npins(p);
@@ -1014,6 +1075,13 @@ static void save_pin_only(pl_thread* t, pl_val pin) {
 
   size_t n;
   char* text = pl_canonize(ax_allocator_system(), pin, &n);
+#ifdef ENKI_WASM
+  if (!save_wasm_write(t, path, (const uint8_t*)text, n)) {
+    ax_free(ax_allocator_system(), text);
+    pl_raise_msg(t, "Save: cannot write snapshot file");
+  }
+  ax_free(ax_allocator_system(), text);
+#else
   FILE* f = fopen(path, "wb");
   if (f == NULL) {
     ax_free(ax_allocator_system(), text);
@@ -1023,6 +1091,7 @@ static void save_pin_only(pl_thread* t, pl_val pin) {
   ax_free(ax_allocator_system(), text);
   if (fclose(f) != 0 || wrote != n)
     pl_raise_msg(t, "Save: short write");
+#endif
 }
 
 static pl_val op_ice(pl_thread* t, size_t ab) {
@@ -1045,22 +1114,32 @@ static pl_val op_save(pl_thread* t, size_t ab) {
   char err[192] = {0};
   if (!pl_store_save_root(store, ARG(0), NULL, err, sizeof(err)))
     pl_raise_msgf(t, "Save: %s", err[0] != '\0' ? err : "store failure");
-  if (store->format == PL_STORE_FORMAT_SILO_V1 ||
-      store->format == PL_STORE_FORMAT_NATIVE_V1) {
+  if (pl_store_get_format(store) == PL_STORE_FORMAT_SILO_V1 ||
+      pl_store_get_format(store) == PL_STORE_FORMAT_NATIVE_V1) {
     return 0;
   }
 
+#ifndef ENKI_WASM
   (void)mkdir("./snap", 0777); /* EEXIST is fine */
+#endif
   save_pin_only(t, ARG(0));
 
   char b58[AX_BASE58_CAP(32)];
   ax_base58(pl_pin_hash(ARG(0)), 32, b58);
+#ifdef ENKI_WASM
+  char line[AX_BASE58_CAP(32) + 4];
+  int len = snprintf(line, sizeof(line), "@%s\n", b58);
+  if (len < 0 || (size_t)len >= sizeof(line) ||
+      !save_wasm_append(t, "snap/root.plan", (const uint8_t*)line, (size_t)len))
+    pl_raise_msg(t, "Save: cannot append snap/root.plan");
+#else
   FILE* f = fopen("snap/root.plan", "a");
   if (f == NULL)
     pl_raise_msg(t, "Save: cannot append snap/root.plan");
   fprintf(f, "@%s\n", b58);
   if (fclose(f) != 0)
     pl_raise_msg(t, "Save: short write");
+#endif
   return 0;
 }
 
@@ -1073,27 +1152,29 @@ static pl_val op_load(pl_thread* t, size_t ab) {
 
 #define M2(a, b) ax_s2(a, b)
 #define OP66(name, argc, mask, deep, body)                                     \
-  {66, name, NULL, argc, mask, deep, 0, 0, false, false, body}
-#define OP82(name, argc, mask, body)                                           \
-  {82, 0, name, argc, mask, 0, 0, 0, true, false, body}
+  {66, name, NULL, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, false, false, body}
+#define OP74(name, argc, mask, host)                                           \
+  {74, 0, name, argc, mask, 0, 0, 0, host, true, false, NULL}
+#define OP82(name, argc, mask, host)                                           \
+  {82, 0, name, argc, mask, 0, 0, 0, host, true, false, NULL}
 /* coordination effects: the machine blocks instead of executing;
  * deep is the initiation-time payload normalization */
 #define OP82C(name, argc, mask, deep, body)                                    \
-  {82, 0, name, argc, mask, deep, 0, 0, true, true, body}
+  {82, 0, name, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, true, true, body}
 /* Evaluator-local op 83 entries: no host-effect worker affinity. */
 #define OP83_LOCAL(name, argc, mask, body)                                     \
-  {83, 0, name, argc, mask, 0, 0, 0, false, false, body}
+  {83, 0, name, argc, mask, 0, 0, 0, PL_HOST_OP_NONE, false, false, body}
 #define OP83_LOCAL_DEEP(name, argc, mask, deep, body)                          \
-  {83, 0, name, argc, mask, deep, 0, 0, false, false, body}
+  {83, 0, name, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, false, false, body}
 /* Coordination effects are serviced in pkg/enki. */
 #define OP83C(name, argc, mask, deep, body)                                    \
-  {83, 0, name, argc, mask, deep, 0, 0, true, true, body}
+  {83, 0, name, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, true, true, body}
 
 const pl_opdesc pl_ops[] = {
     /* op 0: core PLAN */
-    {0, 0, NULL, 1, 0b1, 0, 0, 0, false, false, op_pin},
-    {0, 1, NULL, 3, 0b111, 0, 0, 0, false, false, op_law},
-    {0, 2, NULL, 6, 0b100000, 0, 0, 0, false, false, op_elim},
+    {0, 0, NULL, 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, false, false, op_pin},
+    {0, 1, NULL, 3, 0b111, 0, 0, 0, PL_HOST_OP_NONE, false, false, op_law},
+    {0, 2, NULL, 6, 0b100000, 0, 0, 0, PL_HOST_OP_NONE, false, false, op_elim},
 
     OP66(ax_s3('P', 'i', 'n'), 1, 0b1, 0, op_pin),
     OP66(ax_s3('L', 'a', 'w'), 3, 0b111, 0, op_law),
@@ -1204,28 +1285,31 @@ const pl_opdesc pl_ops[] = {
     OP66(ax_s7('C', 'o', 'm', 'p', 'i', 'l', 'e'), 1, 0b1, 0b1, op_compile),
 
     /* op 82: rplan I/O (mode-gated in eval.c) */
-    OP82("Input", 1, 0b1, pl_op82_input),
-    OP82("Output", 1, 0b1, pl_op82_output),
-    OP82("Warn", 1, 0b1, pl_op82_warn),
-    OP82("ReadFile", 1, 0b1, pl_op82_read_file),
-    OP82("WriteFile", 2, 0b11, pl_op82_write_file),
-    OP82("Print", 1, 0b1, pl_op82_print),
-    OP82("Stamp", 1, 0b1, pl_op82_stamp),
-    OP82("Now", 1, 0, pl_op82_now),
-    OP82("CloseFd", 1, 0b1, pl_op82_closefd),
-    OP82("Listen", 1, 0b1, pl_op82_listen),
-    OP82("Accept", 1, 0b1, pl_op82_accept),
-    OP82("Read", 2, 0b11, pl_op82_read),
-    OP82("Write", 2, 0b11, pl_op82_write),
+    OP82("Input", 1, 0b1, PL_HOST_OP_INPUT),
+    OP82("Output", 1, 0b1, PL_HOST_OP_OUTPUT),
+    OP82("Warn", 1, 0b1, PL_HOST_OP_WARN),
+    OP82("ReadFile", 1, 0b1, PL_HOST_OP_READ_FILE),
+    OP82("WriteFile", 2, 0b11, PL_HOST_OP_WRITE_FILE),
+    OP82("Print", 1, 0b1, PL_HOST_OP_PRINT),
+    OP82("Stamp", 1, 0b1, PL_HOST_OP_STAMP),
+    OP82("Now", 1, 0, PL_HOST_OP_NOW),
+    OP82("CloseFd", 1, 0b1, PL_HOST_OP_CLOSE_FD),
+    OP82("Listen", 1, 0b1, PL_HOST_OP_LISTEN),
+    OP82("Accept", 1, 0b1, PL_HOST_OP_ACCEPT),
+    OP82("Read", 2, 0b11, PL_HOST_OP_READ),
+    OP82("Write", 2, 0b11, PL_HOST_OP_WRITE),
     /* payloads deep-normalize at initiation: forcing — and any
      * effects within it — runs as the sender's own execution, before
      * the request parks; the service pins already-normal values */
     OP82C("Spawn", 1, 0, 0b1, pl_op82_spawn),
-    {82, 0, "Send", 2, 0, 0b10, 0b1, 0, true, true, pl_op82_send},
-    {82, 0, "SendCaps", 3, 0, 0b10, 0b1, 0b100, true, true, pl_op82_send_caps},
+    {82, 0, "Send", 2, 0, 0b10, 0b1, 0, PL_HOST_OP_NONE, true, true,
+     pl_op82_send},
+    {82, 0, "SendCaps", 3, 0, 0b10, 0b1, 0b100, PL_HOST_OP_NONE, true, true,
+     pl_op82_send_caps},
     OP82C("Recv", 1, 0b1, 0, pl_op82_recv),
-    {82, 0, "CloseHandle", 1, 0, 0, 0b1, 0, true, true, pl_op82_close_handle},
-    OP82("Connect", 3, 0b111, pl_op82_connect),
+    {82, 0, "CloseHandle", 1, 0, 0, 0b1, 0, PL_HOST_OP_NONE, true, true,
+     pl_op82_close_handle},
+    OP82("Connect", 3, 0b111, PL_HOST_OP_CONNECT),
 
     /* op 83: provisional primops; their PLAN-level semantics are deliberately
      * not yet committed.  Coordination operations are executor-serviced and
@@ -1272,7 +1356,7 @@ const pl_opdesc pl_ops[] = {
      * Seq forces arg 0 as ordinary data and so rejects a capability; this is
      * the demand a caller uses when the effect, not the value, must happen. */
     {66, ax_s7('S', 'e', 'q', 'H', 'o', 's', 't'), NULL, 2, 0, 0, 0b01, 0,
-     false, false, op_seq},
+     PL_HOST_OP_NONE, false, false, op_seq},
     /* Pins as values: indices 147 to 151, before the Mesa range, which
      * lookup takes as the table's last entries. */
     OP83_LOCAL_DEEP("PinHash", 1, 0b1, 0b1, pl_op83_pin_hash),
@@ -1281,8 +1365,10 @@ const pl_opdesc pl_ops[] = {
     OP83_LOCAL("PinNames", 1, 0b1, pl_op83_pin_names),
     OP83_LOCAL_DEEP("PinParts", 1, 0b1, 0b1, pl_op83_pin_parts),
     /* Sockets that answer instead of raising: indices 152 and 153. */
-    {83, 0, "ReadAll", 2, 0b11, 0, 0, 0, true, false, pl_op83_read_all},
-    {83, 0, "SendTo", 4, 0b1111, 0, 0, 0, true, false, pl_op83_send_to},
+    {83, 0, "ReadAll", 2, 0b11, 0, 0, 0, PL_HOST_OP_NONE, true, false,
+     pl_op83_read_all},
+    {83, 0, "SendTo", 4, 0b1111, 0, 0, 0, PL_HOST_OP_NONE, true, false,
+     pl_op83_send_to},
     /* What two worlds share and seal with: indices 154 to 156. */
     OP83_LOCAL("BoxKey", 2, 0b11, pl_op83_box_key),
     OP83_LOCAL("SecretSeal", 4, 0b1111, pl_op83_secret_seal),
@@ -1290,8 +1376,10 @@ const pl_opdesc pl_ops[] = {
     /* What a foot takes from the operating system: indices 157 and 158.
      * Entropy gives bytes for a seed; Folder makes a folder inside the file
      * root, for a foot's own files. */
-    {83, 0, "Entropy", 1, 0b1, 0, 0, 0, true, false, pl_op83_entropy},
-    {83, 0, "Folder", 1, 0b1, 0, 0, 0, true, false, pl_op83_folder},
+    {83, 0, "Entropy", 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, true, false,
+     pl_op83_entropy},
+    {83, 0, "Folder", 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, true, false,
+     pl_op83_folder},
     /* BIP-340 Schnorr (secp256k1): indices 159 to 164, before the Mesa range.
      */
     OP83_LOCAL("Bip340PublicKey", 1, 0b1, pl_op83_bip340_public_key),
@@ -1306,9 +1394,12 @@ const pl_opdesc pl_ops[] = {
      * Mesa range. */
     OP83_LOCAL("Ed25519AddScalarPub", 2, 0b11, pl_op83_ed25519_add_scalar_pub),
     OP83_LOCAL("Ed25519AddScalarSec", 2, 0b11, pl_op83_ed25519_add_scalar_sec),
+    /* op 74 (JPLAN): index 167, before the Mesa range. Environment and row
+     * entries are direct process-local handles; only row and source force. */
+    OP74("Eval", 3, 0b110, PL_HOST_OP_JPLAN_EVAL),
 /* Mesa: handle row elements use host observation; data is normal. */
 #define MESA_OP(name)                                                          \
-  {83, 0, name, 2, 0, 0b10, 0, 0b1, true, false, pl_op83_mesa},
+  {83, 0, name, 2, 0, 0b10, 0, 0b1, PL_HOST_OP_NONE, true, false, pl_op83_mesa},
 #include "../../mesa/include/ops.def"
 #undef MESA_OP
 };
@@ -1362,6 +1453,7 @@ static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140, 143,
                                          152, 154, 163, 164, 165, 166};
 static const uint16_t pl_op83_argc3[] = {138, 161, 162};
 static const uint16_t pl_op83_argc4[] = {131, 153, 155, 156};
+static const uint16_t pl_op74_argc3[] = {167};
 
 static pl_opbucket pl_op_lookup_bucket(uint64_t opset, uint32_t argc) {
   switch (opset) {
@@ -1412,6 +1504,10 @@ static pl_opbucket pl_op_lookup_bucket(uint64_t opset, uint32_t argc) {
     case 17:
       return PL_IX_BUCKET(pl_op66_argc17);
     }
+    break;
+  case 74:
+    if (argc == 3)
+      return PL_IX_BUCKET(pl_op74_argc3);
     break;
   case 82:
     switch (argc) {

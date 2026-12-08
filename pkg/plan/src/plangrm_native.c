@@ -143,8 +143,17 @@ static nv n_delay(nc* c, n_eval eval, ne* env) {
   return (nv)t;
 }
 
+#ifdef ENKI_WASM
+/* Browser/Node V8 call stacks are smaller than native 8 MiB threads; cap
+ * recursive forcing/walking early so deep laws fall back to interpreted
+ * execution instead of trapping with RangeError. */
+#define N_MAX_DEPTH 512u
+#else
+#define N_MAX_DEPTH 2048u
+#endif
+
 static nv n_force(nc* c, nv v) {
-  if (++c->nesting > 2048)
+  if (++c->nesting > N_MAX_DEPTH)
     n_fail(c, PL_PLANGRM_LIMIT);
   pending* mark = c->forcing;
   while (!N_IMM(v) && ((nh*)v)->kind == N_THUNK) {
@@ -437,7 +446,7 @@ static int n_compare_inner(nc* c, nv a, nv b) {
 }
 
 static int n_compare(nc* c, nv a, nv b) {
-  if (++c->walking > 2048)
+  if (++c->walking > N_MAX_DEPTH)
     n_fail(c, PL_PLANGRM_LIMIT);
   int out = n_compare_inner(c, a, b);
   --c->walking;
@@ -451,7 +460,7 @@ static void n_deep(nc* c, nv v) {
   nr* r = (nr*)v;
   if (r->h.state == 2)
     return;
-  if (++c->walking > 2048)
+  if (++c->walking > N_MAX_DEPTH)
     n_fail(c, PL_PLANGRM_LIMIT);
   n_deep(c, r->head);
   for (size_t i = 0; i < r->n; ++i)

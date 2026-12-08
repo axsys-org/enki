@@ -1,14 +1,16 @@
 #include "plan/bat.h"
 #include "enki/actor.h"
 
-#include <pthread.h>
 #include <setjmp.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef ENKI_WASM
+#include <pthread.h>
 #include <unistd.h>
+#endif
 
 #include "actor_internal.h"
 #include "axsys/assume.h"
@@ -27,11 +29,13 @@ static void er_vals_hash(const pl_val* args, uint32_t argc, uint8_t out[32]);
 static uint8_t* er_folder_result_encode(pl_val row, uint64_t* out_n);
 static pl_val er_folder_result_build(pl_thread* t, const uint8_t* data,
                                      uint64_t data_n);
+#ifndef ENKI_WASM
 static void er_actor_rplan_effect(pl_thread* t);
 
 /* The currently executing pool worker, if this OS thread is one.  The
  * adopted root runs on the caller thread and deliberately has no worker. */
 static _Thread_local er_mt_worker* er_current_worker;
+#endif
 
 /*
  * Deterministic single-OS-thread executor.  Everything
@@ -57,28 +61,67 @@ static _Thread_local er_mt_worker* er_current_worker;
 
 /* Struct definitions live in actor_internal.h, shared with http.c. */
 
+#ifdef ENKI_WASM
+void er_http_service(er_scheduler* sys, er_actor* a, uint32_t argc,
+                     pl_val* args) {
+  AX_UNUSED(sys);
+  AX_UNUSED(argc);
+  AX_UNUSED(args);
+  er_crash_msg(a, "Fetch is unavailable in the WASM host");
+}
+
+void er_http_pump(er_scheduler* sys) {
+  AX_UNUSED(sys);
+}
+
+bool er_http_idle(er_scheduler* sys) {
+  AX_UNUSED(sys);
+  return false;
+}
+
+bool er_http_outstanding(const er_scheduler* sys) {
+  AX_UNUSED(sys);
+  return false;
+}
+
+bool er_http_mt_pump(er_scheduler* sys) {
+  AX_UNUSED(sys);
+  return false;
+}
+
+void er_http_teardown(er_scheduler* sys) {
+  AX_UNUSED(sys);
+}
+#endif
+
 /* ── Construction ──────────────────────────────────────────────────────── */
 
 /* Mailboxes outlive actor slices and are strong GC2 roots. The collector
  * calls this only after all store mutator scopes have drained. */
 static void er_gc2_roots(pl_root_visit visit, void* ctx, void* source) {
   er_scheduler* sys = source;
+#ifndef ENKI_WASM
   pthread_mutex_lock(&sys->mu);
+#endif
   for (er_actor* a = sys->all_head; a; a = a->all_next) {
     for (er_msg* m = a->mbox_head; m; m = m->next)
       visit(&m->payload, ctx);
     if (a->reaped)
       visit(&a->result, ctx);
   }
+#ifndef ENKI_WASM
   pthread_mutex_unlock(&sys->mu);
+#endif
 }
 
 er_scheduler* er_scheduler_new(pl_store* store, er_config cfg) {
   ax_assume(store != NULL, "er_scheduler_new: store required");
   er_scheduler* sys = calloc(1, sizeof(*sys));
   ax_assume(sys != NULL, "oom");
+#ifndef ENKI_WASM
   ax_assume(pthread_mutex_init(&sys->mu, NULL) == 0, "pthread_mutex_init");
   ax_assume(pthread_cond_init(&sys->cv, NULL) == 0, "pthread_cond_init");
+#endif
   static uint64_t next_scope;
   sys->scope = __atomic_add_fetch(&next_scope, 1, __ATOMIC_RELAXED);
   ax_assume(sys->scope != 0, "capability scope exhausted");
@@ -127,7 +170,9 @@ static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
   a->t = t;
   a->t->rplan_no_resources = sys->mode != ER_MODE_LIVE;
   a->t->host = a; /* effect attribution for the pl_io_hook */
+#ifndef ENKI_WASM
   a->t->rplan_effect_f = er_actor_rplan_effect;
+#endif
   a->adopted = adopted;
   pl_gc_add_root_source(heap, er_actor_roots, a);
   a->self_handle = er_actor_handle(a, a);
@@ -145,6 +190,7 @@ er_actor* er_scheduler_actor(er_scheduler* sys) {
   t->rplan_f = true; /* actors exist to perform effects */
   t->rplan_file_root_c = sys->cfg.file_root_c;
   t->rplan_file_mounts = sys->cfg.file_mounts;
+  pl_thread_set_host_scope(t, (void*)sys->cfg.file_root_c);
   return er_register(sys, heap, t, false);
 }
 
@@ -182,8 +228,10 @@ void er_scheduler_free(er_scheduler* sys) {
     free(a);
     a = next;
   }
+#ifndef ENKI_WASM
   pthread_cond_destroy(&sys->cv);
   pthread_mutex_destroy(&sys->mu);
+#endif
   pl_store_mutator_leave(sys->store);
   free(sys);
 }
@@ -224,6 +272,7 @@ static bool er_trace(void) {
 }
 
 void er_enqueue(er_actor* a) {
+#ifndef ENKI_WASM
   if (a->owner != NULL) {
     if (er_trace())
       fprintf(stderr, "[trace] wake-bound actor=%llu\n",
@@ -236,8 +285,10 @@ void er_enqueue(er_actor* a) {
     pthread_cond_signal(&a->owner->cv);
     return;
   }
+#endif
   if (er_trace())
     fprintf(stderr, "[trace] enqueue actor=%llu\n", (unsigned long long)a->id);
+#ifndef ENKI_WASM
   /* The MT root never enters the shared run queue: only its controller runs
    * it (er_mt_executor_drive polls root->status), and queueing it made every
    * root slice walk the queue to take it back out. */
@@ -246,13 +297,16 @@ void er_enqueue(er_actor* a) {
     pthread_cond_signal(&ex->controller_cv);
     return;
   }
+#endif
   a->qnext = NULL;
   if (a->sys->qtail != NULL)
     a->sys->qtail->qnext = a;
   else
     a->sys->qhead = a;
   a->sys->qtail = a;
+#ifndef ENKI_WASM
   pthread_cond_signal(&a->sys->cv);
+#endif
 }
 
 static er_actor* er_dequeue(er_scheduler* sys) {
@@ -497,6 +551,9 @@ static int64_t er_load_caps(er_actor* a, size_t capslot, er_actor*** out) {
  * so the replacement pool can keep scheduling unrelated actors. */
 static void er_service_unlock(er_scheduler* sys, bool locked) {
   pl_store_mutator_blocking(sys->store);
+#ifdef ENKI_WASM
+  AX_UNUSED(locked);
+#else
   if (!locked)
     return;
   if (er_current_worker != NULL) {
@@ -505,9 +562,14 @@ static void er_service_unlock(er_scheduler* sys, bool locked) {
     er_current_worker->holds_mu = false;
   }
   pthread_mutex_unlock(&sys->mu);
+#endif
 }
 
 static void er_service_relock(er_scheduler* sys, bool locked) {
+#ifdef ENKI_WASM
+  AX_UNUSED(sys);
+  AX_UNUSED(locked);
+#else
   if (!locked)
     return;
   pthread_mutex_lock(&sys->mu);
@@ -516,6 +578,7 @@ static void er_service_relock(er_scheduler* sys, bool locked) {
               "service worker already holds scheduler mutex");
     er_current_worker->holds_mu = true;
   }
+#endif
 }
 
 /* Service the request parked by PL_RUN_BLOCKED.  The request spine and
@@ -835,9 +898,7 @@ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
   }
 }
 
-er_run_reason er_scheduler_run(er_scheduler* sys) {
-  ax_assume(sys->mt == NULL,
-            "er_scheduler_run: MT executor is attached; use it or free it");
+static er_run_reason er_deterministic_run(er_scheduler* sys) {
   pl_store_mutator_enter(sys->store);
   for (;;) {
     pl_store_mutator_leave(sys->store);
@@ -862,6 +923,14 @@ er_run_reason er_scheduler_run(er_scheduler* sys) {
   }
 }
 
+er_run_reason er_scheduler_run(er_scheduler* sys) {
+  ax_assume(sys != NULL, "er_scheduler_run: scheduler required");
+  ax_assume(sys->mt == NULL,
+            "er_scheduler_run: MT executor is attached; use it or free it");
+  return er_deterministic_run(sys);
+}
+
+#ifndef ENKI_WASM
 static er_run_reason er_run_reason_locked(er_scheduler* sys) {
   for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
     if (!it->adopted && it->started && it->status == ER_ACTOR_BLOCKED)
@@ -1178,6 +1247,35 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   pthread_mutex_unlock(&sys->mu);
   return out;
 }
+#else
+er_mt_executor* er_mt_executor_new(er_scheduler* sys, er_mt_config cfg) {
+  AX_UNUSED(cfg);
+  ax_assume(sys != NULL, "er_mt_executor_new: scheduler required");
+  ax_assume(sys->mt == NULL,
+            "er_mt_executor_new: scheduler already has an MT executor");
+  er_mt_executor* ex = calloc(1, sizeof(*ex));
+  ax_assume(ex != NULL, "oom");
+  ex->sys = sys;
+  sys->mt = ex;
+  return ex;
+}
+
+void er_mt_executor_free(er_mt_executor* ex) {
+  if (ex == NULL)
+    return;
+  ax_assume(ex->sys->mt == ex, "er_mt_executor_free: detached executor");
+  ex->sys->mt = NULL;
+  free(ex);
+}
+
+er_run_reason er_mt_executor_run(er_mt_executor* ex) {
+  ax_assume(ex != NULL, "er_mt_executor_run: executor required");
+  ax_assume(ex->sys->mode == ER_MODE_LIVE,
+            "er_mt_executor_run: record/replay requires the deterministic "
+            "scheduler");
+  return er_deterministic_run(ex->sys);
+}
+#endif
 
 /* Abandon the root's parked continuation: unwind to the watermarks the
  * arming recorded, so the embedder can re-arm the thread cleanly. */
@@ -1186,10 +1284,8 @@ static void er_root_unwind(er_actor* root) {
   root->status = ER_ACTOR_RUNNABLE;
 }
 
-er_drive_status er_scheduler_drive(er_scheduler* sys, er_actor* root) {
-  ax_assume(root->adopted, "er_scheduler_drive: actor is not adopted");
-  ax_assume(sys->mt == NULL,
-            "er_scheduler_drive: MT executor is attached; use it or free it");
+static er_drive_status er_deterministic_drive(er_scheduler* sys,
+                                              er_actor* root) {
   root->status = ER_ACTOR_RUNNABLE;
   er_enqueue(root);
   pl_store_mutator_enter(sys->store);
@@ -1233,6 +1329,14 @@ er_drive_status er_scheduler_drive(er_scheduler* sys, er_actor* root) {
   }
 }
 
+er_drive_status er_scheduler_drive(er_scheduler* sys, er_actor* root) {
+  ax_assume(root->adopted, "er_scheduler_drive: actor is not adopted");
+  ax_assume(sys->mt == NULL,
+            "er_scheduler_drive: MT executor is attached; use it or free it");
+  return er_deterministic_drive(sys, root);
+}
+
+#ifndef ENKI_WASM
 er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
   ax_assume(ex != NULL, "er_mt_executor_drive: executor required");
   ax_assume(root->adopted, "er_mt_executor_drive: actor is not adopted");
@@ -1327,6 +1431,18 @@ done:
   pthread_mutex_unlock(&sys->mu);
   return out;
 }
+#else
+er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
+  ax_assume(ex != NULL, "er_mt_executor_drive: executor required");
+  ax_assume(root->adopted, "er_mt_executor_drive: actor is not adopted");
+  ax_assume(root->sys == ex->sys,
+            "er_mt_executor_drive: root is from another scheduler");
+  ax_assume(ex->sys->mode == ER_MODE_LIVE,
+            "er_mt_executor_drive: record/replay requires the deterministic "
+            "scheduler");
+  return er_deterministic_drive(ex->sys, root);
+}
+#endif
 
 /* ── Event log & replay ────────────────────────────────────────────────── */
 
@@ -1590,9 +1706,13 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload) {
             "er_scheduler_inject: actor belongs to another scheduler");
   ax_assume(pl_is_nat63(payload) || pl_store_owns(sys->store, payload),
             "er_scheduler_inject: payload must be a nat63 or store-resident");
+#ifndef ENKI_WASM
   pthread_mutex_lock(&sys->mu);
+#endif
   if (to->status == ER_ACTOR_HALTED || to->status == ER_ACTOR_CRASHED) {
+#ifndef ENKI_WASM
     pthread_mutex_unlock(&sys->mu);
+#endif
     pl_store_mutator_leave(sys->store);
     return; /* a Chan nobody reads (reaver: send succeeds silently) */
   }
@@ -1613,7 +1733,9 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload) {
               "er_log: replay divergence at a host injection");
   }
   er_deliver(to, payload, 0, NULL);
+#ifndef ENKI_WASM
   pthread_mutex_unlock(&sys->mu);
+#endif
   pl_store_mutator_leave(sys->store);
 }
 
