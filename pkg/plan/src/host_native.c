@@ -113,6 +113,12 @@ pl_val pl_native_effect_fallback(pl_thread* t, pl_host_op op, size_t ab) {
     return pl_op82_write(t, ab);
   case PL_HOST_OP_CONNECT:
     return pl_op82_connect(t, ab);
+  case PL_HOST_OP_WATCH:
+    return pl_op82_watch(t, ab);
+  case PL_HOST_OP_WATCH_ADD:
+    return pl_op82_watch_add(t, ab);
+  case PL_HOST_OP_WATCH_WAIT:
+    return pl_op82_watch_wait(t, ab);
   case PL_HOST_OP_JPLAN_EVAL:
     pl_raise_msg(t, "JPLAN Eval is unavailable on the native host");
   case PL_HOST_OP_NONE:

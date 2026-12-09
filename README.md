@@ -48,6 +48,13 @@ the directory cannot be resolved or listed, the operation raises the PLAN
 exception `(ReadFolder path)`. A scanner can catch it with `Try` and retain
 its previous listing until a scan succeeds.
 
+`Watch 0` makes a watcher, and `WatchAdd watcher path` adds the folder at a
+path to it. `WatchWait watcher milliseconds` gives 1 when a watched folder may
+have changed and 0 when the time passed first. Make the watcher, look at the
+folders, then wait: a change after the look is kept for the wait. `CloseFd`
+ends a watcher. Folders below a watched folder are not watched. Linux reports
+changes through inotify. Other hosts report a possible change after 50 ms.
+
 Mount paths must be absolute and canonical. Equal paths and ancestor/descendant
 pairs are rejected in either argument order. Siblings such as `/src/lib` and
 `/src/app` are valid. Named mounts replace the default sandbox. For one host

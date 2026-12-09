@@ -105,6 +105,9 @@ pl_val pl_op82_closefd(pl_thread* t, size_t ab);
 pl_val pl_op82_listen(pl_thread* t, size_t ab);
 pl_val pl_op82_accept(pl_thread* t, size_t ab);
 pl_val pl_op82_connect(pl_thread* t, size_t ab);
+pl_val pl_op82_watch(pl_thread* t, size_t ab);
+pl_val pl_op82_watch_add(pl_thread* t, size_t ab);
+pl_val pl_op82_watch_wait(pl_thread* t, size_t ab);
 pl_val pl_op82_read(pl_thread* t, size_t ab);
 pl_val pl_op82_write(pl_thread* t, size_t ab);
 
