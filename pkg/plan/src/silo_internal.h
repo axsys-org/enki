@@ -25,6 +25,7 @@ typedef struct pl_silo_reader {
   void* ctx;
   bool (*read)(void* ctx, uint8_t* bytes, size_t len);
   bool (*rewind)(void* ctx);
+  void (*close)(void* ctx);
   uint64_t len;
   uint64_t pos;
 } pl_silo_reader;

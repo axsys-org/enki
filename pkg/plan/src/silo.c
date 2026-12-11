@@ -5,8 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <openssl/evp.h>
-
 #include "axsys/assume.h"
 #include "axsys/ds.h"
 #include "axsys/sha256.h"
@@ -566,33 +564,25 @@ bool pl_silo_encode_buffer(pl_val root, const pl_val* subpins, size_t nsub,
 }
 
 typedef struct silo_hash_sink {
-  EVP_MD_CTX* digest;
+  ax_sha256_ctx digest;
 } silo_hash_sink;
 
 static bool silo_hash_write(void* ctx, const uint8_t* bytes, size_t len) {
   silo_hash_sink* sink = ctx;
-  return EVP_DigestUpdate(sink->digest, bytes, len) == 1;
+  ax_sha256_update(&sink->digest, bytes, len);
+  return true;
 }
 
 bool pl_silo_hash(pl_val root, const pl_val* subpins, size_t nsub,
                   uint8_t out[32], char* err, size_t err_cap) {
   if (out == NULL)
     return silo_error(err, err_cap, "invalid Silo hash output");
-  EVP_MD_CTX* digest = EVP_MD_CTX_new();
-  if (digest == NULL)
-    return silo_error(err, err_cap, "cannot allocate Silo hash context");
-  if (EVP_DigestInit_ex(digest, EVP_sha256(), NULL) != 1) {
-    EVP_MD_CTX_free(digest);
-    return silo_error(err, err_cap, "cannot initialize Silo hash");
-  }
-
-  silo_hash_sink sink = {.digest = digest};
+  silo_hash_sink sink;
+  ax_sha256_init(&sink.digest);
   pl_silo_writer writer = {.ctx = &sink, .write = silo_hash_write};
   bool ok = pl_silo_encode(&writer, root, subpins, nsub, err, err_cap);
-  unsigned int hash_len = 0;
-  if (ok && (EVP_DigestFinal_ex(digest, out, &hash_len) != 1 || hash_len != 32))
-    ok = silo_error(err, err_cap, "cannot finalize Silo hash");
-  EVP_MD_CTX_free(digest);
+  if (ok)
+    ax_sha256_final(&sink.digest, out);
   return ok;
 }
 

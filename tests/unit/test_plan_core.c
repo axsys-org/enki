@@ -384,6 +384,10 @@ TEST(nat, from_decimal_roundtrip) {
   ASSERT(ok);
   ASSERT_EQ(pl_nat_bit_len(v), 129);
   ASSERT_EQ(pl_nat_limb_at(v, 2), 1);
+
+  ok = true;
+  ASSERT_EQ(pl_nat_from_decimal(t, "", 0, &ok), 0);
+  ASSERT_FALSE(ok);
   test_rt_free(&rt);
 }
 

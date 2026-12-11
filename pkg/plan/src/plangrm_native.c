@@ -18,13 +18,15 @@ const uint8_t* pl_plangrm_p6_identity(void) {
   return identity;
 }
 
-typedef uintptr_t nv;
+typedef uint64_t nv;
 typedef struct nc nc;
 typedef struct ne ne;
 typedef nv (*n_eval)(nc*, ne*);
 typedef nv (*n_call)(nc*, ne*, const nv*);
-#define NI(x)    (((nv)(x) << 1) | 1u)
-#define N_IMM(x) ((x) & 1u)
+#define NI(x)       (((nv)(uint64_t)(x) << 1) | 1u)
+#define N_IMM(x)    (((x) & 1u) != 0)
+#define N_PTR(T, v) ((T*)(uintptr_t)(v))
+#define N_BOX(p)    ((nv)(uintptr_t)(p))
 
 enum { N_THUNK, N_FUNCTION, N_ROW, N_NODE, N_PLAN };
 typedef struct {
@@ -140,15 +142,24 @@ static nv n_delay(nc* c, n_eval eval, ne* env) {
   t->h.kind = N_THUNK;
   t->eval = eval;
   t->env = env;
-  return (nv)t;
+  return N_BOX(t);
 }
 
+#ifdef ENKI_WASM
+/* Browser/Node V8 call stacks are smaller than native 8 MiB threads; cap
+ * recursive forcing/walking early so deep laws fall back to interpreted
+ * execution instead of trapping with RangeError. */
+#define N_MAX_DEPTH 512u
+#else
+#define N_MAX_DEPTH 2048u
+#endif
+
 static nv n_force(nc* c, nv v) {
-  if (++c->nesting > 2048)
+  if (++c->nesting > N_MAX_DEPTH)
     n_fail(c, PL_PLANGRM_LIMIT);
   pending* mark = c->forcing;
-  while (!N_IMM(v) && ((nh*)v)->kind == N_THUNK) {
-    nt* t = (nt*)v;
+  while (!N_IMM(v) && N_PTR(nh, v)->kind == N_THUNK) {
+    nt* t = N_PTR(nt, v);
     if (t->h.state == 2) {
       v = t->result;
       continue;
@@ -181,8 +192,8 @@ static nv n_plan(nc* c, pl_val v) {
   p->h.kind = N_PLAN;
   p->val = v;
   if (pl_tag(v) == PL_TAG_PIN && pl_pin_body(pl_ptr(v)) == 66)
-    c->pin66 = (nv)p;
-  return (nv)p;
+    c->pin66 = N_BOX(p);
+  return N_BOX(p);
 }
 
 static nv n_string(nc* c, const char* text, size_t len) {
@@ -198,7 +209,7 @@ static nv n_string(nc* c, const char* text, size_t len) {
   cells[0] = pl_hdr_make(PL_K_NAT, 0, limbs, PL_NAT_CELLS(limbs));
   memcpy(cells + 1, text, len);
   nv out = n_plan(c, pl_make(PL_TAG_NAT, cells));
-  ((np*)out)->owned = true;
+  N_PTR(np, out)->owned = true;
   return out;
 }
 
@@ -224,7 +235,7 @@ static nv n_row_head(nc* c, nv head, size_t n, const nv* args, unsigned tag) {
   r->head = head;
   r->n = n;
   memcpy(r->args, args, n * sizeof(nv));
-  return (nv)r;
+  return N_BOX(r);
 }
 
 static nv n_row(nc* c, size_t n, const nv* args) {
@@ -243,20 +254,20 @@ static nv n_constant(nc* c, unsigned tag) {
 
 static unsigned n_tag(nc* c, nv v) {
   v = n_force(c, v);
-  if (N_IMM(v) || ((nh*)v)->kind != N_NODE)
+  if (N_IMM(v) || N_PTR(nh, v)->kind != N_NODE)
     n_fail(c, PL_PLANGRM_INVALID);
-  return ((nr*)v)->tag;
+  return N_PTR(nr, v)->tag;
 }
 
 static size_t n_size(nc* c, nv v) {
   v = n_force(c, v);
   if (N_IMM(v))
     return 0;
-  nh* h = (nh*)v;
+  nh* h = N_PTR(nh, v);
   if (h->kind == N_ROW || h->kind == N_NODE)
-    return ((nr*)v)->n;
-  if (h->kind == N_PLAN && pl_tag(((np*)v)->val) == PL_TAG_APP)
-    return pl_app_n(pl_ptr(((np*)v)->val));
+    return N_PTR(nr, v)->n;
+  if (h->kind == N_PLAN && pl_tag(N_PTR(np, v)->val) == PL_TAG_APP)
+    return pl_app_n(pl_ptr(N_PTR(np, v)->val));
   return 0;
 }
 
@@ -264,11 +275,11 @@ static nv n_head(nc* c, nv v) {
   v = n_force(c, v);
   if (N_IMM(v))
     return v;
-  nh* h = (nh*)v;
+  nh* h = N_PTR(nh, v);
   if (h->kind == N_ROW || h->kind == N_NODE)
-    return ((nr*)v)->head;
-  if (h->kind == N_PLAN && pl_tag(((np*)v)->val) == PL_TAG_APP)
-    return n_plan(c, pl_app_head(pl_ptr(((np*)v)->val)));
+    return N_PTR(nr, v)->head;
+  if (h->kind == N_PLAN && pl_tag(N_PTR(np, v)->val) == PL_TAG_APP)
+    return n_plan(c, pl_app_head(pl_ptr(N_PTR(np, v)->val)));
   return v;
 }
 
@@ -276,9 +287,9 @@ static nv n_ix(nc* c, nv v, size_t i) {
   v = n_force(c, v);
   if (i >= n_size(c, v))
     return NI(0);
-  if (((nh*)v)->kind == N_PLAN)
-    return n_plan(c, pl_app_args(pl_ptr(((np*)v)->val))[i]);
-  return ((nr*)v)->args[i];
+  if (N_PTR(nh, v)->kind == N_PLAN)
+    return n_plan(c, pl_app_args(pl_ptr(N_PTR(np, v)->val))[i]);
+  return N_PTR(nr, v)->args[i];
 }
 
 static nv n_pick_eval(nc* c, ne* e) {
@@ -298,7 +309,7 @@ static nv n_function(nc* c, n_call call, ne* env, unsigned arity) {
   f->call = call;
   f->env = env;
   f->arity = arity;
-  return (nv)f;
+  return N_BOX(f);
 }
 
 static nv n_builtin_call(nc*, unsigned, const nv*);
@@ -345,9 +356,9 @@ static nv n_picker(nc* c, size_t index) {
 
 static nv n_apply(nc* c, nv value, size_t n, const nv* args) {
   value = n_force(c, value);
-  if (N_IMM(value) || ((nh*)value)->kind != N_FUNCTION)
+  if (N_IMM(value) || N_PTR(nh, value)->kind != N_FUNCTION)
     n_fail(c, PL_PLANGRM_INVALID);
-  nf* f = (nf*)value;
+  nf* f = N_PTR(nf, value);
   size_t need = f->arity - f->bound;
   if (n < need) {
     nf* partial = n_alloc(c, sizeof(*f) + (f->bound + n) * sizeof(nv));
@@ -355,7 +366,7 @@ static nv n_apply(nc* c, nv value, size_t n, const nv* args) {
     memcpy(partial->args, f->args, f->bound * sizeof(nv));
     memcpy(partial->args + f->bound, args, n * sizeof(nv));
     partial->bound += (unsigned)n;
-    return (nv)partial;
+    return N_BOX(partial);
   }
   nv small[16];
   nv* all = f->arity <= 16 ? small : n_alloc(c, f->arity * sizeof(nv));
@@ -374,8 +385,8 @@ static nv n_call2(nc* c, nv f, nv a, nv b) {
 }
 
 static bool n_is_nat(nv v) {
-  return N_IMM(v) ||
-         (((nh*)v)->kind == N_PLAN && pl_tag(((np*)v)->val) == PL_TAG_NAT);
+  return N_IMM(v) || (N_PTR(nh, v)->kind == N_PLAN &&
+                      pl_tag(N_PTR(np, v)->val) == PL_TAG_NAT);
 }
 
 static int n_compare(nc*, nv, nv);
@@ -385,14 +396,14 @@ static int n_compare_inner(nc* c, nv a, nv b) {
   if (a == b)
     return 0;
   if (n_is_nat(a) && n_is_nat(b)) {
-    pl_val av = N_IMM(a) ? a >> 1 : ((np*)a)->val;
-    pl_val bv = N_IMM(b) ? b >> 1 : ((np*)b)->val;
+    pl_val av = N_IMM(a) ? a >> 1 : N_PTR(np, a)->val;
+    pl_val bv = N_IMM(b) ? b >> 1 : N_PTR(np, b)->val;
     return pl_nat_cmp(av, bv);
   }
   if (n_is_nat(a) || n_is_nat(b))
     return n_is_nat(a) ? -1 : 1;
-  if (((nh*)a)->kind == N_PLAN && ((nh*)b)->kind == N_PLAN) {
-    pl_val av = ((np*)a)->val, bv = ((np*)b)->val;
+  if (N_PTR(nh, a)->kind == N_PLAN && N_PTR(nh, b)->kind == N_PLAN) {
+    pl_val av = N_PTR(np, a)->val, bv = N_PTR(np, b)->val;
     if (av == bv)
       return 0;
     if (pl_tag(av) != pl_tag(bv))
@@ -416,11 +427,11 @@ static int n_compare_inner(nc* c, nv a, nv b) {
                            n_plan(c, pl_law_body(pl_ptr(bv))));
     }
   }
-  if (((nh*)a)->kind == N_NODE || ((nh*)b)->kind == N_NODE) {
-    if (((nh*)a)->kind != ((nh*)b)->kind)
-      return ((nh*)a)->kind < ((nh*)b)->kind ? -1 : 1;
-    if (((nr*)a)->tag != ((nr*)b)->tag)
-      return ((nr*)a)->tag < ((nr*)b)->tag ? -1 : 1;
+  if (N_PTR(nh, a)->kind == N_NODE || N_PTR(nh, b)->kind == N_NODE) {
+    if (N_PTR(nh, a)->kind != N_PTR(nh, b)->kind)
+      return N_PTR(nh, a)->kind < N_PTR(nh, b)->kind ? -1 : 1;
+    if (N_PTR(nr, a)->tag != N_PTR(nr, b)->tag)
+      return N_PTR(nr, a)->tag < N_PTR(nr, b)->tag ? -1 : 1;
   }
   size_t an = n_size(c, a), bn = n_size(c, b);
   if (!an || !bn)
@@ -437,7 +448,7 @@ static int n_compare_inner(nc* c, nv a, nv b) {
 }
 
 static int n_compare(nc* c, nv a, nv b) {
-  if (++c->walking > 2048)
+  if (++c->walking > N_MAX_DEPTH)
     n_fail(c, PL_PLANGRM_LIMIT);
   int out = n_compare_inner(c, a, b);
   --c->walking;
@@ -446,12 +457,13 @@ static int n_compare(nc* c, nv a, nv b) {
 
 static void n_deep(nc* c, nv v) {
   v = n_force(c, v);
-  if (N_IMM(v) || ((nh*)v)->kind == N_PLAN || ((nh*)v)->kind == N_FUNCTION)
+  if (N_IMM(v) || N_PTR(nh, v)->kind == N_PLAN ||
+      N_PTR(nh, v)->kind == N_FUNCTION)
     return;
-  nr* r = (nr*)v;
+  nr* r = N_PTR(nr, v);
   if (r->h.state == 2)
     return;
-  if (++c->walking > 2048)
+  if (++c->walking > N_MAX_DEPTH)
     n_fail(c, PL_PLANGRM_LIMIT);
   n_deep(c, r->head);
   for (size_t i = 0; i < r->n; ++i)
@@ -629,17 +641,17 @@ static nv n_builtin_call(nc* c, unsigned id, const nv* a) {
   case NB_IsPin:
   case NB_IsLaw: {
     nv v = n_force(c, a[0]);
-    return NI(!N_IMM(v) && ((nh*)v)->kind == N_PLAN &&
-              pl_tag(((np*)v)->val) ==
+    return NI(!N_IMM(v) && N_PTR(nh, v)->kind == N_PLAN &&
+              pl_tag(N_PTR(np, v)->val) ==
                   (id == NB_IsPin ? PL_TAG_PIN : PL_TAG_LAW));
   }
   case NB_Unpin:
   case NB_Arity:
   case NB_Body: {
     nv v = n_force(c, a[0]);
-    if (N_IMM(v) || ((nh*)v)->kind != N_PLAN)
+    if (N_IMM(v) || N_PTR(nh, v)->kind != N_PLAN)
       return NI(0);
-    pl_val p = ((np*)v)->val;
+    pl_val p = N_PTR(np, v)->val;
     if (id == NB_Unpin)
       return pl_tag(p) == PL_TAG_PIN ? n_plan(c, pl_pin_body(pl_ptr(p))) : v;
     if (pl_tag(p) != PL_TAG_LAW)
@@ -1245,8 +1257,8 @@ pl_plangrm_status pl_plangrm_compile_p6(pl_thread* t, pl_val law, pl_val* out) {
     vals[i] = v;
     if (N_IMM(v))
       pl_vpush(t, v >> 1);
-    else if (((nh*)v)->kind == N_PLAN) {
-      np* p = (np*)v;
+    else if (N_PTR(nh, v)->kind == N_PLAN) {
+      np* p = N_PTR(np, v);
       if (p->owned) {
         extra += pl_hdr_cells(*pl_ptr(p->val));
         pl_vpush(t, 0);
@@ -1258,8 +1270,8 @@ pl_plangrm_status pl_plangrm_compile_p6(pl_thread* t, pl_val law, pl_val* out) {
   pl_gc_reserve(t, PL_APP_CELLS((uint32_t)n) + extra);
   for (size_t i = 0; i < n; ++i) {
     nv v = vals[i];
-    if (!N_IMM(v) && ((np*)v)->owned) {
-      pl_val old = ((np*)v)->val;
+    if (!N_IMM(v) && N_PTR(np, v)->owned) {
+      pl_val old = N_PTR(np, v)->val;
       uint32_t cells = pl_hdr_cells(*pl_ptr(old));
       pl_cell* copy = pl_bump(t, cells);
       memcpy(copy, pl_ptr(old), cells * sizeof(pl_cell));

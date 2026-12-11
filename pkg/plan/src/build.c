@@ -173,7 +173,10 @@ pl_val pl_nf_field(pl_val v, uint32_t i) {
 }
 
 size_t pl_wormhole_cells(size_t n) {
-  if (n > ((uint64_t)UINT32_MAX - 3) * sizeof(pl_cell))
+  size_t max_cells = SIZE_MAX / sizeof(pl_cell);
+  if ((uint64_t)max_cells > UINT32_MAX)
+    max_cells = UINT32_MAX;
+  if (n > (max_cells - 3) * sizeof(pl_cell))
     return 0;
   return 3 + n / sizeof(pl_cell) + (n % sizeof(pl_cell) != 0);
 }

@@ -3,10 +3,27 @@
 #include "axsys/buddy.h"
 #include "axsys/ds.h"
 #include "batch.h"
+#include "store_internal.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef ENKI_WASM
 #include <sys/mman.h>
+#endif
+
+#ifdef ENKI_WASM
+#define GC2_LOCK(m)      ((void)0)
+#define GC2_UNLOCK(m)    ((void)0)
+#define GC2_SIGNAL(c)    ((void)0)
+#define GC2_BROADCAST(c) ((void)0)
+#define GC2_WAIT(c, m)   ax_abort("gc2 cond wait on single-threaded WASM")
+#else
+#define GC2_LOCK(m)      pthread_mutex_lock(m)
+#define GC2_UNLOCK(m)    pthread_mutex_unlock(m)
+#define GC2_SIGNAL(c)    pthread_cond_signal(c)
+#define GC2_BROADCAST(c) pthread_cond_broadcast(c)
+#define GC2_WAIT(c, m)   pthread_cond_wait(c, m)
+#endif
 
 /* Buddy blocks are page multiples on both 4 KiB and 16 KiB hosts. Small
  * objects share 64 KiB slabs; larger objects own a rounded buddy extent. */
@@ -39,9 +56,11 @@ typedef struct gc2_span {
 } gc2_span;
 
 struct pl_gc2 {
+#ifndef ENKI_WASM
   pthread_mutex_t mu;
   pthread_cond_t cv;
   pthread_t sweeper;
+#endif
   bool shutdown, sweeping;
   ax_buddy buddy;
   gc2_span** pages;
@@ -52,8 +71,10 @@ struct pl_gc2 {
   size_t serial, allocated_since, threshold, budget;
   pl_gc2_stats stats;
   gc2_finalizer* finalizers;
+#ifndef ENKI_WASM
   pthread_mutex_t world_mu;
   pthread_cond_t world_cv;
+#endif
   size_t active, blocking;
   bool stopped;
   bool requested; /* atomic via __atomic builtins */
@@ -67,7 +88,11 @@ typedef struct gc2_scope {
   bool parked; /* inside a syscall that touches neither heap nor store */
   struct gc2_scope* next;
 } gc2_scope;
+#ifdef ENKI_WASM
+static gc2_scope* scopes;
+#else
 static _Thread_local gc2_scope* scopes;
+#endif
 
 static gc2_scope* scope_for(pl_store* s) {
   for (gc2_scope* sc = scopes; sc; sc = sc->next)
@@ -87,11 +112,11 @@ void pl_store_mutator_enter(pl_store* s) {
   sc = malloc(sizeof(*sc));
   ax_assume(sc != NULL, "oom");
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->world_mu);
+  GC2_LOCK(&g->world_mu);
   while (g->stopped)
-    pthread_cond_wait(&g->world_cv, &g->world_mu);
+    GC2_WAIT(&g->world_cv, &g->world_mu);
   g->active++;
-  pthread_mutex_unlock(&g->world_mu);
+  GC2_UNLOCK(&g->world_mu);
   *sc = (gc2_scope){.store = s, .depth = 1, .next = scopes};
   scopes = sc;
 }
@@ -110,13 +135,13 @@ void pl_store_mutator_leave(pl_store* s) {
   bool blocking = sc->blocking;
   free(sc);
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->world_mu);
+  GC2_LOCK(&g->world_mu);
   ax_assume(g->active != 0, "gc2 active count underflow");
   g->active--;
   if (blocking)
     g->blocking--;
-  pthread_cond_broadcast(&g->world_cv);
-  pthread_mutex_unlock(&g->world_mu);
+  GC2_BROADCAST(&g->world_cv);
+  GC2_UNLOCK(&g->world_mu);
 }
 
 void pl_store_mutator_blocking(pl_store* s) {
@@ -126,13 +151,13 @@ void pl_store_mutator_blocking(pl_store* s) {
   if (!sc || sc->blocking)
     return;
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->world_mu);
+  GC2_LOCK(&g->world_mu);
   sc->blocking = true;
   g->blocking++;
   /* A collector already waiting for active scopes must reopen the gate:
    * another actor may be needed to complete this operation. */
-  pthread_cond_broadcast(&g->world_cv);
-  pthread_mutex_unlock(&g->world_mu);
+  GC2_BROADCAST(&g->world_cv);
+  GC2_UNLOCK(&g->world_mu);
 }
 
 void pl_store_mutator_park(pl_store* s) {
@@ -142,14 +167,14 @@ void pl_store_mutator_park(pl_store* s) {
   if (!sc || sc->parked)
     return;
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->world_mu);
+  GC2_LOCK(&g->world_mu);
   sc->parked = true;
   ax_assume(g->active != 0, "gc2 park without an active scope");
   g->active--;
   if (sc->blocking)
     g->blocking--;
-  pthread_cond_broadcast(&g->world_cv);
-  pthread_mutex_unlock(&g->world_mu);
+  GC2_BROADCAST(&g->world_cv);
+  GC2_UNLOCK(&g->world_mu);
 }
 
 void pl_store_mutator_unpark(pl_store* s) {
@@ -159,34 +184,34 @@ void pl_store_mutator_unpark(pl_store* s) {
   if (!sc || !sc->parked)
     return;
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->world_mu);
+  GC2_LOCK(&g->world_mu);
   while (g->stopped)
-    pthread_cond_wait(&g->world_cv, &g->world_mu);
+    GC2_WAIT(&g->world_cv, &g->world_mu);
   g->active++;
   if (sc->blocking)
     g->blocking++;
   sc->parked = false;
-  pthread_mutex_unlock(&g->world_mu);
+  GC2_UNLOCK(&g->world_mu);
 }
 
 void pl_store_gc_add_roots(pl_store* s, pl_root_source fn, void* ctx) {
   pl_store_mutator_enter(s);
-  pthread_mutex_lock(&s->mu);
+  pl_store_lock(s);
   ax_arrpush(s->gc2->roots, ((pl_root_entry){fn, ctx}));
-  pthread_mutex_unlock(&s->mu);
+  pl_store_unlock(s);
   pl_store_mutator_leave(s);
 }
 
 void pl_store_gc_del_roots(pl_store* s, pl_root_source fn, void* ctx) {
   pl_store_mutator_enter(s);
-  pthread_mutex_lock(&s->mu);
+  pl_store_lock(s);
   ptrdiff_t i;
   for (i = 0; i < ax_arrlen(s->gc2->roots); i++)
     if (s->gc2->roots[i].fn == fn && s->gc2->roots[i].ctx == ctx)
       break;
   ax_assume(i < ax_arrlen(s->gc2->roots), "unknown gc2 root source");
   ax_arrdelswap(s->gc2->roots, i);
-  pthread_mutex_unlock(&s->mu);
+  pl_store_unlock(s);
   pl_store_mutator_leave(s);
 }
 
@@ -226,8 +251,10 @@ static void span_free(pl_store* s, gc2_span* sp) {
   for (size_t p = sp->offset / GC2_PAGE;
        p < (sp->offset + sp->bytes) / GC2_PAGE; p++)
     g->pages[p] = NULL;
+#ifndef ENKI_WASM
   /* Discard only whole, empty extents. Never discard live slab neighbours. */
   (void)madvise(s->lo + sp->offset, sp->bytes, MADV_DONTNEED);
+#endif
   ax_buddy_free(&g->buddy, sp->offset, sp->bytes);
   g->stats.span_bytes -= sp->bytes;
   free(sp);
@@ -262,6 +289,7 @@ static void sweep_span(pl_store* s, gc2_span* sp) {
     available(g, sp);
 }
 
+#ifndef ENKI_WASM
 static void* sweep_main(void* arg) {
   pl_store* s = arg;
   struct pl_gc2* g = s->gc2;
@@ -286,12 +314,17 @@ static void* sweep_main(void* arg) {
   pthread_mutex_unlock(&g->mu);
   return NULL;
 }
+#endif
 
 void pl_gc2_init(pl_store* s, size_t capacity) {
   struct pl_gc2* g = calloc(1, sizeof(*g));
   ax_assume(g != NULL, "oom");
   s->gc2 = g;
   ax_assume(ax_buddy_init(&g->buddy, capacity, GC2_PAGE), "gc2 buddy init");
+#ifdef ENKI_WASM
+  s->lo = calloc(1, capacity);
+  ax_assume(s->lo != NULL, "gc2 wasm allocation of %zu bytes failed", capacity);
+#else
   /* Reserve address space without charging the entire (normally 256 GiB)
    * window against Linux's commit limit, as the previous arena did. */
   s->lo = mmap(NULL, capacity, PROT_READ | PROT_WRITE,
@@ -299,10 +332,14 @@ void pl_gc2_init(pl_store* s, size_t capacity) {
   ax_assume(s->lo != MAP_FAILED,
             "gc2 address reservation of %zu bytes failed: %s", capacity,
             strerror(errno));
+#endif
   s->hi = s->lo + capacity;
   g->pages = calloc(capacity / GC2_PAGE, sizeof(*g->pages));
   ax_assume(g->pages != NULL, "oom");
   g->stats.capacity_bytes = capacity;
+#ifdef ENKI_WASM
+  g->threshold = g->budget = (size_t)8 << 20;
+#else
   g->threshold = g->budget = (size_t)64 << 20;
   ax_assume(pthread_mutex_init(&g->mu, NULL) == 0, "gc2 mutex");
   ax_assume(pthread_cond_init(&g->cv, NULL) == 0, "gc2 cond");
@@ -310,31 +347,34 @@ void pl_gc2_init(pl_store* s, size_t capacity) {
   ax_assume(pthread_cond_init(&g->world_cv, NULL) == 0, "gc2 world cond");
   ax_assume(pthread_create(&g->sweeper, NULL, sweep_main, s) == 0,
             "gc2 sweeper creation");
+#endif
 }
 
 void pl_store_gc_run_finalizers(pl_store* s) {
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->mu);
+  GC2_LOCK(&g->mu);
   gc2_finalizer* list = g->finalizers;
   g->finalizers = NULL;
-  pthread_mutex_unlock(&g->mu);
+  GC2_UNLOCK(&g->mu);
   while (list) {
     gc2_finalizer* f = list;
     list = f->next;
     f->drop(f->context);
-    pthread_mutex_lock(&g->mu);
+    GC2_LOCK(&g->mu);
     g->stats.external_bytes -= f->bytes;
-    pthread_mutex_unlock(&g->mu);
+    GC2_UNLOCK(&g->mu);
     free(f);
   }
 }
 
 void pl_store_gc_wait(pl_store* s) {
+#ifndef ENKI_WASM
   struct pl_gc2* g = s->gc2;
   pthread_mutex_lock(&g->mu);
   while (g->sweeping)
     pthread_cond_wait(&g->cv, &g->mu);
   pthread_mutex_unlock(&g->mu);
+#endif
   pl_store_gc_run_finalizers(s);
 }
 
@@ -343,11 +383,13 @@ void pl_gc2_destroy(pl_store* s) {
   pl_store_gc_wait(s);
   ax_assume(!g->active && !g->stopped && !s->heaps && !ax_arrlen(g->roots),
             "gc2 teardown with live participants");
+#ifndef ENKI_WASM
   pthread_mutex_lock(&g->mu);
   g->shutdown = true;
   pthread_cond_signal(&g->cv);
   pthread_mutex_unlock(&g->mu);
   ax_assume(pthread_join(g->sweeper, NULL) == 0, "gc2 sweeper join");
+#endif
   while (g->spans) {
     gc2_span* next = g->spans->next;
     for (uint32_t i = 0; i < g->spans->count; i++)
@@ -357,14 +399,20 @@ void pl_gc2_destroy(pl_store* s) {
     g->spans = next;
   }
   pl_store_gc_run_finalizers(s);
+#ifdef ENKI_WASM
+  free(s->lo);
+#else
   (void)munmap(s->lo, g->buddy.capacity);
+#endif
   ax_buddy_destroy(&g->buddy);
   free(g->pages);
   ax_arrfree(g->roots);
+#ifndef ENKI_WASM
   pthread_cond_destroy(&g->cv);
   pthread_mutex_destroy(&g->mu);
   pthread_cond_destroy(&g->world_cv);
   pthread_mutex_destroy(&g->world_mu);
+#endif
   free(g);
 }
 
@@ -375,7 +423,7 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
   size_t bytes = cells * sizeof(pl_cell), klass = 0;
   while (klass < GC2_CLASSES && classes[klass] < bytes)
     klass++;
-  pthread_mutex_lock(&g->mu);
+  GC2_LOCK(&g->mu);
   gc2_span* sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
   /* Sweep before growing/reusing a span. No new allocation is ever placed
    * in a span still on this epoch's sweep queue. */
@@ -388,7 +436,7 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
     size_t offset =
         ax_buddy_alloc(&g->buddy, bytes < GC2_PAGE ? GC2_PAGE : bytes, &actual);
     if (offset == SIZE_MAX) {
-      pthread_mutex_unlock(&g->mu);
+      GC2_UNLOCK(&g->mu);
       return NULL;
     }
     size_t stride = klass < GC2_CLASSES ? classes[klass] : actual;
@@ -427,20 +475,20 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
   if (g->threshold && g->allocated_since >= g->budget)
     __atomic_store_n(&g->requested, true, __ATOMIC_RELEASE);
   pl_cell* out = (pl_cell*)(s->lo + sp->offset + i * sp->stride);
-  pthread_mutex_unlock(&g->mu);
+  GC2_UNLOCK(&g->mu);
   return out;
 }
 
 size_t pl_gc2_checkpoint(pl_store* s) {
-  pthread_mutex_lock(&s->gc2->mu);
+  GC2_LOCK(&s->gc2->mu);
   size_t serial = s->gc2->serial;
-  pthread_mutex_unlock(&s->gc2->mu);
+  GC2_UNLOCK(&s->gc2->mu);
   return serial;
 }
 
 void pl_gc2_rollback(pl_store* s, size_t checkpoint) {
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->mu);
+  GC2_LOCK(&g->mu);
   ax_assume(checkpoint <= g->serial, "invalid gc2 checkpoint");
   /* Load transactions retain store.mu throughout. Other allocations take
    * that same lock; post-checkpoint objects are unpublished and swept/fresh. */
@@ -461,7 +509,7 @@ void pl_gc2_rollback(pl_store* s, size_t checkpoint) {
     sp = next;
   }
   g->serial = checkpoint;
-  pthread_mutex_unlock(&g->mu);
+  GC2_UNLOCK(&g->mu);
 }
 
 static gc2_slot* find_slot(pl_store* s, pl_val v, gc2_span** span) {
@@ -556,21 +604,22 @@ static void trace_visit(pl_val* slot, void* ctx) {
 void pl_gc2_set_finalizer(pl_store* s, pl_val v, void (*drop)(void*),
                           void* context) {
   struct pl_gc2* g = s->gc2;
+  AX_UNUSED(g);
   gc2_finalizer* f = calloc(1, sizeof(*f));
   ax_assume(f && drop, "invalid finalizer");
   f->drop = drop;
   f->context = context;
-  pthread_mutex_lock(&g->mu);
+  GC2_LOCK(&g->mu);
   gc2_slot* slot = find_slot(s, v, NULL);
   ax_assume(slot && slot->serial && !slot->finalizer,
             "invalid resource allocation");
   slot->finalizer = f;
-  pthread_mutex_unlock(&g->mu);
+  GC2_UNLOCK(&g->mu);
 }
 
 void pl_store_gc_charge(pl_store* s, pl_val v, size_t bytes) {
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->mu);
+  GC2_LOCK(&g->mu);
   gc2_slot* slot = find_slot(s, v, NULL);
   ax_assume(slot && slot->serial && slot->finalizer, "charge without resource");
   size_t old = slot->finalizer->bytes;
@@ -586,7 +635,7 @@ void pl_store_gc_charge(pl_store* s, pl_val v, size_t bytes) {
     if (g->threshold && g->allocated_since >= g->budget)
       __atomic_store_n(&g->requested, true, __ATOMIC_RELEASE);
   }
-  pthread_mutex_unlock(&g->mu);
+  GC2_UNLOCK(&g->mu);
 }
 
 void pl_gc2_visit_code(const pl_code* code, pl_root_visit visit, void* ctx) {
@@ -732,23 +781,28 @@ void pl_store_gc_request(pl_store* s) {
 static bool collect(pl_store* s, bool force) {
   struct pl_gc2* g = s->gc2;
   ax_assume(scope_for(s) == NULL, "gc2 collection inside a mutator scope");
-  pthread_mutex_lock(&g->world_mu);
+  GC2_LOCK(&g->world_mu);
+#ifndef ENKI_WASM
 retry:
   while (g->stopped)
     pthread_cond_wait(&g->world_cv, &g->world_mu);
+#endif
   if (!force && !__atomic_load_n(&g->requested, __ATOMIC_ACQUIRE)) {
-    pthread_mutex_unlock(&g->world_mu);
+    GC2_UNLOCK(&g->world_mu);
     return false;
   }
   if (g->blocking) {
+#ifndef ENKI_WASM
     if (force) {
       pthread_cond_wait(&g->world_cv, &g->world_mu);
       goto retry;
     }
-    pthread_mutex_unlock(&g->world_mu);
+#endif
+    GC2_UNLOCK(&g->world_mu);
     return false;
   }
   g->stopped = true;
+#ifndef ENKI_WASM
   while (g->active && !g->blocking)
     pthread_cond_wait(&g->world_cv, &g->world_mu);
   if (g->blocking) {
@@ -759,12 +813,13 @@ retry:
     pthread_mutex_unlock(&g->world_mu);
     return false;
   }
-  pthread_mutex_unlock(&g->world_mu);
+#endif
+  GC2_UNLOCK(&g->world_mu);
   pl_store_gc_wait(s);
   /* No mutator can own save_mu/mu now. Follow the store's lock order. */
-  pthread_mutex_lock(&s->save_mu);
-  pthread_mutex_lock(&s->mu);
-  pthread_mutex_lock(&g->mu);
+  pl_store_save_lock(s);
+  pl_store_lock(s);
+  GC2_LOCK(&g->mu);
   mark_world(s);
   size_t n = 0;
   for (gc2_span* sp = g->spans; sp; sp = sp->next)
@@ -780,15 +835,23 @@ retry:
   g->budget =
       g->stats.live_bytes > g->threshold ? g->stats.live_bytes : g->threshold;
   __atomic_store_n(&g->requested, false, __ATOMIC_RELEASE);
+#ifdef ENKI_WASM
+  while (g->work_n)
+    sweep_span(s, g->work[--g->work_n]);
+  free(g->work);
+  g->work = NULL;
+  g->sweeping = false;
+#else
   g->sweeping = true;
   pthread_cond_signal(&g->cv);
-  pthread_mutex_unlock(&g->mu);
-  pthread_mutex_unlock(&s->mu);
-  pthread_mutex_unlock(&s->save_mu);
-  pthread_mutex_lock(&g->world_mu);
+#endif
+  GC2_UNLOCK(&g->mu);
+  pl_store_unlock(s);
+  pl_store_save_unlock(s);
+  GC2_LOCK(&g->world_mu);
   g->stopped = false;
-  pthread_cond_broadcast(&g->world_cv);
-  pthread_mutex_unlock(&g->world_mu);
+  GC2_BROADCAST(&g->world_cv);
+  GC2_UNLOCK(&g->world_mu);
   return true;
 }
 
@@ -805,19 +868,19 @@ bool pl_store_gc_poll(pl_store* s) {
 
 void pl_store_gc_set_threshold(pl_store* s, size_t bytes) {
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->mu);
+  GC2_LOCK(&g->mu);
   g->threshold = bytes;
   g->budget = bytes > g->stats.live_bytes ? bytes : g->stats.live_bytes;
   if (bytes && g->allocated_since >= g->budget)
     pl_store_gc_request(s);
-  pthread_mutex_unlock(&g->mu);
+  GC2_UNLOCK(&g->mu);
 }
 
 pl_gc2_stats pl_store_gc_stats(pl_store* s) {
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->mu);
+  GC2_LOCK(&g->mu);
   pl_gc2_stats stats = g->stats;
   stats.sweeping = g->sweeping;
-  pthread_mutex_unlock(&g->mu);
+  GC2_UNLOCK(&g->mu);
   return stats;
 }
