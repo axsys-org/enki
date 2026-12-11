@@ -16,6 +16,7 @@
 #include "axsys/base58.h"
 #include "axsys/sha256.h"
 #include "axsys/util.h"
+#include "gc2_internal.h"
 #include "internal.h"
 #include "plan/build.h"
 #include "plan/canon.h"
@@ -808,6 +809,7 @@ static pl_val op_gc_collect(pl_thread* t, size_t ab) {
     return 0;
   pl_gc_collect_now(t);
   uint64_t live_bytes = (uint64_t)pl_gc_live_cells(t->heap) * sizeof(pl_cell);
+  pl_gc_reserve(t, PL_NAT_CELLS(1));
   return pl_mk_nat_u64(t, live_bytes ? live_bytes : 1u);
 }
 
@@ -897,8 +899,11 @@ static void pl_eq_publish(pl_store* store, pl_val proxy, pl_val target) {
    * may already have resolved a shared store proxy while we compared it. */
   pl_store_save_lock(store);
   pl_cell* p = pl_ptr(proxy);
-  if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0)
+  if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0) {
+    if (pl_store_owns(store, proxy))
+      pl_gc2_satb_keep(store, (pl_val)p[5]);
     pl_pin_set_target(p, target);
+  }
   pl_store_save_unlock(store);
 }
 
@@ -1538,34 +1543,40 @@ static uint64_t op_u64_gcd(uint64_t u, uint64_t v) {
 
 #ifndef ENKI_WASM
 static void op_mpz_from_nat(mpz_t out, pl_val v) {
-  if (pl_is_nat63(v)) {
-    mpz_init_set_ui(out, (unsigned long)v);
-    return;
-  }
-  size_t n = pl_nat_byte_len(v);
-  uint8_t* buf = malloc(n ? n : 1);
-  if (!buf) {
-    mpz_init_set_ui(out, 0);
-    return;
-  }
-  for (size_t i = 0; i < n; i++)
-    buf[i] = pl_nat_byte_at(v, i);
   mpz_init(out);
-  mpz_import(out, n, -1, 1, -1, 0, buf);
-  free(buf);
+  if (pl_is_nat63(v)) {
+    uint64_t w = (uint64_t)v;
+    if (w != 0)
+      mpz_import(out, 1, -1, sizeof(w), 0, 0, &w);
+    return;
+  }
+  pl_cell* p = pl_ptr(v);
+  uint32_t nlimbs = pl_nat_limbs(p);
+  if (nlimbs > 0)
+    mpz_import(out, nlimbs, -1, sizeof(uint64_t), 0, 0, pl_nat_limb_ptr(p));
 }
 
-static pl_val op_nat_from_mpz(pl_thread* t, const mpz_t z) {
-  if (mpz_sgn(z) == 0)
+static pl_val op_nat_from_mpz_clear(pl_thread* t, mpz_t z) {
+  if (mpz_sgn(z) == 0) {
+    mpz_clear(z);
     return 0u;
-  if (mpz_sizeinbase(z, 2) <= 63)
-    return (pl_val)mpz_get_ui(z);
+  }
+  if (mpz_sizeinbase(z, 2) <= 63) {
+    uint64_t w = 0;
+    size_t count = 0;
+    mpz_export(&w, &count, -1, sizeof(w), 0, 0, z);
+    mpz_clear(z);
+    return (pl_val)w;
+  }
   size_t n = (mpz_sizeinbase(z, 2) + 7u) / 8u;
   uint8_t* buf = malloc(n);
-  if (!buf)
+  if (!buf) {
+    mpz_clear(z);
     pl_raise_msg(t, "Rat: out of memory");
+  }
   size_t count = 0;
   mpz_export(buf, &count, -1, 1, -1, 0, z);
+  mpz_clear(z);
   pl_val r = pl_nat_from_bytes(t, buf, count);
   free(buf);
   return r;
@@ -1609,11 +1620,9 @@ static pl_val op_gcd(pl_thread* t, size_t ab) {
   op_mpz_from_nat(mb, b);
   mpz_init(mg);
   mpz_gcd(mg, ma, mb);
-  pl_val r = op_nat_from_mpz(t, mg);
   mpz_clear(ma);
   mpz_clear(mb);
-  mpz_clear(mg);
-  return r;
+  return op_nat_from_mpz_clear(t, mg);
 #endif
 }
 
@@ -1663,10 +1672,13 @@ static pl_val op_rat_pack(pl_thread* t, pl_val brand, bool neg, pl_val mag,
 }
 
 #ifndef ENKI_WASM
-static pl_val op_rat_pack_mpz(pl_thread* t, pl_val brand, bool neg, mpz_t mag,
-                              mpz_t den) {
-  if (mpz_sgn(mag) == 0)
+static pl_val op_rat_pack_mpz_clear(pl_thread* t, pl_val brand, bool neg,
+                                    mpz_t mag, mpz_t den) {
+  if (mpz_sgn(mag) == 0) {
+    mpz_clear(mag);
+    mpz_clear(den);
     return op_rat_pack(t, brand, false, 0u, 1u);
+  }
   mpz_t g;
   mpz_init(g);
   mpz_gcd(g, mag, den);
@@ -1675,10 +1687,37 @@ static pl_val op_rat_pack_mpz(pl_thread* t, pl_val brand, bool neg, mpz_t mag,
     mpz_tdiv_q(den, den, g);
   }
   mpz_clear(g);
+  size_t n_mag = (mpz_sizeinbase(mag, 2) + 7u) / 8u;
+  size_t n_den = (mpz_sizeinbase(den, 2) + 7u) / 8u;
+  bool mag_big = mpz_sizeinbase(mag, 2) > 63;
+  bool den_big = mpz_sizeinbase(den, 2) > 63;
+  uint64_t mag64 = 0, den64 = 0;
+  uint8_t* mag_buf = mag_big ? malloc(n_mag) : NULL;
+  uint8_t* den_buf = den_big ? malloc(n_den) : NULL;
+  if ((mag_big && !mag_buf) || (den_big && !den_buf)) {
+    free(mag_buf);
+    free(den_buf);
+    mpz_clear(mag);
+    mpz_clear(den);
+    pl_raise_msg(t, "Rat: out of memory");
+  }
+  size_t mag_c = 0, den_c = 0;
+  if (mag_big)
+    mpz_export(mag_buf, &mag_c, -1, 1, -1, 0, mag);
+  else
+    mpz_export(&mag64, &mag_c, -1, sizeof(mag64), 0, 0, mag);
+  if (den_big)
+    mpz_export(den_buf, &den_c, -1, 1, -1, 0, den);
+  else
+    mpz_export(&den64, &den_c, -1, sizeof(den64), 0, 0, den);
+  mpz_clear(mag);
+  mpz_clear(den);
   size_t base = t->vsp;
   pl_vpush(t, brand);
-  pl_vpush(t, op_nat_from_mpz(t, mag));
-  pl_vpush(t, op_nat_from_mpz(t, den));
+  pl_vpush(t, mag_big ? pl_nat_from_bytes(t, mag_buf, mag_c) : (pl_val)mag64);
+  free(mag_buf);
+  pl_vpush(t, den_big ? pl_nat_from_bytes(t, den_buf, den_c) : (pl_val)den64);
+  free(den_buf);
   pl_val r = op_rat_pack(t, t->vstack[base], neg, t->vstack[base + 1],
                          t->vstack[base + 2]);
   t->vsp = base;
@@ -1709,14 +1748,40 @@ static pl_val op_rat_pack_reduced_big(pl_thread* t, pl_val brand, bool neg,
 }
 #endif
 
+static pl_val op_rat_normalize_single(pl_thread* t, pl_val brand, bool neg,
+                                      pl_val mag, pl_val den) {
+  if (pl_nat_is_zero(mag))
+    return op_rat_pack(t, brand, false, 0u, 1u);
+  if (den == 1u)
+    return op_rat_pack(t, brand, neg, mag, 1u);
+  if (pl_is_nat63(mag) && pl_is_nat63(den)) {
+    uint64_t m = (uint64_t)mag, d = (uint64_t)den;
+    uint64_t g = op_u64_gcd(m, d);
+    return op_rat_pack(t, brand, neg, (pl_val)(m / g), (pl_val)(d / g));
+  }
+#ifdef ENKI_WASM
+  return op_rat_pack_reduced_big(t, brand, neg, mag, den);
+#else
+  mpz_t mm, md;
+  op_mpz_from_nat(mm, mag);
+  op_mpz_from_nat(md, den);
+  return op_rat_pack_mpz_clear(t, brand, neg, mm, md);
+#endif
+}
+
 static pl_val op_rat_add_vals(pl_thread* t, pl_val av, pl_val bv, bool sub_b) {
   op_rat a = op_rat_unpack(t, av);
   op_rat b = op_rat_unpack(t, bv);
   bool bneg = sub_b ? (!b.neg && !pl_nat_is_zero(b.mag)) : b.neg;
-  if (pl_nat_is_zero(b.mag))
-    return av;
+  if (pl_nat_is_zero(b.mag)) {
+    if (pl_nat_is_zero(a.mag))
+      return op_rat_pack(t, a.brand, false, 0u, 1u);
+    if (a.den == 1u)
+      return av;
+    return op_rat_normalize_single(t, a.brand, a.neg, a.mag, a.den);
+  }
   if (pl_nat_is_zero(a.mag))
-    return sub_b ? op_rat_pack(t, a.brand, bneg, b.mag, b.den) : bv;
+    return op_rat_normalize_single(t, a.brand, bneg, b.mag, b.den);
 
   if (pl_is_nat63(a.mag) && pl_is_nat63(a.den) && pl_is_nat63(b.mag) &&
       pl_is_nat63(b.den)) {
@@ -1832,16 +1897,13 @@ static pl_val op_rat_add_vals(pl_thread* t, pl_val av, pl_val bv, bool sub_b) {
     mpz_sub(om, y, x);
     on = bneg;
   }
-  pl_val res = op_rat_pack_mpz(t, a.brand, on, om, od);
   mpz_clear(ma);
   mpz_clear(da);
   mpz_clear(mb);
   mpz_clear(db);
   mpz_clear(x);
   mpz_clear(y);
-  mpz_clear(om);
-  mpz_clear(od);
-  return res;
+  return op_rat_pack_mpz_clear(t, a.brand, on, om, od);
 #endif
 }
 
@@ -1864,9 +1926,15 @@ static pl_val op_rat_mul_vals(pl_thread* t, pl_val av, pl_val bv, bool div_b) {
     uint64_t g2 = (da == 1 && db == 1) ? 1u : op_u64_gcd(mb, da);
     __uint128_t om = (__uint128_t)(ma / g1) * (__uint128_t)(mb / g2);
     __uint128_t od = (__uint128_t)(da / g2) * (__uint128_t)(db / g1);
-    if (om < (UINT64_C(1) << 63) && od < (UINT64_C(1) << 63))
-      return op_rat_pack(t, a.brand, on, (pl_val)(uint64_t)om,
-                         (pl_val)(uint64_t)od);
+    if (om < (UINT64_C(1) << 63) && od < (UINT64_C(1) << 63)) {
+      uint64_t om64 = (uint64_t)om, od64 = (uint64_t)od;
+      if (od64 > 1) {
+        uint64_t g = op_u64_gcd(om64, od64);
+        om64 /= g;
+        od64 /= g;
+      }
+      return op_rat_pack(t, a.brand, on, (pl_val)om64, (pl_val)od64);
+    }
   }
 
 #ifdef ENKI_WASM
@@ -1894,14 +1962,11 @@ static pl_val op_rat_mul_vals(pl_thread* t, pl_val av, pl_val bv, bool div_b) {
   mpz_init(od);
   mpz_mul(om, ma, mb);
   mpz_mul(od, da, db);
-  pl_val res = op_rat_pack_mpz(t, a.brand, on, om, od);
   mpz_clear(ma);
   mpz_clear(da);
   mpz_clear(mb);
   mpz_clear(db);
-  mpz_clear(om);
-  mpz_clear(od);
-  return res;
+  return op_rat_pack_mpz_clear(t, a.brand, on, om, od);
 #endif
 }
 
@@ -1974,6 +2039,20 @@ static pl_val op_rat_cmp(pl_thread* t, size_t ab) {
   return cmp < 0 ? 0u : (cmp > 0 ? 2u : 1u);
 }
 
+static bool op_rat_valid(pl_val v) {
+  v = pl_resolve(v);
+  if (pl_tag(v) != PL_TAG_APP)
+    return false;
+  pl_cell* p = pl_ptr(v);
+  if (pl_app_n(p) != 3)
+    return false;
+  pl_val* a = pl_app_args(p);
+  pl_val n0 = pl_resolve(a[0]);
+  pl_val m0 = pl_resolve(a[1]);
+  pl_val d0 = pl_resolve(a[2]);
+  return pl_is_nat(n0) && pl_is_nat(m0) && pl_is_nat(d0) && !pl_nat_is_zero(d0);
+}
+
 static bool op_rat_is_zero_val(pl_val v) {
   v = pl_resolve(v);
   if (pl_tag(v) != PL_TAG_APP)
@@ -1981,7 +2060,12 @@ static bool op_rat_is_zero_val(pl_val v) {
   pl_cell* p = pl_ptr(v);
   if (pl_app_n(p) != 3)
     return false;
-  return pl_nat_is_zero(pl_resolve(pl_app_args(p)[1]));
+  pl_val* a = pl_app_args(p);
+  pl_val n0 = pl_resolve(a[0]);
+  pl_val m0 = pl_resolve(a[1]);
+  pl_val d0 = pl_resolve(a[2]);
+  return pl_is_nat(n0) && pl_is_nat(m0) && pl_nat_is_zero(m0) &&
+         pl_is_nat(d0) && !pl_nat_is_zero(d0);
 }
 
 static bool op_rat_is_one_val(pl_val v) {
@@ -2007,6 +2091,9 @@ static pl_val op_mat_mul(pl_thread* t, size_t ab) {
     pl_raise_msg(t, "MatMul: expected 6-field matrix");
   pl_val* a = pl_app_args(p1);
   pl_val* b = pl_app_args(p2);
+  for (int i = 0; i < 6; i++)
+    if (!op_rat_valid(a[i]) || !op_rat_valid(b[i]))
+      pl_raise_msg(t, "invalid-scalar");
 
   bool m1_trans = op_rat_is_one_val(a[0]) && op_rat_is_zero_val(a[1]) &&
                   op_rat_is_zero_val(a[2]) && op_rat_is_one_val(a[3]);
@@ -2418,7 +2505,11 @@ const pl_opdesc pl_ops[] = {
     OP83_LOCAL("GCCollect", 1, 0b1, op_gc_collect),
 };
 
-#define PL_F32_OP_COUNT 30u
+/* First index after the fixed core/bucketed table (0..167, ending at
+ * OP74("Eval") at index 167). All appended Mesa/NoGfx/Buffer/F32/Rat/GC ops
+ * start here so appending more ops never shifts prior indices or breaks lookup.
+ */
+#define PL_OPS_APPENDED_START 168u
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
 
@@ -2579,13 +2670,13 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
    * Match opset and arity as well as name; appending must not move prior ops.
    */
   if (opset == 66 && pl_is_nat63(name)) {
-    for (size_t i = pl_nops - PL_F32_OP_COUNT; i < pl_nops; i++)
+    for (size_t i = PL_OPS_APPENDED_START; i < pl_nops; i++)
       if (pl_ops[i].opset == 66 && pl_ops[i].argc == argc &&
           pl_ops[i].name == name)
         return (int)i;
   }
   if (opset == 83) {
-    for (size_t i = 159; i < pl_nops; i++)
+    for (size_t i = PL_OPS_APPENDED_START; i < pl_nops; i++)
       if (pl_ops[i].opset == 83 && pl_ops[i].argc == argc &&
           pl_ops[i].name_c != NULL && nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;

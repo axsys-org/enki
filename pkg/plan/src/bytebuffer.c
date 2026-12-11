@@ -19,7 +19,9 @@
 #define BB_DESTROY(m) pthread_mutex_destroy(m)
 #endif
 
-#define BB_BAR_LIMIT ((size_t)16 << 20)
+/* Max bar payload representable as a PL_K_NAT with trailing sentinel byte 1
+ * (PL_HDR_META_MAX = 0xFFFFF 64-bit limbs -> 8,388,600 bytes total). */
+#define BB_BAR_LIMIT ((size_t)PL_HDR_META_MAX * sizeof(uint64_t) - 1u)
 static const char buffer_type;
 /* Lock order: per-session buffer mutex, then graphics mutex. Graphics never
  * calls back into buffers. No PLAN allocation occurs while a session mutex is
@@ -146,6 +148,9 @@ const char* pl_buffer_borrow(pl_thread* t, pl_val v, size_t off, size_t n,
     return "argument";
   if (!s || b->owner != s)
     return "owner";
+#ifndef ENKI_WASM
+  ax_assume(borrowed_mu == NULL, "nested buffer borrow");
+#endif
   BB_LOCK(&s->mu);
   const char* err = check(t, b, false);
   if (!err && !range(b->length, off, n))
@@ -170,6 +175,9 @@ const char* pl_buffer_borrow_all(pl_thread* t, pl_val v, const uint8_t** bytes,
     return "argument";
   if (!s || b->owner != s)
     return "owner";
+#ifndef ENKI_WASM
+  ax_assume(borrowed_mu == NULL, "nested buffer borrow");
+#endif
   BB_LOCK(&s->mu);
   const char* err = check(t, b, false);
   if (err) {
@@ -565,7 +573,11 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
   bool shared_glyph = shared_flag != 0;
   pl_val prims = at(d, 1);
 
-  uint64_t* offs = np ? malloc(np * sizeof(uint64_t)) : NULL;
+  session* s = b->owner;
+  size_t offs_bytes = np * sizeof(uint64_t);
+  if (offs_bytes > s->budget - s->used)
+    return "limit";
+  uint64_t* offs = np ? malloc(offs_bytes) : NULL;
   if (np && !offs)
     return "allocation";
 
@@ -576,17 +588,22 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
     uint64_t mode = 0, pw = 0, ph = 0;
     size_t nclips = 0, inline_sz = 0;
     if (!app_arity(pr, 10) || !uint_value(at(pr, 0), &mode) ||
-        !app_arity(at(pr, 1), 6) || !record(at(pr, 2), 4) ||
-        !record(at(pr, 3), 4) || !row_size(at(pr, 7), &nclips) ||
-        !uint_value(at(pr, 8), &pw) || !uint_value(at(pr, 9), &ph)) {
+        mode > UINT32_MAX || !app_arity(at(pr, 1), 6) ||
+        !record(at(pr, 2), 4) || !record(at(pr, 3), 4) ||
+        !row_size(at(pr, 7), &nclips) || !uint_value(at(pr, 8), &pw) ||
+        pw > UINT32_MAX || !uint_value(at(pr, 9), &ph) || ph > UINT32_MAX) {
       free(offs);
       return "argument";
     }
     uint64_t eff_mode = (shared_glyph && mode == 0) ? 6u : mode;
     if (eff_mode != 3 && eff_mode != 6) {
-      if (!bar_size(at(pr, 4), &inline_sz) || inline_sz > BB_BAR_LIMIT) {
+      if (!bar_size(at(pr, 4), &inline_sz)) {
         free(offs);
         return "argument";
+      }
+      if (inline_sz > BB_BAR_LIMIT) {
+        free(offs);
+        return "limit";
       }
     }
     if (nclips > 64) {
@@ -607,21 +624,21 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
     cursor += blk_len;
   }
 
-  if (cursor > b->capacity) {
-    const char* err = reserve(b, cursor);
-    if (err) {
-      free(offs);
-      return err;
-    }
+  /* Pack into a budget-accounted scratch buffer first so any Pass 2 failure
+   * leaves `b` completely unchanged and never exposes uninitialized bytes. */
+  size_t total_len = cursor - dst_off;
+  if (total_len > s->budget - s->used - offs_bytes) {
+    free(offs);
+    return "limit";
   }
-  if (cursor > b->length) {
-    if (dst_off > b->length)
-      memset(b->bytes + b->length, 0, dst_off - b->length);
-    b->length = cursor;
+  uint8_t* scratch = total_len ? calloc(1, total_len) : NULL;
+  if (total_len && !scratch) {
+    free(offs);
+    return "allocation";
   }
 
-  /* Pass 2: pack primitive headers, clip entries, and inline blobs directly. */
-  session* s = b->owner;
+  /* Pass 2: pack primitive headers, clip entries, and inline blobs into
+   * scratch. */
   for (size_t i = 0; i < np; i++) {
     pl_val pr = at(prims, i);
     uint64_t mode = 0, pw = 0, ph = 0;
@@ -635,10 +652,8 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
     if (eff_mode != 3 && eff_mode != 6)
       bar_size(blob, &inline_sz);
     size_t atlas_off = 128u + 48u * nclips;
-    size_t blk_len = ((atlas_off + inline_sz + 15u) / 16u) * 16u;
-    uint8_t* dst = b->bytes + (size_t)offs[i];
+    uint8_t* dst = scratch + ((size_t)offs[i] - dst_off);
 
-    memset(dst, 0, inline_sz ? blk_len : 48u);
     put_uint(dst + 8, (uint64_t)atlas_off, 4);
     put_uint(dst + 12, (uint64_t)nclips, 4);
 
@@ -701,12 +716,30 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
       }
     }
     if (err) {
+      free(scratch);
       free(offs);
       return err;
     }
     if (inline_sz > 0)
       copy_bar(dst + atlas_off, blob, 0, inline_sz);
   }
+
+  if (cursor > b->capacity) {
+    const char* err = reserve(b, cursor);
+    if (err) {
+      free(scratch);
+      free(offs);
+      return err;
+    }
+  }
+  if (cursor > b->length) {
+    if (dst_off > b->length)
+      memset(b->bytes + b->length, 0, dst_off - b->length);
+    b->length = cursor;
+  }
+  if (total_len)
+    memcpy(b->bytes + dst_off, scratch, total_len);
+  free(scratch);
 
   *out_end_off = (uint64_t)cursor;
   *out_offsets = offs;
@@ -747,6 +780,11 @@ static const char* build_atlas(buffer* b, pl_val d, uint64_t* out_end_off,
   size_t cap = 16;
   while (cap < np * 2 + 8)
     cap *= 2;
+  session* s = b->owner;
+  size_t scratch_bytes = cap * sizeof(bb_atlas_slot) +
+                         np * (sizeof(bb_atlas_entry) + sizeof(bb_atlas_patch));
+  if (scratch_bytes > s->budget - s->used)
+    return "limit";
   bb_atlas_slot* tbl = calloc(cap, sizeof(bb_atlas_slot));
   bb_atlas_entry* uniq = np ? malloc(np * sizeof(bb_atlas_entry)) : NULL;
   bb_atlas_patch* patches = np ? malloc(np * sizeof(bb_atlas_patch)) : NULL;
@@ -776,8 +814,12 @@ static const char* build_atlas(buffer* b, pl_val d, uint64_t* out_end_off,
     }
     pl_val blob = at(pr, 4);
     size_t gsz = 0;
-    if (!bar_size(blob, &gsz) || gsz > BB_BAR_LIMIT) {
+    if (!bar_size(blob, &gsz)) {
       err = "argument";
+      break;
+    }
+    if (gsz > BB_BAR_LIMIT) {
+      err = "limit";
       break;
     }
     uint64_t h = bb_bar_hash(blob, gsz);
@@ -873,6 +915,8 @@ pl_val pl_buffer_failure(pl_thread* t, const char* code) {
   pl_vpush(t, cord(t, code));
   uint8_t msg[80];
   size_t n = strlen(code);
+  if (n >= sizeof(msg))
+    n = sizeof(msg) - 1;
   memcpy(msg, code, n);
   msg[n] = 1;
   pl_vpush(t, pl_nat_from_bytes(t, msg, n + 1));

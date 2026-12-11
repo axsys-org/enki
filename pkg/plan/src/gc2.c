@@ -103,6 +103,7 @@ struct pl_gc2 {
   gc2_span** pages;
   gc2_span* spans;
   gc2_span* immortal_spans;
+  pl_val* immortal_proxies;
   gc2_span* available[GC2_CLASSES];
   gc2_span** work;
   size_t work_n;
@@ -129,6 +130,7 @@ struct pl_gc2 {
   size_t mark_live;
   size_t mark_alloc_live;
   ptrdiff_t codes_snap_n;
+  ptrdiff_t lawblk_retired_snap_n;
   bool cycle_trace, cycle_force;
   uint64_t cycle_t0_ns, cycle_stop1_ns, cycle_p1_ns;
   size_t cycle_alloc_before, cycle_budget_before, cycle_ext_before;
@@ -498,6 +500,7 @@ void pl_gc2_destroy(pl_store* s) {
   free(g->pages);
   free(g->pause1_bits);
   ax_arrfree(g->pause1_todo);
+  ax_arrfree(g->immortal_proxies);
   ax_arrfree(g->roots);
   ax_arrfree(g->satb_vals);
   ax_arrfree(g->mark_todo);
@@ -858,13 +861,63 @@ static void trace_edge(gc2_trace* tr, pl_val v, bool shared) {
   trace_visit(&v, tr);
 }
 
+static void trace_obj_fields(gc2_trace* tr, pl_cell* p, bool shared) {
+  uint32_t cells = pl_hdr_cells(p[0]);
+  uint32_t first = 0, count = 0;
+  switch (pl_hdr_kind(p[0])) {
+  case PL_K_NAT:
+  case PL_K_WORMHOLE: /* host type and payload bytes are opaque */
+  case PL_K_PAD:
+    break;
+  case PL_K_APP:
+  case PL_K_ENV:
+    first = 1;
+    count = cells - 1;
+    break;
+  case PL_K_LAW:
+    first = 2;
+    count = 2;
+    break;
+  case PL_K_THUNK:
+    first = 1;
+    count = 2;
+    break;
+  case PL_K_THKE:
+    first = 2;
+    count = cells - 2;
+    break;
+  case PL_K_IND:
+  case PL_K_BH:
+    first = 1;
+    count = 1;
+    break;
+  case PL_K_PIN:
+    if (pl_pin_is_proxy(p)) {
+      pl_val target = pl_pin_proxy_target(p);
+      trace_edge(tr, target ? target : (pl_val)p[5], shared);
+    } else {
+      ax_assume(shared, "canonical PIN in actor heap");
+      trace_edge(tr, (pl_val)p[5], true);
+      first = 7;
+      count = pl_hdr_meta(p[0]);
+      trace_code(tr, pl_pin_code(p));
+    }
+    break;
+  default:
+    ax_abort("invalid kind during gc2");
+  }
+  ax_assume(first <= cells && count <= cells - first, "invalid gc2 fields");
+  for (uint32_t i = 0; i < count; i++)
+    trace_edge(tr, (pl_val)p[first + i], shared);
+}
+
 static void trace_drain(gc2_trace* tr) {
   while (ax_arrlen(tr->todo)) {
     pl_val v = ax_arrpop(tr->todo);
     pl_cell* p = pl_ptr(v);
     bool shared = pl_store_owns(tr->store, v);
-    uint32_t cells = pl_hdr_cells(p[0]);
 #ifndef NDEBUG
+    uint32_t cells = pl_hdr_cells(p[0]);
     size_t available_bytes;
     if (shared) {
       gc2_span* sp = NULL;
@@ -876,51 +929,7 @@ static void trace_drain(gc2_trace* tr) {
     ax_assume(cells && cells <= available_bytes / sizeof(pl_cell),
               "invalid object size during gc2");
 #endif
-    uint32_t first = 0, count = 0;
-    switch (pl_hdr_kind(p[0])) {
-    case PL_K_NAT:
-    case PL_K_WORMHOLE: /* host type and payload bytes are opaque */
-      break;
-    case PL_K_APP:
-    case PL_K_ENV:
-      first = 1;
-      count = cells - 1;
-      break;
-    case PL_K_LAW:
-      first = 2;
-      count = 2;
-      break;
-    case PL_K_THUNK:
-      first = 1;
-      count = 2;
-      break;
-    case PL_K_THKE:
-      first = 2;
-      count = cells - 2;
-      break;
-    case PL_K_IND:
-    case PL_K_BH:
-      first = 1;
-      count = 1;
-      break;
-    case PL_K_PIN:
-      if (pl_pin_is_proxy(p)) {
-        pl_val target = pl_pin_proxy_target(p);
-        trace_edge(tr, target ? target : (pl_val)p[5], shared);
-      } else {
-        ax_assume(shared, "canonical PIN in actor heap");
-        trace_edge(tr, (pl_val)p[5], true);
-        first = 7;
-        count = pl_hdr_meta(p[0]);
-        trace_code(tr, pl_pin_code(p));
-      }
-      break;
-    default:
-      ax_abort("invalid kind during gc2");
-    }
-    ax_assume(first <= cells && count <= cells - first, "invalid gc2 fields");
-    for (uint32_t i = 0; i < count; i++)
-      trace_edge(tr, (pl_val)p[first + i], shared);
+    trace_obj_fields(tr, p, shared);
   }
 }
 
@@ -1027,7 +1036,7 @@ static bool gc2_trace_enabled(void) {
   static int cached = -1;
   int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
   if (v < 0) {
-    const char* e = getenv("SHRINE_GC_TRACE");
+    const char* e = getenv("PL_GC_TRACE");
     v = (e != NULL && e[0] != '\0' && strcmp(e, "0") != 0) ? 1 : 0;
     __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
   }
@@ -1116,7 +1125,23 @@ static void mark_pause1(pl_store* s, bool exact_old) {
   }
   for (ptrdiff_t i = 0; i < ax_arrlen(g->roots); i++)
     g->roots[i].fn(trace_visit, &tr, g->roots[i].ctx);
+  for (ptrdiff_t i = 0; i < ax_arrlen(g->immortal_proxies); i++) {
+    pl_val target = pl_pin_proxy_target(pl_ptr(g->immortal_proxies[i]));
+    if (target != 0)
+      trace_visit(&target, &tr);
+  }
   pl_store_gc_roots(s, trace_visit, trace_code_root, &tr);
+  /* When !exact_old, old-gen objects are skipped during root traversal, so an
+   * old->nursery->store path would be missed unless we seed nursery objects
+   * from each heap's remembered set before draining tr.todo. */
+  if (!exact_old) {
+    for (pl_heap* h = s->heaps; h; h = h->gc2_next) {
+      if (h->old != NULL) {
+        for (size_t i = 0; i < h->remset_n; i++)
+          trace_obj_fields(&tr, h->remset[i], false);
+      }
+    }
+  }
   /* Drains ONLY actor-heap objects; store objects go into tr.shared_todo. */
   trace_drain(&tr);
   for (pl_heap* h = s->heaps; h; h = h->gc2_next) {
@@ -1136,6 +1161,7 @@ static void mark_pause1(pl_store* s, bool exact_old) {
   g->mark_codes = tr.codes;
   g->mark_live = tr.live_bytes;
   g->codes_snap_n = ax_arrlen(s->codes);
+  g->lawblk_retired_snap_n = ax_arrlen(s->lawblk_retired);
   ax_arrfree(tr.heaps);
 }
 
@@ -1209,8 +1235,13 @@ static void mark_concurrent_and_pause2(pl_store* s) {
     ax_arrfree(g->satb_vals);
     g->satb_vals = NULL;
   }
-  pl_store_gc_roots_delta(s, g->codes_snap_n, trace_visit_shared,
-                          trace_code_shared_root, &tr);
+  for (ptrdiff_t i = 0; i < ax_arrlen(g->immortal_proxies); i++) {
+    pl_val target = pl_pin_proxy_target(pl_ptr(g->immortal_proxies[i]));
+    if (target != 0)
+      trace_visit_shared(&target, &tr);
+  }
+  pl_store_gc_roots_delta(s, g->codes_snap_n, g->lawblk_retired_snap_n,
+                          trace_visit_shared, trace_code_shared_root, &tr);
   trace_drain_shared(&tr);
   ax_arrfree(tr.todo);
   ax_hmfree(tr.codes);
@@ -1451,12 +1482,25 @@ void pl_store_gc_freeze_loaded(pl_store* s) {
   struct pl_gc2* g = s->gc2;
   pl_store_gc_wait(s);
   GC2_LOCK(&g->mu);
+  while (g->collecting || __atomic_load_n(&g->marking, __ATOMIC_ACQUIRE) ||
+         g->sweeping)
+    GC2_WAIT(&g->cv, &g->mu);
   while (g->spans) {
     gc2_span* sp = g->spans;
     g->spans = sp->next;
     if (g->spans)
       g->spans->prev = NULL;
     unavailable(g, sp);
+    /* Any unresolved proxy in a frozen span could later be resolved to a
+     * non-immortal canonical PIN; retain it as an immortal root source. */
+    for (uint32_t i = 0; i < sp->count; i++) {
+      if (!__atomic_load_n(&sp->slots[i].serial, __ATOMIC_RELAXED))
+        continue;
+      pl_cell* p = (pl_cell*)(s->lo + sp->offset + (size_t)i * sp->stride);
+      if (pl_hdr_kind(p[0]) == PL_K_PIN && pl_pin_is_proxy(p) &&
+          pl_pin_proxy_target(p) == 0)
+        ax_arrpush(g->immortal_proxies, pl_make(PL_TAG_PIN, p));
+    }
     sp->immortal = true;
     sp->prev = NULL;
     sp->next = g->immortal_spans;

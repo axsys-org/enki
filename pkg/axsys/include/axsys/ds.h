@@ -14,15 +14,20 @@
 #include "axsys/stb_ds.h"
 
 /* dynamic arrays */
-#define ax_arrlen      stbds_arrlen
-#define ax_arrlenu     stbds_arrlenu
-#define ax_arrpush     stbds_arrput
-#define ax_arraddn     stbds_arraddnptr
-#define ax_arrfree     stbds_arrfree
-#define ax_arrpop      stbds_arrpop
-#define ax_arrdelswap  stbds_arrdelswap
-#define ax_arrsetlen   stbds_arrsetlen
-#define ax_arrclear(a) ((void)((a) ? (stbds_header(a)->length = 0) : 0))
+#define ax_arrlen     stbds_arrlen
+#define ax_arrlenu    stbds_arrlenu
+#define ax_arrpush    stbds_arrput
+#define ax_arraddn    stbds_arraddnptr
+#define ax_arrfree    stbds_arrfree
+#define ax_arrpop     stbds_arrpop
+#define ax_arrdelswap stbds_arrdelswap
+#define ax_arrsetlen  stbds_arrsetlen
+#define ax_arrclear(a)                                                         \
+  do {                                                                         \
+    void* _ax_p = (a);                                                         \
+    if (_ax_p)                                                                 \
+      stbds_header(_ax_p)->length = 0;                                         \
+  } while (0)
 
 /* hash maps keyed by a value field named `key` */
 #define ax_hmput  stbds_hmput

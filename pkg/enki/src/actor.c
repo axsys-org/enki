@@ -23,16 +23,10 @@
 #include "plan/nat.h"
 #include "plan/rplan.h"
 #include "plan/nogfx.h"
-#ifdef PL_NOGFX
-extern void ng_set_wake_callback(void (*fn)(void));
-extern bool ng_in_frame(void);
-#endif
 
 static inline void er_gc2_poll(pl_store* s) {
-#ifdef PL_NOGFX
-  if (ng_in_frame())
+  if (pl_nogfx_in_frame())
     return;
-#endif
   (void)pl_store_gc_poll(s);
 }
 
@@ -612,8 +606,10 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     sys->gfx_pending_n++;
     a->status = ER_ACTOR_BLOCKED;
 #ifndef ENKI_WASM
-    if (sys->mt != NULL)
+    if (sys->mt != NULL) {
+      sys->mt->gfx_wake_gen++;
       pthread_cond_signal(&sys->mt->controller_cv);
+    }
 #endif
     return;
   }
@@ -625,10 +621,11 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     return;
   }
 
-  if (er_op_is(name, "Recv") || er_op_is(name, "TryRecv")) {
+  bool is_try_recv = er_op_is(name, "TryRecv");
+  if (er_op_is(name, "Recv") || is_try_recv) {
     ax_assume(argc == 1, "Recv arity");
     if (a->mbox_head == NULL) {
-      if (er_op_is(name, "TryRecv")) {
+      if (is_try_recv) {
         pl_thread_deposit(t, 0);
         a->status = ER_ACTOR_RUNNABLE;
         er_enqueue(a);
@@ -931,6 +928,22 @@ void er_gfx_wake(void) {
   pthread_mutex_unlock(&er_gfx_wake_mu);
 }
 
+static void er_gfx_wake_register(er_mt_executor* ex) {
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  er_gfx_wake_ex = ex;
+  pthread_mutex_unlock(&er_gfx_wake_mu);
+  pl_nogfx_set_wake_callback(er_gfx_wake);
+}
+
+static void er_gfx_wake_unregister(er_mt_executor* ex) {
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  if (er_gfx_wake_ex == ex) {
+    er_gfx_wake_ex = NULL;
+    pl_nogfx_set_wake_callback(NULL);
+  }
+  pthread_mutex_unlock(&er_gfx_wake_mu);
+}
+
 static void er_controller_wait(er_mt_executor* ex) {
   if (!ex->sys->gfx_pending_n) {
     pthread_cond_wait(&ex->controller_cv, &ex->sys->mu);
@@ -1016,7 +1029,9 @@ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
     break;
   case PL_RUN_EXN:
     er_crash(a);
+    er_service_unlock(sys, locked);
     pl_gc_trim(a->t);
+    er_service_relock(sys, locked);
     break;
   case PL_RUN_BLOCKED:
     er_service(sys, a, locked);
@@ -1029,8 +1044,8 @@ static er_run_reason er_deterministic_run(er_scheduler* sys) {
   for (;;) {
     pl_store_mutator_leave(sys->store);
     er_gc2_poll(sys->store);
-    pl_store_mutator_enter(sys->store);
     er_gfx_pump(sys, false);
+    pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
@@ -1364,6 +1379,7 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   ax_assume(sys->mode == ER_MODE_LIVE,
             "er_mt_executor_run: record/replay requires the deterministic "
             "executor");
+  er_gfx_wake_register(ex);
   pthread_mutex_lock(&sys->mu);
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_run: executor already running");
@@ -1386,6 +1402,7 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   er_run_reason out = ex->reason;
   ex->entered = false;
   pthread_mutex_unlock(&sys->mu);
+  er_gfx_wake_unregister(ex);
   return out;
 }
 #else
@@ -1433,8 +1450,8 @@ static er_drive_status er_deterministic_drive(er_scheduler* sys,
   for (;;) {
     pl_store_mutator_leave(sys->store);
     er_gc2_poll(sys->store);
-    pl_store_mutator_enter(sys->store);
     er_gfx_pump(sys, false);
+    pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
@@ -1495,22 +1512,15 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
 
   er_drive_status out = ER_DRIVE_DEADLOCK;
   bool gc2_active = false;
+  er_gfx_wake_register(ex);
   pthread_mutex_lock(&sys->mu);
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_drive: executor already running");
   ex->entered = true;
   ex->root = root;
-  ex->running = true;
-  pthread_mutex_unlock(&sys->mu);
-  pthread_mutex_lock(&er_gfx_wake_mu);
-  er_gfx_wake_ex = ex;
-  pthread_mutex_unlock(&er_gfx_wake_mu);
-#ifdef PL_NOGFX
-  ng_set_wake_callback(er_gfx_wake);
-#endif
-  pthread_mutex_lock(&sys->mu);
   (void)er_remove_from_queue(sys, root);
   root->status = ER_ACTOR_RUNNABLE;
+  ex->running = true;
   er_mt_wake_all_locked(ex);
   uint32_t gfx_pump_skip = 0;
   for (;;) {
@@ -1534,24 +1544,12 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       case PL_RUN_DONE:
         out = ER_DRIVE_DONE;
         goto done;
-      case PL_RUN_EXN: {
-        size_t dn = 0;
-        char* ds = pl_show(ax_allocator_system(), root->t->exn, &dn);
-        fprintf(stderr, "[enki] root actor exception: %s (%.*s)\n",
-                root->t->exn_msg ? root->t->exn_msg : "PLAN exception",
-                (int)(dn > 512 ? 512 : dn), ds ? ds : "");
-        fflush(stderr);
-        if (ds)
-          ax_free(ax_allocator_system(), ds);
+      case PL_RUN_EXN:
         out = ER_DRIVE_EXN;
         goto done;
-      }
       case PL_RUN_BLOCKED:
         er_service(sys, root, true);
         if (root->status == ER_ACTOR_CRASHED) {
-          fprintf(stderr, "[enki] root actor crashed: %s\n",
-                  root->t->exn_msg ? root->t->exn_msg : "actor crash");
-          fflush(stderr);
           er_root_unwind(root);
           out = ER_DRIVE_EXN;
           goto done;
@@ -1606,10 +1604,7 @@ done:
   ex->root = NULL;
   ex->entered = false;
   pthread_mutex_unlock(&sys->mu);
-  pthread_mutex_lock(&er_gfx_wake_mu);
-  if (er_gfx_wake_ex == ex)
-    er_gfx_wake_ex = NULL;
-  pthread_mutex_unlock(&er_gfx_wake_mu);
+  er_gfx_wake_unregister(ex);
   return out;
 }
 #else

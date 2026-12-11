@@ -1665,13 +1665,25 @@ void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
 }
 
 void pl_store_gc_roots_delta(pl_store* s, ptrdiff_t codes_from,
-                             pl_root_visit visit,
+                             ptrdiff_t lawblk_retired_from, pl_root_visit visit,
                              void (*visit_code)(const pl_code*, void*),
                              void* ctx) {
   visit(&s->ix0_expr, ctx);
   visit(&s->ix1_expr, ctx);
   for (ptrdiff_t i = codes_from; i < ax_arrlen(s->codes); i++)
     visit_code(s->codes[i], ctx);
+  for (ptrdiff_t i = lawblk_retired_from; i < ax_arrlen(s->lawblk_retired);
+       i++) {
+    pl_lawblk_table* tb = s->lawblk_retired[i];
+    if (!tb)
+      continue;
+    for (size_t k = 0; k < tb->cap; k++) {
+      if (!tb->slots[k].law)
+        continue;
+      visit(&tb->slots[k].law, ctx);
+      visit_code(tb->slots[k].code, ctx);
+    }
+  }
   if (s->lawblk) {
     for (size_t k = 0; k < s->lawblk->cap; k++) {
       if (!s->lawblk->slots[k].law)

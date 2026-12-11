@@ -41,6 +41,8 @@
         stdenv = pkgs.stdenv;
         # Upstream does not currently support aarch64-linux.
         nogfxPackages = nogfx.packages.${system} or {};
+        # Upstream nogfx/harfbuzz-gpu checks invoke GPU/display devices that are
+        # unavailable inside the Nix build sandbox; disable their checkPhase here.
         disableNogfxChecks = pkg:
           pkg.overrideAttrs (old: let
             patchHarfbuzz = p:
@@ -416,6 +418,11 @@
           ENKI_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
           ENKI_REAVER_SRC_DIR = "${reaver}/src";
           ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
+          SDL_VIDEODRIVER = "dummy";
+          NOGFX =
+            if graphicsInputs == []
+            then "0"
+            else "1";
           buildInputs =
             [
               pkgs.curl
@@ -484,6 +491,8 @@
           }
           // lib.optionalAttrs (nogfxPkg != null) {
             nogfx = nogfxPkg;
+          }
+          // lib.optionalAttrs (nogfxPackages ? nogfx-static) {
             nogfx-static = disableNogfxChecks nogfxPackages.nogfx-static;
           };
 
@@ -527,6 +536,11 @@
           ENKI_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
           ENKI_REAVER_SRC_DIR = "${reaver}/src";
           ENKI_REAVER_PLAN_DIR = "${reaver}/src/plan";
+          SDL_VIDEODRIVER = "dummy";
+          NOGFX =
+            if graphicsInputs == []
+            then "0"
+            else "1";
 
           packages =
             [

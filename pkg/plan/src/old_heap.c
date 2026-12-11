@@ -178,7 +178,8 @@ struct pl_old_heap {
   old_span* sweep_head[OLD_CLASSES + 1];
   size_t sweep_pending;
 
-  /* Accounting (protected by mu except live_bytes read atomically). */
+  /* Accounting (protected by mu; allocated_bytes & live_bytes are updated and
+   * read atomically so actor threads can inspect them lock-free). */
   size_t allocated_bytes;
   size_t live_bytes;
   size_t span_bytes;
@@ -204,11 +205,13 @@ struct pl_old_heap {
 
 static int old_trace_level(void) {
   static int level = -1;
-  if (level < 0) {
-    const char* s = getenv("SHRINE_GC_TRACE");
-    level = (s && s[0] && s[0] != '0') ? atoi(s) : 0;
+  int v = __atomic_load_n(&level, __ATOMIC_RELAXED);
+  if (v < 0) {
+    const char* s = getenv("PL_GC_TRACE");
+    v = (s && s[0] && s[0] != '0') ? atoi(s) : 0;
+    __atomic_store_n(&level, v, __ATOMIC_RELAXED);
   }
-  return level;
+  return v;
 }
 
 static uint64_t old_mono_ns(void) {
@@ -334,7 +337,7 @@ static void old_sweep_span(struct pl_old_heap* old, old_span* sp) {
     if (!dead)
       continue;
     __atomic_store_n(&sp->alloc_bits[w], alloc & ~dead, __ATOMIC_RELEASE);
-    sp->rem_bits[w] &= ~dead;
+    __atomic_fetch_and(&sp->rem_bits[w], ~dead, __ATOMIC_RELAXED);
     uint32_t freed = 0;
     uint64_t tmp = dead;
     while (tmp) {
@@ -347,7 +350,8 @@ static void old_sweep_span(struct pl_old_heap* old, old_span* sp) {
       freed++;
     }
     sp->used -= freed;
-    old->allocated_bytes -= (size_t)freed * sp->stride;
+    __atomic_fetch_sub(&old->allocated_bytes, (size_t)freed * sp->stride,
+                       __ATOMIC_RELAXED);
   }
   if (!sp->used)
     old_span_free(old, sp);
@@ -406,10 +410,15 @@ static void old_trace_drain(struct pl_old_heap* old) {
       count = 1;
       break;
     case PL_K_PIN: {
-      pl_val target = pl_pin_proxy_target(p);
-      if (target == 0) {
+      /* Always trace p[5] if non-zero (even if concurrently resolved by
+       * pl_pin_set_target, which does not have pl_heap* for an SATB barrier).
+       * Use the already-loaded atomic hdr instead of non-atomic
+       * pl_pin_is_proxy.
+       */
+      if (pl_hdr_flags(hdr) & PL_F_PIN_PROXY) {
         pl_val body = (pl_val)__atomic_load_n(&p[5], __ATOMIC_RELAXED);
-        old_trace_val(old, body);
+        if (body != 0)
+          old_trace_val(old, body);
       }
       break;
     }
@@ -640,7 +649,7 @@ pl_cell* pl_old_alloc_locked(struct pl_old_heap* old, size_t cells,
   sp->used++;
   if (sp->free_head == OLD_NONE && sp->bump >= sp->count)
     old_unavailable(old, sp);
-  old->allocated_bytes += sp->stride;
+  __atomic_fetch_add(&old->allocated_bytes, sp->stride, __ATOMIC_RELAXED);
   old->allocated_since += sp->stride;
   if (out_span)
     *out_span = sp;

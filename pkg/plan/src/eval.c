@@ -2592,6 +2592,8 @@ static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
         entry = PL_RES_RETURN;
         continue;
       }
+    } else {
+      t->timed_expired = 0;
     }
     /* uncaught within this entry: unwind it and propagate */
     pl_profile_pause_all(t);
@@ -2611,6 +2613,7 @@ static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
 /* ── Suspendable execution ─────────────────────────────────────────────── */
 
 static void pl_thread_unwind_run(pl_thread* t) {
+  t->timed_expired = 0;
   pl_profile_pause_all(t);
   t->vsp = t->base_vsp;
   pl_unwind_frames(t, t->base_fsp);
@@ -2620,6 +2623,7 @@ static void pl_thread_unwind_run(pl_thread* t) {
 void pl_thread_start(pl_thread* t, pl_val v) {
   ax_assume(!t->suspendable && t->centry_depth == 0,
             "pl_thread_start: thread is running");
+  t->timed_expired = 0;
   t->base_vsp = t->vsp;
   t->base_fsp = t->fsp;
   t->resume_kind = PL_RES_EVAL;

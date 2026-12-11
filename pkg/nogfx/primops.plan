@@ -146,10 +146,6 @@
 (#bind InputReleaseSdlEvent (#pin (#law "InputReleaseSdlEvent" (InputReleaseSdlEvent handles data) (NogfxOps ("InputReleaseSdlEvent" handles data)))))
 (#bind FontResultExport (#pin (#law "FontResultExport" (FontResultExport handles data) (NogfxOps ("FontResultExport" handles data)))))
 (#bind FontResultSlice (#pin (#law "FontResultSlice" (FontResultSlice handles data) (NogfxOps ("FontResultSlice" handles data)))))
-
-(#bind NogfxIo (#pin 82))
-(#bind NogfxBase (#pin 66))
-(#bind smoke (#pin (#law "smoke" (smoke args) (NogfxBase ("Seq" (GfxGetBackend 0 0) (NogfxIo ("Print" "nogfx primops ready")))))))
 (#bind FontStrokePath (#pin (#law "FontStrokePath" (FontStrokePath handles data) (NogfxOps ("FontStrokePath" handles data)))))
 (#bind GfxResourceStats (#pin (#law "GfxResourceStats" (GfxResourceStats handles data) (NogfxOps ("GfxResourceStats" handles data)))))
 (#bind InputNow (#pin (#law "InputNow" (InputNow handles data) (NogfxOps ("InputNow" handles data)))))
@@ -158,3 +154,7 @@
 (#bind GfxUploadBuffer (#pin (#law "GfxUploadBuffer" (GfxUploadBuffer handles data) (NogfxOps ("GfxUploadBuffer" handles data)))))
 (#bind GfxUploadBufferRelocated (#pin (#law "GfxUploadBufferRelocated" (GfxUploadBufferRelocated handles data) (NogfxOps ("GfxUploadBufferRelocated" handles data)))))
 (#bind GfxUploadBufferBatch (#pin (#law "GfxUploadBufferBatch" (GfxUploadBufferBatch handles data) (NogfxOps ("GfxUploadBufferBatch" handles data)))))
+
+(#bind NogfxIo (#pin 82))
+(#bind NogfxBase (#pin 66))
+(#bind smoke (#pin (#law "smoke" (smoke args) (NogfxBase ("Seq" (GfxGetBackend 0 0) (NogfxIo ("Print" "nogfx primops ready")))))))

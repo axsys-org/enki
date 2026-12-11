@@ -6,7 +6,7 @@ V stroke_path(Ctx& c, const V& d) {
   unsigned join = get<unsigned>(c, at(d, 2));
   unsigned cap = get<unsigned>(c, at(d, 3));
   float miter = get<float>(c, at(d, 4));
-  require(width > 0 && width <= 100000 && miter >= 1 && miter <= 10000 &&
+  require(width > 0 && width <= 32767 && miter >= 1 && miter <= 10000 &&
               join <= 2 && cap <= 2,
           "invalid stroke style");
   struct Stroke {
@@ -27,7 +27,7 @@ V stroke_path(Ctx& c, const V& d) {
   };
   check(FT_Init_FreeType(&state.library));
   check(FT_Stroker_New(state.library, &state.stroker));
-  constexpr double units = 65536.;
+  constexpr double units = 64.;
   FT_Stroker_LineJoin joins[] = {FT_STROKER_LINEJOIN_MITER_FIXED,
                                  FT_STROKER_LINEJOIN_ROUND,
                                  FT_STROKER_LINEJOIN_BEVEL};
@@ -120,25 +120,41 @@ V stroke_path(Ctx& c, const V& d) {
       return {float(p->x / units), float(p->y / units)};
     }
     static int move(const FT_Vector* a, void* data) {
-      auto& v = static_cast<Output*>(data)->segments;
-      if (!v.empty())
-        v.push_back({SF_CLOSE, {}});
-      v.push_back({SF_MOVE, {p(a)}});
-      return 0;
+      try {
+        auto& v = static_cast<Output*>(data)->segments;
+        if (!v.empty())
+          v.push_back({SF_CLOSE, {}});
+        v.push_back({SF_MOVE, {p(a)}});
+        return 0;
+      } catch (...) {
+        return FT_Err_Out_Of_Memory;
+      }
     }
     static int line(const FT_Vector* a, void* data) {
-      static_cast<Output*>(data)->segments.push_back({SF_LINE, {p(a)}});
-      return 0;
+      try {
+        static_cast<Output*>(data)->segments.push_back({SF_LINE, {p(a)}});
+        return 0;
+      } catch (...) {
+        return FT_Err_Out_Of_Memory;
+      }
     }
     static int quad(const FT_Vector* a, const FT_Vector* b, void* data) {
-      static_cast<Output*>(data)->segments.push_back({SF_QUAD, {p(a), p(b)}});
-      return 0;
+      try {
+        static_cast<Output*>(data)->segments.push_back({SF_QUAD, {p(a), p(b)}});
+        return 0;
+      } catch (...) {
+        return FT_Err_Out_Of_Memory;
+      }
     }
     static int cubic(const FT_Vector* a, const FT_Vector* b, const FT_Vector* z,
                      void* data) {
-      static_cast<Output*>(data)->segments.push_back(
-          {SF_CUBIC, {p(a), p(b), p(z)}});
-      return 0;
+      try {
+        static_cast<Output*>(data)->segments.push_back(
+            {SF_CUBIC, {p(a), p(b), p(z)}});
+        return 0;
+      } catch (...) {
+        return FT_Err_Out_Of_Memory;
+      }
     }
   } out;
   FT_Outline_Funcs funcs{

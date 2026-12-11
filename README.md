@@ -21,11 +21,14 @@ without SLJIT. See [DEVELOP.md](DEVELOP.md#clang-pgo) for build details.
 
 ## Graphics dependency
 
-The flake provides `nogfx` and `nogfx-static` on Apple Silicon macOS and
-x86-64 Linux. `nix develop` exposes the `nogfx`, `shrine-input-sdl` and
-`shrine-font-hb` pkg-config modules for graphics, input and font APIs.
-Build the shared package with `nix build .#nogfx`. ARM Linux continues to
-build Enki without this dependency. See the
+The flake provides `nogfx` and `nogfx-static` on Apple Silicon macOS (macOS 26+)
+and x86-64 Linux. `nix develop` exposes the six pkg-config modules required for
+graphics, input, font shaping, and Unicode (`nogfx`, `shrine-input-sdl`,
+`shrine-font-hb`, `freetype2`, `icu-uc`, `icu-i18n`). Build the shared package
+with `nix build .#nogfx`, or opt out with `make NOGFX=0`. ARM Linux continues to
+build Enki without this dependency. On macOS, pass `wisp --gui` to run the
+AppKit/SDL event loop on the OS main thread with the VM/Metal render loop on a
+dedicated thread. See the
 [PLAN primop catalog](pkg/nogfx/TARGET_SPEC.md) and
 [build and usage guide](pkg/nogfx/README.md). The runtime exposes graphics,
 input and font operations through op-set 83.

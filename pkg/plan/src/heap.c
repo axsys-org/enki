@@ -8,6 +8,7 @@
 #include <string.h>
 #ifndef ENKI_WASM
 #include <sys/mman.h>
+#include <time.h>
 #endif
 
 #include "axsys/assume.h"
@@ -638,21 +639,25 @@ static size_t pl_gc_target_cells(size_t live, size_t need, size_t minimum) {
   return want;
 }
 
-#include <time.h>
-
 static int pl_gc_trace_level(void) {
   static int level = -1;
-  if (level < 0) {
-    const char* s = getenv("SHRINE_GC_TRACE");
-    level = (s && s[0] && s[0] != '0') ? atoi(s) : 0;
+  int v = __atomic_load_n(&level, __ATOMIC_RELAXED);
+  if (v < 0) {
+    const char* s = getenv("PL_GC_TRACE");
+    v = (s && s[0] && s[0] != '0') ? atoi(s) : 0;
+    __atomic_store_n(&level, v, __ATOMIC_RELAXED);
   }
-  return level;
+  return v;
 }
 
 static uint64_t pl_gc_mono_ns(void) {
+#ifdef ENKI_WASM
+  return 0;
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static void pl_gc_resize(pl_thread* t, pl_heap* h, size_t want) {
@@ -799,10 +804,14 @@ static void pl_minor_scan_obj(pl_minor_ctx* mc, pl_cell* scan, old_span* sp,
       else
         scan[5] = nv;
     } else {
-      if (is_remset)
+      if (is_remset) {
+        pl_val old_body = (pl_val)scan[5];
+        if (old_body != 0)
+          pl_old_barrier_edge(mc->h, scan, old_body, 0);
         __atomic_store_n(&scan[5], (pl_cell)0, __ATOMIC_RELEASE);
-      else
+      } else {
         scan[5] = 0;
+      }
     }
     return;
   }
@@ -924,9 +933,7 @@ static void pl_minor_collect(pl_thread* t, pl_heap* h, size_t need_cells,
     pl_space_free(h->to, h->cells);
     h->to = NULL;
   }
-  size_t want = PL_NURSERY_TARGET_CELLS;
-  while (want < need_cells + 4096)
-    want *= 2;
+  size_t want = pl_gc_target_cells(0, need_cells, PL_NURSERY_TARGET_CELLS);
   if (h->cells != want) {
     pl_space_free(h->from, h->cells);
     h->from = pl_space_alloc(want);
@@ -1070,11 +1077,25 @@ void pl_gc_trim(pl_thread* t) {
   pl_heap* h = t->heap;
   if (h->old != NULL) {
     pl_minor_collect(t, h, 0, true);
+    if (h->cells > 4096) {
+      pl_space_free(h->from, h->cells);
+      h->from = pl_space_alloc(4096);
+      h->cells = 4096;
+      h->free = h->from;
+      h->limit = h->from + 4096;
+    }
     return;
   }
   pl_gc_collect(t, h, 0);
   if (h->old != NULL) {
     pl_minor_collect(t, h, 0, true);
+    if (h->cells > 4096) {
+      pl_space_free(h->from, h->cells);
+      h->from = pl_space_alloc(4096);
+      h->cells = 4096;
+      h->free = h->from;
+      h->limit = h->from + 4096;
+    }
     return;
   }
   size_t want = pl_gc_target_cells(h->live_cells, 0, 4096);

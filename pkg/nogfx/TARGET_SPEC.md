@@ -68,11 +68,12 @@ interpreted as a little-endian natural. Operation names are ordinary cord
 naturals without a sentinel.
 
 All graphics resource operations and all input operations except
-`InputNoRange` run through the UI/graphics owner as coordination effects.
-`GfxDefault*`, `GfxGetBackend`, `GfxGetTextureFormatInfo` and `InputNoRange`
-are evaluator-local. Font operations are evaluator-local host effects with
-serialized access to each font context. Timeline/idle waits park the caller
-until completion while the UI owner continues processing work.
+`InputNoRange` and `InputNow` run through the UI/graphics owner as coordination
+effects. `GfxDefault*`, `GfxGetBackend`, `GfxGetTextureFormatInfo`,
+`InputNoRange`, `InputNow`, and `TextAnalyze` are evaluator-local. Font
+operations are evaluator-local host effects with serialized access to each font
+context. Timeline/idle waits park the caller until completion while the UI owner
+continues processing work.
 
 ### Graphics defaults
 
@@ -529,7 +530,7 @@ Do not reenter PLAN from finalizers, error callbacks or SDL callbacks.
 Add `pkg/plan/src/nogfx.c` for op decoding and resource wrappers, a native
 `pkg/nogfx` bridge for API adapters, and a service in `pkg/enki` for UI and
 completion work. Add conditional Make linking through
-`pkg-config --cflags --libs nogfx shrine-input-sdl shrine-font-hb` and an
+`pkg-config --cflags --libs nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n` and an
 explicit disabled build path. The Makefile links these dependencies when graphics is enabled.
 
 Run SDL, input, window/surface lifetime and presentation on the process UI

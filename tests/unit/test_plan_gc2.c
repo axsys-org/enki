@@ -659,4 +659,80 @@ TEST(gc2, generational_old_heap_remset_satb_and_gc2) {
   ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0u);
   test_rt_free(&rt);
 }
+
+TEST(gc2, old_remset_nursery_to_store_nonforced_gc2) {
+  test_rt rt = test_rt_new();
+  /* Activate generational old_heap with a live >2 MiB chain. */
+  pl_vpush(rt.t, 1u);
+  enum { WIDE = 2048 };
+  pl_val* args = calloc(WIDE, sizeof(pl_val));
+  ax_assume(args != NULL, "oom");
+  for (unsigned i = 0; i < 220; i++) {
+    pl_gc_reserve(rt.t, PL_APP_CELLS(WIDE));
+    args[0] = rt.t->vstack[0];
+    rt.t->vstack[0] = pl_mk_app_from(rt.t, 0, WIDE, args);
+  }
+  free(args);
+  pl_gc_collect_now(rt.t);
+  ASSERT(rt.heap->old != NULL);
+
+  /* Promote a thunk into old_heap (with zero store refs on its span). */
+  pl_gc_reserve(rt.t, PL_THUNK_CELLS);
+  pl_val th = pl_mk_thunk(rt.t, 0, 55);
+  pl_vpush(rt.t, th);
+  pl_gc_collect_now(rt.t);
+  th = rt.t->vstack[1];
+  ASSERT(pl_heap_is_old(rt.heap, pl_ptr(th)));
+
+  /* Allocate a store object reachable ONLY via old-gen th -> nursery Y -> S. */
+  pl_val st_only = app(rt.store, 8888);
+  size_t st_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+  ASSERT(st_bytes > 0);
+  pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+  th = rt.t->vstack[1];
+  pl_val nursery_y = pl_mk_app_from(rt.t, 0, 1, &st_only);
+  pl_thunk_update(rt.t, th, nursery_y);
+
+  /* Non-forced GC2 poll BEFORE any minor GC must trace h->remset -> nursery_y
+   * -> st_only and retain st_only! */
+  pl_store_gc_request(rt.store);
+  ASSERT(pl_store_gc_poll(rt.store));
+  pl_store_gc_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, st_bytes);
+  pl_val resolved = (pl_val)pl_ptr(rt.t->vstack[1])[1];
+  pl_val leaf = pl_app_args(pl_ptr(resolved))[0];
+  ASSERT_EQ(pl_app_args(pl_ptr(leaf))[0], 8888u);
+
+  rt.t->vsp = 0;
+  pl_gc_trim(rt.t);
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0u);
+  test_rt_free(&rt);
+}
+
+TEST(gc2, frozen_proxy_resolved_post_freeze) {
+  test_rt rt = test_rt_new();
+  /* Create an unresolved store proxy and freeze it into an immortal span. */
+  pl_val proxy = pl_store_mk_proxy(rt.store, app(rt.store, 42));
+  ASSERT(proxy != 0);
+  pl_store_gc_freeze_loaded(rt.store);
+  size_t frozen_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+
+  /* Allocate a post-freeze canonical PIN and resolve the frozen proxy to it. */
+  uint8_t h[32];
+  memset(h, 0x99, sizeof(h));
+  pl_val body = app(rt.store, 31415);
+  pl_val canon = pl_store_mk_pin(rt.store, h, body, 0, NULL);
+  pl_pin_set_target(pl_ptr(proxy), canon);
+  size_t after_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+  ASSERT(after_bytes > frozen_bytes);
+
+  /* Collect with zero external roots: the frozen proxy must keep `canon` and
+   * its body alive! */
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, after_bytes);
+  ASSERT_EQ(pl_pin_proxy_target(pl_ptr(proxy)), canon);
+  ASSERT_EQ(pl_app_args(pl_ptr(pl_pin_body(pl_ptr(canon))))[0], 31415u);
+  test_rt_free(&rt);
+}
 #endif

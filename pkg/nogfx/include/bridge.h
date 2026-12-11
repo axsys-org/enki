@@ -35,9 +35,10 @@ void ng_shutdown(uintptr_t session);
 void ng_set_render_thread(void);
 void ng_clear_render_thread(void);
 bool ng_is_render_thread(void);
-/* True between a completed GfxAcquire and GfxSubmitAndPresent/GfxSubmit so the
- * scheduler avoids triggering non-forced GC2 pauses while holding a drawable.
- */
+/* True while at least one acquired frame drawable is active (between
+ * GfxAcquire returning a FrameView and GfxSubmitAndPresent / pool reset /
+ * command buffer close) so the scheduler avoids triggering non-forced GC2
+ * pauses while holding a drawable. */
 bool ng_in_frame(void);
 /* macOS split-thread host API:
  * 1. Call ng_os_main_prepare() on the OS main thread before spawning the

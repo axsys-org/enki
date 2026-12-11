@@ -36,11 +36,11 @@ access. Reset the command pool before reusing upload storage. Foreign memory
 charges are estimates, including heaps, font bytes and retained font results.
 
 Nix enables graphics on aarch64-darwin and x86_64-linux; macOS binaries require
-macOS 26. Make detects the three pkg-config modules (`nogfx`, `shrine-input-sdl`,
+macOS 26. Make detects the six pkg-config modules (`nogfx`, `shrine-input-sdl`,
 `shrine-font-hb`, `freetype2`, `icu-uc`, `icu-i18n`). `NOGFX=0` preserves every opcode and returns unavailable
 errors. Use a different build directory when changing this option. The C++20
-bridge object is included in `libplan.a`; static embedders must also link the
-three pkg-config libraries and the C++ runtime. No C++ types cross the PLAN ABI.
+bridge object is included in `libplan.a`; static embedders must also link those
+six pkg-config libraries and the C++ runtime. No C++ types cross the PLAN ABI.
 
 ## Validation
 
@@ -92,7 +92,7 @@ existing opcodes. Run the formatter afterward. Update the manifest and native
 handlers explicitly when bumping the dependency.
 
 CPU byte buffers are available independently of graphics, with Reaver wrappers
-in `reaver/bytebuffer.rvr`. `GfxUploadBuffer` and
-`GfxUploadBufferRelocated` accept these opaque resources directly and avoid
+in `reaver/bytebuffer.rvr`. `GfxUploadBuffer`, `GfxUploadBufferRelocated`, and
+`GfxUploadBufferBatch` accept these opaque resources directly and avoid
 frame-sized bar serialization. See [the buffer API](../plan/BYTEBUFFER_SPEC.md)
 for bounds, lifetime, typed packing and ownership rules.

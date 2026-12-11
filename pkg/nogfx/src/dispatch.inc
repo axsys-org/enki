@@ -139,7 +139,15 @@ if (op == "FontOpenFace") {
   sf_face* x = nullptr;
   sfcheck(sf_open_face((sf_context*)p->ptr, get<sf_bytes>(c, at(d, 0)),
                        get<uint32_t>(c, at(d, 1)), &x));
-  auto q = make("Face", x, [x] { sf_close_face(x); });
+  std::weak_ptr<N> wctx = p;
+  auto q = make("Face", x, [x, wctx] {
+    if (auto fc = wctx.lock()) {
+      std::lock_guard<std::mutex> g(fc->op_mu);
+      sf_close_face(x);
+    } else {
+      sf_close_face(x);
+    }
+  });
   q->size = bytes(at(d, 0)).size();
   depend(q, p);
   c.output(q);
@@ -158,7 +166,16 @@ if (op == "FontOpenFont") {
   }
   sf_font* x = nullptr;
   sfcheck(sf_open_font((sf_face*)p->ptr, cp, &x));
-  auto q = make("Font", x, [x] { sf_close_font(x); });
+  auto ctx = find_font_context({p});
+  std::weak_ptr<N> wctx = ctx;
+  auto q = make("Font", x, [x, wctx] {
+    if (auto fc = wctx.lock()) {
+      std::lock_guard<std::mutex> g(fc->op_mu);
+      sf_close_font(x);
+    } else {
+      sf_close_font(x);
+    }
+  });
   depend(q, p);
   c.output(q);
   return c.result;
@@ -454,16 +471,29 @@ if (op == "FontResultSlice") {
   size_t start = get<size_t>(c, at(d, 0)), n = get<size_t>(c, at(d, 1));
   require(start <= p->result_count && n <= p->result_count - start,
           "slice bounds");
-  c.result = p->result;
   if (p->result_kind == "Bytes") {
     auto b = bytes(p->result);
     c.result = bar(b.data() + start, n);
   } else if (p->result_kind == "FaceInfo") {
     require(start == 0 && n == 1, "scalar slice");
+    c.result = p->result;
   } else {
     size_t field = p->result_kind == "EncodedRun" ? 2 : 1;
-    auto& a = c.result.a[field].a;
-    a = std::vector<V>(a.begin() + start, a.begin() + start + n);
+    V out;
+    out.isrow = true;
+    out.a.reserve(p->result.a.size());
+    for (size_t i = 0; i < p->result.a.size(); ++i) {
+      if (i == field) {
+        const auto& src = p->result.a[field].a;
+        V slice;
+        slice.isrow = true;
+        slice.a.assign(src.begin() + start, src.begin() + start + n);
+        out.a.push_back(std::move(slice));
+      } else {
+        out.a.push_back(p->result.a[i]);
+      }
+    }
+    c.result = std::move(out);
   }
   return c.result;
 }
@@ -500,8 +530,17 @@ if (op == "GfxSupportsTextureFormat") {
   auto p = c.handle(0, "Device");
   auto f = get<nogfx_format>(c, at(d, 0));
   require(f < NOGFX_FORMAT_UNDEFINED, "format");
-  c.result = num(nogfx_supports_texture_format(
-      (nogfx_device*)p->ptr, f, get<nogfx_texture_usage>(c, at(d, 1))));
+  auto usage = get<nogfx_texture_usage>(c, at(d, 1));
+  require((uint64_t(usage) &
+           ~uint64_t(NOGFX_TEXTURE_USAGE_NONE | NOGFX_TEXTURE_USAGE_SAMPLED |
+                     NOGFX_TEXTURE_USAGE_STORAGE |
+                     NOGFX_TEXTURE_USAGE_COLOR_ATTACHMENT |
+                     NOGFX_TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT |
+                     NOGFX_TEXTURE_USAGE_TRANSFER_SOURCE |
+                     NOGFX_TEXTURE_USAGE_TRANSFER_DESTINATION)) == 0,
+          "invalid nogfx_texture_usage");
+  c.result =
+      num(nogfx_supports_texture_format((nogfx_device*)p->ptr, f, usage));
   return c.result;
 }
 if (op == "GfxGetDrawableExtent") {
@@ -514,17 +553,21 @@ if (op == "GfxSetSwapchainFormat") {
   c.args(d, 2, 1);
   auto p = c.handle(0, "Device");
   require(!device_busy(p), "device busy");
-  gfcheck(nogfx_set_swapchain_format((nogfx_device*)p->ptr,
-                                     get<nogfx_format>(c, at(d, 0)),
-                                     get<nogfx_color_space>(c, at(d, 1))));
+  auto fmt = get<nogfx_format>(c, at(d, 0));
+  auto cs = get<nogfx_color_space>(c, at(d, 1));
+  require(fmt < NOGFX_FORMAT_UNDEFINED, "invalid nogfx_format");
+  require(cs <= NOGFX_COLOR_SPACE_EXTENDED_SRGB_LINEAR,
+          "invalid nogfx_color_space");
+  gfcheck(nogfx_set_swapchain_format((nogfx_device*)p->ptr, fmt, cs));
   return c.result;
 }
 if (op == "GfxCreateTimelineSemaphore") {
   c.args(d, 1, 1);
   auto p = c.handle(0, "Device");
-  auto x = nogfx_create_timeline_semaphore((nogfx_device*)p->ptr,
-                                           get<uint64_t>(c, at(d, 0)));
+  auto initial = get<uint64_t>(c, at(d, 0));
+  auto x = nogfx_create_timeline_semaphore((nogfx_device*)p->ptr, initial);
   auto q = make("Timeline", x, [x] { nogfx_destroy_timeline_semaphore(x); });
+  q->value = initial;
   depend(q, p);
   c.output(q);
   return c.result;
@@ -540,19 +583,9 @@ if (op == "GfxWaitTimeline") {
   auto p = c.handle(0, "Timeline");
   auto* sem = (nogfx_timeline_semaphore*)p->ptr;
   auto want = get<uint64_t>(c, at(d, 0));
-  if (nogfx_timeline_completed_value(sem) < want) {
-    if (want <= p->value) {
-      if (c.lock)
-        c.lock->unlock();
-      nogfx_wait_timeline({sem, want});
-      if (c.lock)
-        c.lock->lock();
-      retire();
-      c.pending = nogfx_timeline_completed_value(sem) < want;
-    } else {
-      c.pending = true;
-    }
-  }
+  /* Never block the UI/executor controller thread: park the actor until
+   * completed >= want so other actors can still submit/signal work. */
+  c.pending = nogfx_timeline_completed_value(sem) < want;
   return c.result;
 }
 if (op == "GfxWaitIdle") {
@@ -704,6 +737,11 @@ if (op == "GfxWriteTextureDescriptor") {
   auto type = get<nogfx_texture_descriptor_type>(c, at(d, 1));
   require(type <= NOGFX_TEXTURE_DESCRIPTOR_TYPE_STORAGE, "descriptor type");
   auto desc = optional(c, at(d, 2), nogfx_default_texture_descriptor_desc());
+  require(desc.base_mip < t->texture.mip_levels &&
+              desc.mip_count <= t->texture.mip_levels - desc.base_mip &&
+              desc.base_layer < t->texture.layer_count &&
+              desc.layer_count <= t->texture.layer_count - desc.base_layer,
+          "texture descriptor mip/layer bounds");
   nogfx_write_texture_descriptor((nogfx_texture_descriptor_heap*)p->ptr, i,
                                  (nogfx_texture*)t->ptr, type, &desc);
   depend(p, t);
@@ -775,9 +813,16 @@ if (op == "GfxResetCommandPool") {
   require(!busy(p), "pool in flight");
   nogfx_reset_command_pool((nogfx_command_pool*)p->ptr);
   ++p->generation;
+  p->timestamps.clear();
   for (auto& w : resources)
     if (auto q = w.lock())
       if (q->kind == "Commands" && q->parent.lock() == p) {
+        clear_cmd_ready(q);
+        ++q->generation;
+        for (auto& fw : resources)
+          if (auto fv = fw.lock())
+            if (fv->kind == "FrameView" && fv->parent.lock() == q)
+              close_resource(fv);
         q->state = 4;
         q->deps.clear();
         depend(q, p);
@@ -838,6 +883,7 @@ if (op == "GfxAcquire") {
     c.output(q);
     c.result.a[1] = some(num(0));
     p->ready = true;
+    g_in_frame_count.fetch_add(1, std::memory_order_acq_rel);
   }
   return c.result;
 }
@@ -915,20 +961,48 @@ if (op == "GfxCopyTextureToMemory") {
 if (op == "GfxBarrier") {
   c.args(d, 4, 1);
   auto p = commands(c, 0);
-  nogfx_barrier((nogfx_command_buffer*)p->ptr, get<nogfx_stage>(c, at(d, 0)),
-                get<nogfx_access>(c, at(d, 1)), get<nogfx_stage>(c, at(d, 2)),
-                get<nogfx_access>(c, at(d, 3)));
+  constexpr uint64_t kStageMask = uint64_t(
+      NOGFX_STAGE_INDIRECT | NOGFX_STAGE_INDEX_INPUT | NOGFX_STAGE_VERTEX |
+      NOGFX_STAGE_TASK | NOGFX_STAGE_MESH | NOGFX_STAGE_DEPTH_STENCIL_TESTS |
+      NOGFX_STAGE_FRAGMENT | NOGFX_STAGE_COLOR_OUTPUT | NOGFX_STAGE_COMPUTE |
+      NOGFX_STAGE_TRANSFER | NOGFX_STAGE_HOST | NOGFX_STAGE_ALL_COMMANDS);
+  constexpr uint64_t kAccessMask = uint64_t(
+      NOGFX_ACCESS_TRANSFER_READ | NOGFX_ACCESS_TRANSFER_WRITE |
+      NOGFX_ACCESS_SHADER_READ | NOGFX_ACCESS_SHADER_WRITE |
+      NOGFX_ACCESS_COLOR_READ | NOGFX_ACCESS_COLOR_WRITE |
+      NOGFX_ACCESS_DEPTH_STENCIL_READ | NOGFX_ACCESS_DEPTH_STENCIL_WRITE |
+      NOGFX_ACCESS_INDIRECT_READ | NOGFX_ACCESS_INDEX_READ |
+      NOGFX_ACCESS_HOST_READ | NOGFX_ACCESS_DESCRIPTOR_READ);
+  auto s1 = get<nogfx_stage>(c, at(d, 0));
+  auto a1 = get<nogfx_access>(c, at(d, 1));
+  auto s2 = get<nogfx_stage>(c, at(d, 2));
+  auto a2 = get<nogfx_access>(c, at(d, 3));
+  require((uint64_t(s1) & ~kStageMask) == 0 &&
+              (uint64_t(s2) & ~kStageMask) == 0,
+          "invalid nogfx_stage");
+  require((uint64_t(a1) & ~kAccessMask) == 0 &&
+              (uint64_t(a2) & ~kAccessMask) == 0,
+          "invalid nogfx_access");
+  nogfx_barrier((nogfx_command_buffer*)p->ptr, s1, a1, s2, a2);
   return c.result;
 }
 if (op == "GfxWriteTimestamp") {
   c.args(d, 1, 1);
   auto p = commands(c, 0);
+  constexpr uint64_t kStageMask = uint64_t(
+      NOGFX_STAGE_INDIRECT | NOGFX_STAGE_INDEX_INPUT | NOGFX_STAGE_VERTEX |
+      NOGFX_STAGE_TASK | NOGFX_STAGE_MESH | NOGFX_STAGE_DEPTH_STENCIL_TESTS |
+      NOGFX_STAGE_FRAGMENT | NOGFX_STAGE_COLOR_OUTPUT | NOGFX_STAGE_COMPUTE |
+      NOGFX_STAGE_TRANSFER | NOGFX_STAGE_HOST | NOGFX_STAGE_ALL_COMMANDS);
+  auto st = get<nogfx_stage>(c, at(d, 0));
+  require((uint64_t(st) & ~kStageMask) == 0, "invalid nogfx_stage");
+  auto pool = p->deps[0];
   auto q = plain("Timestamp");
-  q->parent = p->deps[0];
-  q->parent_generation = p->deps[0]->generation;
-  depend(q, p->deps[0]);
-  nogfx_write_timestamp((nogfx_command_buffer*)p->ptr, &q->value,
-                        get<nogfx_stage>(c, at(d, 0)));
+  q->parent = pool;
+  q->parent_generation = pool->generation;
+  depend(q, device(pool));
+  nogfx_write_timestamp((nogfx_command_buffer*)p->ptr, &q->value, st);
+  pool->timestamps.push_back(q);
   depend(p, q);
   c.output(q);
   return c.result;
@@ -938,10 +1012,9 @@ if (op == "GfxReadTimestamps") {
   auto p = c.handle(0, "CommandPool");
   require(!busy(p), "timestamps in flight");
   nogfx_read_timestamps((nogfx_command_pool*)p->ptr);
-  for (auto& w : resources)
-    if (auto q = w.lock())
-      if (q->kind == "Timestamp" && q->parent.lock() == p)
-        q->ready = true;
+  for (auto& q : p->timestamps)
+    if (q)
+      q->ready = true;
   return c.result;
 }
 if (op == "GfxBeginRenderPass") {
@@ -950,13 +1023,22 @@ if (op == "GfxBeginRenderPass") {
   require(p->state == 0, "nested render pass");
   auto desc = get<nogfx_rendering_desc>(c, at(d, 0));
   require(desc.color_count <= 8, "color attachment limit");
+  for (uint32_t k = 0; k < desc.color_count; ++k)
+    require(desc.colors[k].render_view != nullptr,
+            "missing color attachment render view");
+  auto rflags = get<nogfx_rendering_flags>(c, at(d, 1));
+  require((uint64_t(rflags) & ~uint64_t(NOGFX_RENDERING_FLAGS_SUSPENDING |
+                                        NOGFX_RENDERING_FLAGS_RESUMING)) == 0,
+          "invalid nogfx_rendering_flags");
   for (size_t i = 1; i < c.h.size(); i++) {
     auto q = c.handle(i);
+    if (q->kind == "FrameView")
+      require(q->parent.lock() == p,
+              "frame view belongs to another command buffer");
     same_device(p, q);
     depend(p, q);
   }
-  nogfx_begin_render_pass((nogfx_command_buffer*)p->ptr, &desc,
-                          get<nogfx_rendering_flags>(c, at(d, 1)));
+  nogfx_begin_render_pass((nogfx_command_buffer*)p->ptr, &desc, rflags);
   p->state = 1;
   return c.result;
 }
@@ -1069,13 +1151,15 @@ if (op == "GfxDrawIndexedIndirect") {
     same_device(p, q);
     depend(p, q);
   }
-  require(get<nogfx_index_type>(c, at(d, 1)) <= NOGFX_INDEX_TYPE_UINT32,
-          "index type");
+  auto itype = get<nogfx_index_type>(c, at(d, 1));
+  require(itype <= NOGFX_INDEX_TYPE_UINT32, "index type");
+  uint64_t iwidth = itype == NOGFX_INDEX_TYPE_UINT16 ? 2 : 4;
+  require(range(c, 1)->offset % iwidth == 0, "index buffer alignment");
   indirect_bounds(range(c, 2), uint(at(d, 2)), uint(at(d, 3)), 20);
-  nogfx_draw_indexed_indirect(
-      (nogfx_command_buffer*)p->ptr, root, gpurange(range(c, 1)),
-      get<nogfx_index_type>(c, at(d, 1)), gpurange(range(c, 2)),
-      get<uint32_t>(c, at(d, 2)), get<uint32_t>(c, at(d, 3)));
+  nogfx_draw_indexed_indirect((nogfx_command_buffer*)p->ptr, root,
+                              gpurange(range(c, 1)), itype,
+                              gpurange(range(c, 2)), get<uint32_t>(c, at(d, 2)),
+                              get<uint32_t>(c, at(d, 3)));
   return c.result;
 }
 if (op == "GfxDispatch") {

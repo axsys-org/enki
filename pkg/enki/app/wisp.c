@@ -17,14 +17,6 @@
 #include <sys/stat.h>
 #endif
 
-#if defined(PL_NOGFX) && defined(__APPLE__)
-extern void ng_set_render_thread(void);
-extern void ng_clear_render_thread(void);
-extern void ng_os_main_prepare(void);
-extern void ng_os_main_run(void);
-extern void ng_os_main_stop(void);
-#endif
-
 #include "axsys/allocator.h"
 #include "axsys/assume.h"
 #include "axsys/profile.h"
@@ -37,6 +29,7 @@ extern void ng_os_main_stop(void);
 #include "plan/build.h"
 #include "plan/eval.h"
 #include "plan/nat.h"
+#include "plan/nogfx.h"
 #include "plan/heap.h"
 #ifndef ENKI_WASM
 #include "plan/host_native.h"
@@ -45,7 +38,7 @@ extern void ng_os_main_stop(void);
 #include "plan/rplan.h"
 
 /*
- * wisp [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...]
+ * wisp [--gui] [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...]
  * [--profile-json FILE] DIR MODULE [FUNCTION ARGS...]
  *
  * Loads MODULE (and its @includes) from DIR, then optionally applies the
@@ -658,12 +651,12 @@ static bool boot_parse_double(const char* s, double* out) {
 }
 
 static void boot_usage(const char* argv0_c) {
-  fprintf(
-      stderr,
-      "usage: %s [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...] "
-      "[--wait-for-tracy[=SECONDS]] "
-      "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
-      argv0_c);
+  fprintf(stderr,
+          "usage: %s [--gui] [--text-hash] "
+          "[--file-root DIR | --file-mount /PATH=DIR ...] "
+          "[--wait-for-tracy[=SECONDS]] "
+          "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
+          argv0_c);
 }
 
 static const char* boot_env_file_root(void) {
@@ -841,6 +834,7 @@ static int boot_bundle_run(int argc, char** argv, const en_bundle* bundle) {
   en_wisp_free(w);
   pl_heap_free(heap);
   pl_store_free(store);
+  pl_nogfx_poll();
   return status;
 }
 
@@ -955,6 +949,7 @@ static int wisp_run_body(int argc, char** argv, int argi,
   en_wisp_free(w);
   pl_heap_free(heap);
   pl_store_free(store);
+  pl_nogfx_poll();
   if (!ax_profile_json_finish()) {
     fprintf(stderr, "wisp: failed to finalize profile JSON\n");
     exit_code = 1;
@@ -978,12 +973,12 @@ typedef struct wisp_gui_args {
 
 static void* wisp_gui_render_thread(void* raw) {
   wisp_gui_args* a = raw;
-  ng_set_render_thread();
+  pl_nogfx_set_render_thread();
   a->rc = wisp_run_body(a->argc, a->argv, a->argi, a->file_root_c, a->mounts,
                         a->mount_count, a->profile_json_c, a->tracy_wait_s,
                         a->text_hash_f);
-  ng_clear_render_thread();
-  ng_os_main_stop();
+  pl_nogfx_clear_render_thread();
+  pl_nogfx_os_main_stop();
   return NULL;
 }
 #endif
@@ -1023,7 +1018,7 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
   double tracy_wait_s = 0.0;
   bool text_hash_f = false;
   bool gui_split_f = false;
-  volatile int argi = 1;
+  int argi = 1;
   while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
     if (strcmp(argv[argi], "--") == 0) {
       argi++;
@@ -1122,7 +1117,7 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
 
 #if defined(PL_NOGFX) && defined(__APPLE__)
   if (gui_split_f) {
-    ng_os_main_prepare();
+    pl_nogfx_os_main_prepare();
     wisp_gui_args ga = {
         .argc = argc,
         .argv = argv,
@@ -1137,20 +1132,31 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
     };
     pthread_t tid;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, (size_t)16 * 1024 * 1024);
+    if (pthread_attr_init(&attr) != 0) {
+      fprintf(stderr, "wisp: failed to init GUI render thread attributes\n");
+      return 1;
+    }
+    if (pthread_attr_setstacksize(&attr, (size_t)16 * 1024 * 1024) != 0) {
+      pthread_attr_destroy(&attr);
+      fprintf(stderr, "wisp: failed to set GUI render thread stack size\n");
+      return 1;
+    }
     if (pthread_create(&tid, &attr, wisp_gui_render_thread, &ga) != 0) {
       pthread_attr_destroy(&attr);
       fprintf(stderr, "wisp: failed to spawn GUI render thread\n");
       return 1;
     }
     pthread_attr_destroy(&attr);
-    ng_os_main_run();
-    pthread_join(tid, NULL);
+    pl_nogfx_os_main_run();
+    ax_assume(pthread_join(tid, NULL) == 0, "wisp GUI render thread join");
     return ga.rc;
   }
 #else
-  (void)gui_split_f;
+  if (gui_split_f) {
+#ifndef PL_NOGFX
+    fprintf(stderr, "wisp: --gui requested on build without NOGFX support\n");
+#endif
+  }
 #endif
 
   return wisp_run_body(argc, argv, argi, file_root_c, mounts, mount_count,

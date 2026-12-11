@@ -740,7 +740,9 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
 #if defined(PL_AOT) && !defined(PL_SLJIT)
 #define AOT_RETURN_VAL()                                                       \
   do {                                                                         \
-    if (__builtin_expect(t->fsp >= 2 && fr == &t->fstack[t->fsp - 1], 1)) {    \
+    if (__builtin_expect(t->centry_depth == 0 && t->fsp >= 2 &&                \
+                             fr == &t->fstack[t->fsp - 1],                     \
+                         1)) {                                                 \
       pl_frame* _cf = &t->fstack[t->fsp - 2];                                  \
       if (__builtin_expect(_cf->kind == PL_F_EXEC || _cf->kind == PL_F_EXECV,  \
                            1)) {                                               \
@@ -774,6 +776,16 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
 #define AOT_RETURN_VAL() AOT_LEAVE(PL_AOT_RETURN)
 #endif
 
+#ifdef TRACY_ENABLE
+#define AOT_INIT_FRAME_PROFILE(f)                                              \
+  do {                                                                         \
+    (f)->profile_ctx = (ax_profile_zone_ctx){0};                               \
+    (f)->profile_live = false;                                                 \
+  } while (0)
+#else
+#define AOT_INIT_FRAME_PROFILE(f) ((void)0)
+#endif
+
 #define AOT_CALL_LOCAL(call_pc, tgt_label, tgt_pc, nargs, cont_pc)             \
   do {                                                                         \
     if (__builtin_expect((size_t)(sp - base) < (nargs) || fuel <= 1 ||         \
@@ -789,6 +801,7 @@ AOT_INLINE pl_val* aot_exec_prim(pl_val* sp, pl_val* base, uint64_t* fuelp,
     _cfr->code = fr->code;                                                     \
     _cfr->k = (uint32_t)(tgt_pc);                                              \
     _cfr->argbase = (uint32_t)((size_t)(sp - vs) - (nargs));                   \
+    AOT_INIT_FRAME_PROFILE(_cfr);                                              \
     fuel--;                                                                    \
     fr = _cfr;                                                                 \
     base = vs + fr->argbase;                                                   \

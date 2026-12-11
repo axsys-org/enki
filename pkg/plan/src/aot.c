@@ -491,6 +491,8 @@ static bool aot_single_thunk(const pl_op_t* o) {
 }
 
 static bool aot_supported(const pl_op_t* o) {
+  if (o[0] == OP_MK_THK)
+    return aot_single_thunk(o);
   const pl_opdesc* d;
   if (aot_primitive(o, &d) != AP_NONE)
     return true;
@@ -1056,6 +1058,8 @@ pl_val* pl_aot_mk_thk(pl_thread* t, pl_val* sp, pl_val* base,
   pl_val* src = sp - argc;
   pl_val args[2] = {0, 0};
   if (spec) {
+    if (argc > 2)
+      return NULL;
     for (uint32_t k = 0; k < argc; k++) {
       args[k] = src[k];
       if (!aot_resolve_for_alloc(&args[k]))
@@ -1110,7 +1114,11 @@ pl_val* pl_aot_mk_thk(pl_thread* t, pl_val* sp, pl_val* base,
 
 static const pl_aot_entry* aot_table = NULL;
 static size_t aot_count = 0;
+#ifndef ENKI_WASM
 static pthread_once_t aot_cfg_once = PTHREAD_ONCE_INIT;
+#else
+static bool aot_cfg_done = false;
+#endif
 static bool aot_enabled = true;
 static bool aot_stats_on = false;
 
@@ -1150,7 +1158,14 @@ static const pl_aot_entry* aot_lookup(const uint8_t hash[32]) {
 }
 
 void pl_aot_attach(pl_code* c, const uint8_t hash[32]) {
+#ifndef ENKI_WASM
   (void)pthread_once(&aot_cfg_once, aot_configure);
+#else
+  if (!aot_cfg_done) {
+    aot_configure();
+    aot_cfg_done = true;
+  }
+#endif
   if (!aot_enabled || aot_table == NULL || aot_count == 0 || c == NULL ||
       c->jit != NULL || c->nops == 0 || c->nops > 8192)
     return;

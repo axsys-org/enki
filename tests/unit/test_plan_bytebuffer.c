@@ -326,6 +326,75 @@ TEST(bytebuffer, descriptors_and_evaluator_calls) {
   test_rt_free(&rt);
 }
 
+TEST(bytebuffer, pack_primitives_atomicity_and_bar_limit) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  size_t b = call(&rt, "BufferCreate", 0, R(t, 16));
+  OK("BufferFill", b, R(t, 0, 16, 0xAB));
+
+  /* Helper to build a minimal valid scalar [0, num, den]. */
+  pl_val s0 = R(t, 0, 0, 1);
+  pl_vpush(t, s0);
+  pl_val s1 = R(t, 0, 1, 1);
+  pl_vpush(t, s1);
+  size_t s0_slot = t->vsp - 2, s1_slot = t->vsp - 1;
+  pl_val mat = R(t, V(s1_slot), V(s0_slot), V(s0_slot), V(s1_slot), V(s0_slot),
+                 V(s0_slot));
+  pl_vpush(t, mat);
+  size_t mat_slot = t->vsp - 1;
+  pl_val box4 = R(t, V(s0_slot), V(s0_slot), V(s1_slot), V(s1_slot));
+  pl_vpush(t, box4);
+  size_t box_slot = t->vsp - 1;
+  /* A primitive with mode=3 (no inline blob), 10 fields:
+   * [mode, mat, bds, col, blob, p5, p6, clips, pw, ph]. */
+  pl_val good_pr =
+      R(t, 3, V(mat_slot), V(box_slot), V(box_slot), 1, 0, 0, 0, 10, 20);
+  pl_vpush(t, good_pr);
+  size_t good_slot = t->vsp - 1;
+  /* Second primitive has an invalid scalar (zero denominator) in Pass 2. */
+  pl_val bad_s = R(t, 0, 1, 0);
+  pl_vpush(t, bad_s);
+  size_t bad_s_slot = t->vsp - 1;
+  pl_val bad_bds = R(t, V(bad_s_slot), V(s0_slot), V(s1_slot), V(s1_slot));
+  pl_vpush(t, bad_bds);
+  size_t bad_bds_slot = t->vsp - 1;
+  pl_val bad_pr =
+      R(t, 3, V(mat_slot), V(bad_bds_slot), V(box_slot), 1, 0, 0, 0, 10, 20);
+  pl_vpush(t, bad_pr);
+  size_t bad_slot = t->vsp - 1;
+
+  /* Pass 2 failure must leave buffer length (16) and bytes (0xAB) unchanged. */
+  BAD("BufferPackPrimitives", b, R(t, 0, R(t, V(good_slot), V(bad_slot)), 0),
+      "argument");
+  size_t info = B("BufferInfo", b, 0);
+  ASSERT_EQ(field(out(&rt, info), 0), 16u);
+  size_t rd = B("BufferReadUint", b, R(t, 0, 1));
+  ASSERT_EQ(out(&rt, rd), 0xABu);
+
+  /* Reject mode > UINT32_MAX instead of silently truncating. */
+  pl_val big_mode = R(t, (pl_val)(UINT64_C(1) << 33), V(mat_slot), V(box_slot),
+                      V(box_slot), 1, 0, 0, 0, 10, 20);
+  pl_vpush(t, big_mode);
+  size_t big_mode_slot = t->vsp - 1;
+  BAD("BufferPackPrimitives", b, R(t, 0, R(t, V(big_mode_slot)), 0),
+      "argument");
+
+  /* Successful pack extends length atomically and writes expected header. */
+  size_t packed = B("BufferPackPrimitives", b, R(t, 16, R(t, V(good_slot)), 0));
+  ASSERT_EQ(field(out(&rt, packed), 0), 144u);
+  size_t rd_mode = B("BufferReadUint", b, R(t, 16 + 116, 4));
+  ASSERT_EQ(out(&rt, rd_mode), 3u);
+  size_t rd_pw = B("BufferReadUint", b, R(t, 16 + 120, 4));
+  ASSERT_EQ(out(&rt, rd_pw), 10u);
+
+  /* BufferReadBar > BB_BAR_LIMIT (8,388,599 bytes) must return "limit", never
+   * abort inside pl_mk_nat_limbs. */
+  OK("BufferResize", b, R(t, 8400000));
+  BAD("BufferReadBar", b, R(t, 0, 8400000), "limit");
+
+  test_rt_free(&rt);
+}
+
 #ifndef ENKI_WASM
 typedef struct {
   pl_thread* t;

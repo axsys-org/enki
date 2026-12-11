@@ -227,16 +227,27 @@ PERF_SRCS := $(wildcard $(PERF_DIR)/*.c)
 AXSYS_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(AXSYS_SRCS))
 PLAN_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(PLAN_SRCS))
 PKG_CONFIG ?= pkg-config
-NOGFX ?= $(shell $(PKG_CONFIG) --exists nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n 2>/dev/null && echo 1 || echo 0)
-ifeq ($(NOGFX),1)
-CPPFLAGS_ALL += -DPL_NOGFX $(shell $(PKG_CONFIG) --cflags nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n)
-LDFLAGS_ALL := $(shell $(PKG_CONFIG) --libs nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n) $(LDFLAGS_ALL)
-PLAN_OBJS += $(BUILD_DIR)/pkg/nogfx/src/bridge.o
-ifeq ($(UNAME_S),Darwin)
-ifneq (,$(findstring clang,$(shell $(CC) --version 2>/dev/null)))
-LDFLAGS_ALL += -lc++ -mmacosx-version-min=26.0
+NOGFX_PKGS := nogfx shrine-input-sdl shrine-font-hb freetype2 icu-uc icu-i18n
+ifeq ($(BUILD_TYPE),wasm)
+NOGFX ?= 0
 else
-LDFLAGS_ALL += -lstdc++ -mmacosx-version-min=26.0
+NOGFX ?= $(shell $(PKG_CONFIG) --exists $(NOGFX_PKGS) 2>/dev/null && echo 1 || echo 0)
+endif
+MACOSX_MIN_VERSION ?= 26.0
+ifeq ($(NOGFX),1)
+ifeq ($(shell $(PKG_CONFIG) --exists $(NOGFX_PKGS) 2>/dev/null && echo 1 || echo 0),0)
+$(error NOGFX=1 requires pkg-config modules: $(NOGFX_PKGS))
+endif
+CPPFLAGS_ALL += -DPL_NOGFX $(shell $(PKG_CONFIG) --cflags $(NOGFX_PKGS))
+LDFLAGS_ALL := $(shell $(PKG_CONFIG) --libs $(NOGFX_PKGS)) $(LDFLAGS_ALL)
+PLAN_OBJS += $(BUILD_DIR)/pkg/nogfx/src/bridge.o
+NOGFX_CXXFLAGS := -pthread $(CXXFLAGS)
+ifeq ($(UNAME_S),Darwin)
+NOGFX_CXXFLAGS += -mmacosx-version-min=$(MACOSX_MIN_VERSION)
+ifneq (,$(findstring clang,$(shell $(CC) --version 2>/dev/null)))
+LDFLAGS_ALL += -lc++ -mmacosx-version-min=$(MACOSX_MIN_VERSION)
+else
+LDFLAGS_ALL += -lstdc++ -mmacosx-version-min=$(MACOSX_MIN_VERSION)
 endif
 else
 LDFLAGS_ALL += -lstdc++
@@ -245,7 +256,7 @@ endif
 
 $(BUILD_DIR)/pkg/nogfx/src/bridge.o: pkg/nogfx/src/bridge.cpp pkg/nogfx/src/codecs.inc pkg/nogfx/src/dispatch.inc pkg/nogfx/src/stroke.inc pkg/nogfx/src/unicode.inc pkg/nogfx/include/bridge.h
 	@mkdir -p $(dir $@)
-	$(CC) -x c++ -std=c++20 $(CPPFLAGS_ALL) -Wall -Wextra -Werror -Wno-unused-function -MMD -MP $(BUILD_CFLAGS_$(BUILD_TYPE)) -c $< -o $@
+	$(CC) -x c++ -std=c++20 $(CPPFLAGS_ALL) -Wall -Wextra -Werror -Wno-unused-function -MMD -MP $(BUILD_CFLAGS_$(BUILD_TYPE)) $(NOGFX_CXXFLAGS) -c $< -o $@
 ifneq ($(SLJIT_DIR),)
 CPPFLAGS_ALL += -DPL_SLJIT -isystem $(SLJIT_DIR)/sljit_src
 PLAN_OBJS += $(BUILD_DIR)/vendor/sljit.o
@@ -385,7 +396,7 @@ LCOV_INFO := $(BUILD_DIR)/coverage/enki.info
 LCOV_FILTERED_INFO := $(BUILD_DIR)/coverage/enki.filtered.info
 LCOV_NORMALIZED_INFO := $(BUILD_DIR)/coverage/enki.normalized.info
 COVERAGE_HTML_DIR := $(BUILD_DIR)/html
-LCOV_IGNORE_ERRORS ?= --ignore-errors inconsistent,inconsistent,mismatch,mismatch,gcov,gcov,unused,unused
+LCOV_IGNORE_ERRORS ?= --ignore-errors inconsistent,inconsistent,mismatch,mismatch,gcov,gcov,unused,unused,negative,negative
 
 LCOV_NORMALIZE_AWK = function emit(tag, count, i) { printf "%s%s", tag, field[1]; for (i = 2; i <= count; i++) printf ",%s", field[i]; printf "\n" } /^SF:/ { prefix = "SF:" source_root "/"; if (index($$0, prefix) == 1) print "SF:" substr($$0, length(prefix) + 1); else print; next } /^DA:/ { count = split(substr($$0, 4), field, ","); field[2] = field[2] == "0" ? "0" : "1"; emit("DA:", count); next } /^FNA:/ { count = split(substr($$0, 5), field, ","); field[2] = field[2] == "0" ? "0" : "1"; emit("FNA:", count); next } /^BRDA:/ { count = split(substr($$0, 6), field, ","); if (field[4] != "-") field[4] = field[4] == "0" ? "0" : "1"; emit("BRDA:", count); next } { print }
 LCOV_NORMALIZE_HTML_AWK = function replace(line, position) { while ((position = index(line, source_root)) != 0) line = substr(line, 1, position - 1) "." substr(line, position + length(source_root)); return line } { print replace($$0) }
@@ -618,6 +629,9 @@ check-layering:
 	fi; \
 	if grep -rnE '#include\s+["<]enki/' pkg/plan --include='*.c' --include='*.h' 2>/dev/null; then \
 		echo "layering violation: pkg/plan includes enki/ headers"; status=1; \
+	fi; \
+	if grep -rnE '#include\s+["<](plan|enki)/' pkg/nogfx --include='*.cpp' --include='*.h' --include='*.inc' 2>/dev/null; then \
+		echo "layering violation: pkg/nogfx includes plan/ or enki/ headers"; status=1; \
 	fi; \
 	if [ $$status -eq 0 ]; then echo "check-layering: OK"; fi; \
 	exit $$status

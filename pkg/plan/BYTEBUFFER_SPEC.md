@@ -72,7 +72,11 @@ Each buffer has a logical `length`, allocated `capacity`, closed flag, owning
 runtime session, and native control block. Always `0 <= length <= capacity`.
 Only `[0,length)` is readable or writable. Capacity is observable but its
 growth policy is not part of the API; reserve at least the requested amount,
-with geometric growth recommended. Writes never implicitly resize.
+with geometric growth recommended. Explicit byte writes (`BufferFill`,
+`BufferWriteBar`, `BufferCopy`, `BufferWriteUint`, `BufferPack`) never
+implicitly resize; the scene-packing ops (`BufferPackPrimitives`,
+`BufferBuildAtlas`) atomically extend `length` and `capacity` when their
+computed end offset exceeds the current length.
 
 Newly exposed bytes are zero. Shrinking discards the suffix; growing again
 must zero that suffix even if the allocation was retained. `Clear` sets
@@ -102,10 +106,10 @@ close and upload reads serialize at the actual native operation. Upload
 completion means its source has been consumed, so the buffer can immediately
 be reused. The GPU never retains a pointer into ByteBuffer storage.
 
-The initial implementation uses one CPU buffer mutex with lock order
-buffer-before-graphics. It acquires that mutex only when servicing the request,
-after any graphics-owner handoff. Independent sessions therefore serialize
-native buffer calls too; no concurrent buffer throughput claim is made.
+The implementation uses a per-session buffer mutex (`session::mu`) with lock
+order buffer-before-graphics. It acquires the session mutex only when servicing
+the request, after any graphics-owner handoff, so distinct sessions pack and
+build buffers concurrently without contending on a global buffer lock.
 
 ## CPU operation catalog
 
@@ -130,10 +134,13 @@ Zero-byte ranges permit `offset == length`, but not larger offsets.
 | `BufferReadUint` | [B] | [offset, width] | unsigned little-endian natural; width 1, 2, 4 or 8 |
 | `BufferWriteUint` | [B] | [offset, width, value] | unit; same widths, value must fit |
 | `BufferPack` | [B] | [offset, stride, fields, rows] | unit; bulk packing defined below |
+| `BufferPackPrimitives` | [B] | [dst_offset, primitives, shared_glyph_flag] | `[end_offset, prim_offsets]`; atomically packs primitive headers, clips, and inline blobs (implicitly extending length/capacity as needed) |
+| `BufferBuildAtlas` | [B] | [atlas_base, prim_offsets, primitives] | `[end_offset, unique_count]`; deduplicates glyph blobs, patches primitive atlas offsets, and appends aligned blobs (implicitly extending length/capacity as needed) |
 
-All successful writes leave length and capacity unchanged except the explicit
-size operations. No integer stores silently wrap. Unaligned integer access
-is allowed and implemented without unaligned C pointer dereferences.
+Explicit byte writes leave length and capacity unchanged (`BufferPackPrimitives`
+and `BufferBuildAtlas` grow length/capacity atomically on success). No integer
+stores silently wrap. Unaligned integer access is allowed and implemented
+without unaligned C pointer dereferences.
 
 Each CPU call is atomic with respect to buffer contents and metadata:
 validate everything and secure allocations before mutation. A bad last field
@@ -145,9 +152,11 @@ storage, then commit; avoiding a PLAN bar does not prohibit native scratch.
 For v1, default to a 64 MiB capacity limit per buffer and 256 MiB aggregate
 capacity per runtime session, configurable by the embedding host. Scratch
 allocations count toward the aggregate limit. Limit one pack to 65,536 rows,
-64 fields, and 16 MiB of encoded field bytes; reject excess before mutation.
-Limit `BufferReadBar` results and `BufferWriteBar` source payloads to 16 MiB;
-larger transfers use chunks or BufferCopy. Capacity rounding must fit the
+64 fields, and 8,388,599 bytes (`PL_HDR_META_MAX * 8 - 1`, the maximum bar
+representable in a `PL_K_NAT` with sentinel `1`); reject excess before mutation.
+Limit `BufferReadBar` results, `BufferWriteBar` / `BufferFromBar` source
+payloads, and inline/atlas glyph blobs to 8,388,599 bytes; larger transfers use
+chunks or `BufferCopy`. Capacity rounding must fit the
 budget or fall back to the exact requested capacity. Report limit and actual
 allocation failures distinctly. These limits bound native work; argument
 normalization still uses the evaluator's normal fuel/heap rules.
@@ -163,7 +172,7 @@ of records, each having exactly one value per field, in field order.
 | `"u16le"` | 2 | natural < 2^16 |
 | `"u32le"` | 4 | natural < 2^32 |
 | `"u64le"` | 8 | natural < 2^64 |
-| `"f32le"` | 4 | exact scalar [negative, magnitude, denominator] |
+| `"f32le"` | 4 | exact scalar `[negative, magnitude, denominator]` or pre-encoded IEEE-754 `u32` bit pattern (`nat < 2^32`) |
 
 For record `i`, field `j` starts at `offset + i*stride + fields[j].offset`.
 Require nonempty fields, positive stride, nonoverlapping fields, and every
@@ -201,12 +210,13 @@ compiled layouts and mutable slices are deferred until profiling warrants them.
 
 ## Graphics integration
 
-Two coordinated operations retain the existing bar uploads unchanged:
+Three coordinated operations retain the existing bar uploads unchanged:
 
 | Primop | Handles | Data | Successful result |
 | --- | --- | --- | --- |
 | `GfxUploadBuffer` | [CpuGpuRange destination, ByteBuffer source] | [destination_offset, source_offset, count] | unit |
 | `GfxUploadBufferRelocated` | [CpuGpuRange destination, ByteBuffer source, refs...] | [destination_offset, source_offset, count, relocations] | unit |
+| `GfxUploadBufferBatch` | [CpuGpuRange destination, ByteBuffer source] | [ranges] (`[[dst_offset, src_offset, count], ...]`) | unit |
 
 Both use `coord=true` and the existing graphics owner. Validate source range,
 destination range, owning sessions, device relations and recorded/in-flight

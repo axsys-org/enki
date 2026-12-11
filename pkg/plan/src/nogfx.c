@@ -129,6 +129,7 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
         t, "Nogfx native resources are unavailable during record/replay");
     return true;
   }
+  handles = pl_resolve(handles);
   pl_cell* p = handles == 0 ? NULL : pl_as(PL_TAG_APP, handles);
   if (handles != 0 && (!p || pl_app_head(p) != 0)) {
     *result = failure(t, "Nogfx handles must be a row");
@@ -221,6 +222,11 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
     reply = ng_call(name, native, n, bytes.data, bytes.n,
                     (uintptr_t)t->nogfx_session);
   free(bytes.data);
+  if (!reply) {
+    t->vsp = base;
+    *result = failure(t, "Nogfx allocation failed");
+    return true;
+  }
   if (ng_reply_pending(reply)) {
     ng_reply_free(reply);
     t->vsp = base;
@@ -266,8 +272,12 @@ bool pl_nogfx_name(pl_val name, char out[80]) {
   if (!pl_is_nat(name) || pl_nat_byte_len(name) >= 80)
     return false;
   size_t n = pl_nat_byte_len(name);
-  for (size_t i = 0; i < n; i++)
-    out[i] = (char)pl_nat_byte_at(name, i);
+  for (size_t i = 0; i < n; i++) {
+    uint8_t c = pl_nat_byte_at(name, i);
+    if (c == 0)
+      return false;
+    out[i] = (char)c;
+  }
   out[n] = 0;
 #define NG_OP(n, coord)                                                        \
   if (strcmp(out, n) == 0)                                                     \
@@ -310,9 +320,50 @@ void pl_nogfx_poll(void) {
 }
 void pl_nogfx_shutdown(pl_thread* t) {
 #ifdef PL_NOGFX
-  if (t->nogfx_session)
+  if (t->nogfx_session) {
     ng_shutdown((uintptr_t)t->nogfx_session);
+    t->nogfx_session = 0;
+  }
 #else
   (void)t;
+#endif
+}
+void pl_nogfx_set_render_thread(void) {
+#ifdef PL_NOGFX
+  ng_set_render_thread();
+#endif
+}
+void pl_nogfx_clear_render_thread(void) {
+#ifdef PL_NOGFX
+  ng_clear_render_thread();
+#endif
+}
+bool pl_nogfx_in_frame(void) {
+#ifdef PL_NOGFX
+  return ng_in_frame();
+#else
+  return false;
+#endif
+}
+void pl_nogfx_set_wake_callback(void (*fn)(void)) {
+#ifdef PL_NOGFX
+  ng_set_wake_callback(fn);
+#else
+  (void)fn;
+#endif
+}
+void pl_nogfx_os_main_prepare(void) {
+#ifdef PL_NOGFX
+  ng_os_main_prepare();
+#endif
+}
+void pl_nogfx_os_main_run(void) {
+#ifdef PL_NOGFX
+  ng_os_main_run();
+#endif
+}
+void pl_nogfx_os_main_stop(void) {
+#ifdef PL_NOGFX
+  ng_os_main_stop();
 #endif
 }

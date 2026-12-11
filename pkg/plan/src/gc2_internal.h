@@ -15,7 +15,7 @@ void pl_gc2_visit_code(const pl_code* code, pl_root_visit visit, void* ctx);
 void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
                        void (*visit_code)(const pl_code*, void*), void* ctx);
 void pl_store_gc_roots_delta(pl_store* s, ptrdiff_t codes_from,
-                             pl_root_visit visit,
+                             ptrdiff_t lawblk_retired_from, pl_root_visit visit,
                              void (*visit_code)(const pl_code*, void*),
                              void* ctx);
 void pl_store_gc_weak(pl_store* s);

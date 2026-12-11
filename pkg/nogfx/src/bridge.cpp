@@ -18,7 +18,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -27,8 +27,10 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -164,14 +166,16 @@ struct FontOptCache {
   V encoding_info;
   std::unordered_map<uint32_t, V> glyphs;
 };
+constexpr size_t kFontGlyphCacheMaxEntries = 8192;
 struct N;
 using P = std::shared_ptr<N>;
+std::atomic<uint32_t> g_in_frame_count{0};
 struct N {
   std::string kind;
   void* ptr = nullptr;
   std::function<void()> destroy;
   std::vector<P> deps;
-  std::vector<P> relocated;
+  std::vector<P> timestamps;
   std::weak_ptr<N> parent;
   uint64_t generation = 0, parent_generation = 0, offset = 0, size = 0,
            serial = 0, value = 0;
@@ -187,7 +191,17 @@ struct N {
   uintptr_t session = 0;
   std::mutex op_mu;
   std::unordered_map<uint64_t, FontOptCache> glyph_cache;
+  size_t glyph_cache_entries = 0;
+  std::unordered_map<uintptr_t, uint64_t> wait_deadlines;
   ~N() {
+    if (kind == "Commands" && ready) {
+      ready = false;
+      uint32_t prev = g_in_frame_count.load(std::memory_order_relaxed);
+      while (prev > 0 && !g_in_frame_count.compare_exchange_weak(
+                             prev, prev - 1, std::memory_order_acq_rel,
+                             std::memory_order_relaxed)) {
+      }
+    }
     if (destroy)
       destroy();
   }
@@ -214,21 +228,39 @@ thread_local uintptr_t calling_session = 0;
 thread_local std::string last_error;
 thread_local std::vector<P>* deferred_resources = nullptr;
 std::vector<uintptr_t> muted;
-void error_callback(const char* msg, bool fatal) {
-  last_error = msg ? msg : "native error";
-  std::lock_guard<std::recursive_mutex> g(mutex);
-  if (std::find(muted.begin(), muted.end(), calling_session) == muted.end()) {
-    if (diagnostics.size() == 4096)
-      diagnostics.pop_front();
-    diagnostics.emplace_back(calling_session,
-                             row({num(fatal), text(last_error.c_str())}));
+void clear_cmd_ready(const P& cmd) {
+  if (cmd && cmd->ready) {
+    cmd->ready = false;
+    uint32_t prev = g_in_frame_count.load(std::memory_order_relaxed);
+    while (prev > 0 && !g_in_frame_count.compare_exchange_weak(
+                           prev, prev - 1, std::memory_order_acq_rel,
+                           std::memory_order_relaxed)) {
+    }
   }
 }
-std::atomic<bool> g_render_thread_set{false};
-thread_local bool tl_is_render_thread = false;
+void error_callback(const char* msg, bool fatal) {
+  try {
+    last_error = msg ? msg : "native error";
+    if (last_error.size() > 16384)
+      last_error.resize(16384);
+    std::lock_guard<std::recursive_mutex> g(mutex);
+    if (std::find(muted.begin(), muted.end(), calling_session) == muted.end()) {
+      if (diagnostics.size() == 4096)
+        diagnostics.pop_front();
+      diagnostics.emplace_back(calling_session,
+                               row({num(fatal), text(last_error.c_str())}));
+    }
+  } catch (...) {
+  }
+}
+std::mutex g_render_thread_mu;
+bool g_render_thread_set = false;
+std::thread::id g_render_thread_id{};
 std::atomic<void (*)(void)> g_wake_cb{nullptr};
-std::atomic<bool> g_in_frame{false};
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
+std::mutex g_os_main_mu;
+std::condition_variable g_os_main_cv;
+size_t g_os_main_inflight = 0;
 std::atomic<bool> g_os_main_active{false};
 std::atomic<bool> g_os_main_stop{false};
 std::atomic<uint32_t> g_os_main_wake_event{0};
@@ -247,16 +279,34 @@ bool os_main_thread() {
 #endif
 }
 bool render_thread() {
-  if (g_render_thread_set.load(std::memory_order_acquire))
-    return tl_is_render_thread;
+  {
+    std::lock_guard<std::mutex> g(g_render_thread_mu);
+    if (g_render_thread_set)
+      return std::this_thread::get_id() == g_render_thread_id;
+  }
   return os_main_thread();
 }
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
 template <class Fn> void run_on_os_main(Fn&& fn) {
-  if (os_main_thread() || !g_os_main_active.load(std::memory_order_acquire)) {
+  if (os_main_thread()) {
     fn();
     return;
   }
+  {
+    std::lock_guard<std::mutex> g(g_os_main_mu);
+    if (!g_os_main_active.load(std::memory_order_acquire)) {
+      fn();
+      return;
+    }
+    ++g_os_main_inflight;
+  }
+  struct InflightGuard {
+    ~InflightGuard() {
+      std::lock_guard<std::mutex> g(g_os_main_mu);
+      if (--g_os_main_inflight == 0)
+        g_os_main_cv.notify_all();
+    }
+  } inflight_guard;
   struct Trampoline {
     Fn* fn;
     std::exception_ptr ex;
@@ -309,15 +359,46 @@ void depend(const P& p, const P& q) {
   if (p != q && std::find(p->deps.begin(), p->deps.end(), q) == p->deps.end())
     p->deps.push_back(q);
 }
-bool uses(const P& p, const P& q, unsigned depth = 0) {
+bool uses(const P& p, const P& q) {
+  if (!p || !q)
+    return false;
   if (p == q)
     return true;
-  if (depth > 64)
-    return false;
-  for (auto& d : p->deps)
-    if (uses(d, q, depth + 1))
-      return true;
+  std::unordered_set<const N*> seen;
+  std::vector<const N*> stack;
+  seen.insert(p.get());
+  stack.push_back(p.get());
+  while (!stack.empty()) {
+    const N* cur = stack.back();
+    stack.pop_back();
+    for (const auto& d : cur->deps) {
+      if (!d)
+        continue;
+      if (d == q)
+        return true;
+      if (seen.insert(d.get()).second)
+        stack.push_back(d.get());
+    }
+  }
   return false;
+}
+P find_font_context(const std::vector<P>& hs) {
+  std::unordered_set<const N*> seen;
+  std::vector<P> stack;
+  for (const auto& h : hs) {
+    if (h && seen.insert(h.get()).second)
+      stack.push_back(h);
+  }
+  while (!stack.empty()) {
+    P cur = std::move(stack.back());
+    stack.pop_back();
+    if (cur->kind == "FontContext")
+      return cur;
+    for (const auto& d : cur->deps)
+      if (d && seen.insert(d.get()).second)
+        stack.push_back(d);
+  }
+  return {};
 }
 void retire() {
   if (!flights.empty()) {
@@ -373,14 +454,22 @@ struct Ctx {
     require(!kind || p->kind == kind, "wrong resource type");
     require(p->session == session, "resource belongs to another session");
     if (!releasing && p->kind != "FontResult") {
-      std::function<void(const P&)> check = [&](const P& q) {
-        for (auto& d : q->deps) {
+      std::unordered_set<const N*> seen;
+      std::vector<const N*> stack;
+      seen.insert(p.get());
+      stack.push_back(p.get());
+      while (!stack.empty()) {
+        const N* cur = stack.back();
+        stack.pop_back();
+        for (const auto& d : cur->deps) {
+          if (!d)
+            continue;
           if (d->kind == "FontContext" || d->kind == "Device")
             require(!d->closed, "resource owner closed");
-          check(d);
+          if (seen.insert(d.get()).second)
+            stack.push_back(d.get());
         }
-      };
-      check(p);
+      }
     }
     return p;
   }
@@ -584,7 +673,16 @@ void font_result(Ctx& c, sf_result* owner, V value, const char* kind,
     c.result = std::move(value);
     return;
   }
-  auto p = make("FontResult", owner, [owner] { sf_release(owner); });
+  auto ctx = find_font_context({parent});
+  std::weak_ptr<N> wctx = ctx;
+  auto p = make("FontResult", owner, [owner, wctx] {
+    if (auto fc = wctx.lock()) {
+      std::lock_guard<std::mutex> g(fc->op_mu);
+      sf_release(owner);
+    } else {
+      sf_release(owner);
+    }
+  });
   guard.release();
   p->size = value_charge(value);
   p->result = std::move(value);
@@ -654,13 +752,21 @@ void close_resource(const P& p) {
         }
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
     {
+      std::vector<P> dropped;
       std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
       for (auto& entry : g_mac_hosts)
         entry.windows.erase(std::remove_if(entry.windows.begin(),
                                            entry.windows.end(),
                                            [&](const std::weak_ptr<N>& ww) {
                                              auto sp = ww.lock();
-                                             return !sp || sp == p;
+                                             if (!sp)
+                                               return true;
+                                             if (sp == p) {
+                                               dropped.push_back(std::move(sp));
+                                               return true;
+                                             }
+                                             dropped.push_back(std::move(sp));
+                                             return false;
                                            }),
                             entry.windows.end());
     }
@@ -670,6 +776,22 @@ void close_resource(const P& p) {
         if (d->kind == "Device" && uses(d, p))
           close_resource(d);
   }
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+  if (p->kind == "InputHost") {
+    std::vector<P> dropped;
+    std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
+    g_mac_hosts.erase(std::remove_if(g_mac_hosts.begin(), g_mac_hosts.end(),
+                                     [&](const MacHostEntry& e) {
+                                       auto sp = e.host.lock();
+                                       if (!sp)
+                                         return true;
+                                       bool match = (sp == p);
+                                       dropped.push_back(std::move(sp));
+                                       return match;
+                                     }),
+                      g_mac_hosts.end());
+  }
+#endif
   p->closed = true;
   weak_dirty = true;
   if (p->kind == "CommandPool") {
@@ -679,11 +801,14 @@ void close_resource(const P& p) {
         if (child->kind == "Commands" && child->parent.lock() == p)
           close_resource(child);
   }
-  if (p->kind == "Commands")
+  if (p->kind == "Commands") {
+    clear_cmd_ready(p);
+    ++p->generation;
     for (auto& weak : resources)
       if (auto child = weak.lock())
         if (child->kind == "FrameView" && child->parent.lock() == p)
           close_resource(child);
+  }
   for (auto& weak : wrappers)
     if (auto h = weak.lock())
       if (h->p == p) {
@@ -829,7 +954,7 @@ Flight prepare_submit(Ctx& c, const P& dev, const nogfx_submit_desc& d,
     depend(cmd, f.timeline);
     if (cmd->ready) {
       ++cmd->generation;
-      cmd->ready = false;
+      clear_cmd_ready(cmd);
     }
     cmd->state = 3;
   }
@@ -973,34 +1098,55 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       const sf_gid* gids = c.array<sf_gid>(at(d, 1));
       sf_font* font = (sf_font*)p->ptr;
       uint64_t opt_key = (uint64_t(input.kind) << 32) | uint64_t(input.palette);
-      auto& fc = p->glyph_cache[opt_key];
+      auto cache_it = p->glyph_cache.find(opt_key);
+      bool has_encoding =
+          cache_it != p->glyph_cache.end() && cache_it->second.has_encoding;
       std::vector<sf_gid> missing;
-      if (!fc.has_encoding || gcount > 0) {
+      if (!has_encoding || gcount > 0) {
         std::unordered_map<uint32_t, bool> seen_missing;
         for (size_t i = 0; i < gcount; ++i) {
           uint32_t gid = gids[i];
-          if (fc.glyphs.find(gid) == fc.glyphs.end() &&
+          if ((cache_it == p->glyph_cache.end() ||
+               cache_it->second.glyphs.find(gid) ==
+                   cache_it->second.glyphs.end()) &&
               seen_missing.emplace(gid, true).second)
             missing.push_back(gid);
         }
       }
-      if (!fc.has_encoding || !missing.empty()) {
+      if (!has_encoding || !missing.empty()) {
         sf_result* owner = nullptr;
         const sf_encoded_run* out = nullptr;
-        sfcheck(sf_encode_glyphs(font, &input,
-                                 missing.empty() ? nullptr : missing.data(),
-                                 missing.size(), &owner, &out));
+        sf_gid dummy_gid = 0;
+        const sf_gid* miss_ptr = missing.empty() ? &dummy_gid : missing.data();
+        sfcheck(sf_encode_glyphs(font, &input, miss_ptr, missing.size(), &owner,
+                                 &out));
         std::unique_ptr<sf_result, decltype(&sf_release)> guard(owner,
                                                                 sf_release);
+        if (p->glyph_cache_entries + out->count > kFontGlyphCacheMaxEntries) {
+          p->glyph_cache.clear();
+          p->glyph_cache_entries = 0;
+          p->size = 0;
+        }
+        auto& fc = p->glyph_cache[opt_key];
         if (!fc.has_encoding) {
           fc.encoding_info = val(out->encoding);
           fc.has_encoding = true;
+          size_t add = value_charge(fc.encoding_info);
+          p->size = add > UINT64_MAX - p->size ? UINT64_MAX : p->size + add;
         }
         for (size_t i = 0; i < out->count; ++i) {
           uint32_t gid = out->items[i].glyph;
-          fc.glyphs.emplace(gid, val(out->items[i]));
+          V encoded_item = val(out->items[i]);
+          size_t add = value_charge(encoded_item);
+          auto [ins_it, inserted] =
+              fc.glyphs.emplace(gid, std::move(encoded_item));
+          if (inserted) {
+            ++p->glyph_cache_entries;
+            p->size = add > UINT64_MAX - p->size ? UINT64_MAX : p->size + add;
+          }
         }
       }
+      auto& fc = p->glyph_cache.at(opt_key);
       std::vector<V> items;
       items.reserve(gcount);
       for (size_t i = 0; i < gcount; ++i) {
@@ -1025,16 +1171,17 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     auto ms = get<uint32_t>(c, at(d, 0));
     require(ms <= 60000, "input wait limit");
     auto now = SDL_GetTicksNS();
-    if (!h->offset)
-      h->offset = now + uint64_t(ms) * 1000000;
+    uint64_t& deadline = h->wait_deadlines[c.session];
+    if (!deadline)
+      deadline = now + uint64_t(ms) * 1000000;
     bool events = false;
     {
       std::lock_guard<std::mutex> hg(h->op_mu);
       events = si_poll((si_host*)h->ptr).count != 0;
     }
-    c.pending = !events && now < h->offset;
+    c.pending = !events && now < deadline;
     if (!c.pending)
-      h->offset = 0;
+      h->wait_deadlines.erase(c.session);
     return num(events);
   }
   if (op == "GfxResourceStats") {
@@ -1194,27 +1341,40 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
             "CPU range bounds");
     auto dest = heap->gpu.range.cpu + p->offset + off;
     std::vector<P> refs;
-    if (reloc)
+    struct Patch {
+      size_t offset;
+      void* address;
+    };
+    std::vector<Patch> patches;
+    if (reloc) {
       length(at(d, 2));
-    if (reloc)
       for (auto& r : at(d, 2).a) {
         record(r, 2, 0);
         size_t atbyte = get<size_t>(c, at(r, 0));
-        auto q = c.handle(size_t(uint(at(r, 1))), "GpuRange");
+        auto q = c.handle(get<size_t>(c, at(r, 1)), "GpuRange");
         same_device(p, q);
         require(atbyte % alignof(void*) == 0 && atbyte <= b.size() &&
-                    sizeof(void*) <= b.size() - atbyte,
+                    sizeof(void*) <= b.size() - atbyte &&
+                    (p->offset + off + atbyte) % alignof(void*) == 0,
                 "relocation bounds/alignment");
-        void* addr = gpurange(q).gpu;
-        memcpy(b.data() + atbyte, &addr, sizeof(addr));
+        patches.push_back({atbyte, gpurange(q).gpu});
         if (heap_of(q) != heap) {
           require(!uses(q, heap), "cyclic cross-heap relocation");
           refs.push_back(q);
         }
       }
+      std::sort(patches.begin(), patches.end(),
+                [](auto& a, auto& bb) { return a.offset < bb.offset; });
+      for (size_t i = 1; i < patches.size(); i++)
+        require(patches[i].offset - patches[i - 1].offset >= sizeof(void*),
+                "overlapping relocations");
+      for (auto& patch : patches)
+        memcpy(b.data() + patch.offset, &patch.address, sizeof(void*));
+    }
     if (read)
       c.result = bar(dest, size_t(n));
     else {
+      heap->deps.reserve(heap->deps.size() + refs.size());
       if (n)
         memcpy(dest, b.data(), size_t(n));
       for (auto& q : refs)
@@ -1253,7 +1413,8 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
 #endif
     run_on_os_main([&] {
 #ifdef __APPLE__
-      metal = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
+      const char* drv = SDL_GetCurrentVideoDriver();
+      metal = drv && strcmp(drv, "dummy") != 0;
       if (metal)
         flags |= SDL_WINDOW_METAL;
 #endif
@@ -1269,6 +1430,13 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
           throw Error(err);
         }
         layer = SDL_Metal_GetLayer(view);
+        if (!layer) {
+          SDL_Metal_DestroyView(view);
+          SDL_DestroyWindow(x);
+          view = nullptr;
+          x = nullptr;
+          throw Error("SDL_Metal_GetLayer returned null");
+        }
       }
 #endif
     });
@@ -1276,13 +1444,13 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
                   [x] { run_on_os_main([x] { SDL_DestroyWindow(x); }); });
 #ifdef __APPLE__
     if (metal) {
-      auto q = make("MetalLayer", layer);
       p->destroy = [view, x] {
         run_on_os_main([view, x] {
           SDL_Metal_DestroyView(view);
           SDL_DestroyWindow(x);
         });
       };
+      auto q = make("MetalLayer", layer);
       depend(p, q);
     }
 #endif
@@ -1304,24 +1472,18 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       x = si_sdl_create(native_flags);
       require(x, SDL_GetError());
     });
-    auto p = make("InputHost", x, [x] {
-#if defined(__APPLE__) && !TARGET_OS_IPHONE
-      {
-        std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
-        g_mac_hosts.erase(std::remove_if(g_mac_hosts.begin(), g_mac_hosts.end(),
-                                         [](const MacHostEntry& e) {
-                                           return e.host.expired();
-                                         }),
-                          g_mac_hosts.end());
-      }
-#endif
-      run_on_os_main([x] { si_sdl_destroy(x); });
-    });
+    auto p = make("InputHost", x,
+                  [x] { run_on_os_main([x] { si_sdl_destroy(x); }); });
     p->manual = flags == 0;
     hosts.push_back(p);
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
     if (split_managed) {
       std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
+      g_mac_hosts.erase(std::remove_if(g_mac_hosts.begin(), g_mac_hosts.end(),
+                                       [](const MacHostEntry& e) {
+                                         return e.host.expired();
+                                       }),
+                        g_mac_hosts.end());
       g_mac_hosts.push_back(MacHostEntry{p, {}});
     }
 #endif
@@ -1338,12 +1500,19 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     depend(h, w);
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
     if (g_os_main_active.load(std::memory_order_acquire) && !h->manual) {
+      std::vector<P> keep;
       std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
-      for (auto& entry : g_mac_hosts)
-        if (entry.host.lock() == h) {
+      for (auto& entry : g_mac_hosts) {
+        auto sp = entry.host.lock();
+        if (!sp)
+          continue;
+        bool match = (sp == h);
+        keep.push_back(std::move(sp));
+        if (match) {
           entry.windows.push_back(w);
           break;
         }
+      }
     }
 #endif
     c.result = num(s);
@@ -1352,10 +1521,51 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     auto h = c.handle(0, "InputHost");
     auto s = uint(at(d, 0));
     surface(h, s);
+    SDL_Window* win_ptr = nullptr;
     run_on_os_main([&] {
       std::lock_guard<std::mutex> hg(h->op_mu);
+      win_ptr = si_sdl_window((si_host*)h->ptr, s);
       si_sdl_detach((si_host*)h->ptr, s);
     });
+    if (win_ptr) {
+      P detached_win;
+      for (auto& dep : h->deps)
+        if (dep->kind == "Window" && dep->ptr == win_ptr) {
+          detached_win = dep;
+          break;
+        }
+      if (detached_win) {
+        h->deps.erase(std::remove(h->deps.begin(), h->deps.end(), detached_win),
+                      h->deps.end());
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+        {
+          std::vector<P> keep;
+          std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
+          for (auto& entry : g_mac_hosts) {
+            auto hsp = entry.host.lock();
+            if (!hsp)
+              continue;
+            bool match = (hsp == h);
+            keep.push_back(std::move(hsp));
+            if (match) {
+              entry.windows.erase(
+                  std::remove_if(entry.windows.begin(), entry.windows.end(),
+                                 [&](const std::weak_ptr<N>& ww) {
+                                   auto wsp = ww.lock();
+                                   if (!wsp)
+                                     return true;
+                                   bool wmatch = (wsp == detached_win);
+                                   keep.push_back(std::move(wsp));
+                                   return wmatch;
+                                 }),
+                  entry.windows.end());
+              break;
+            }
+          }
+        }
+#endif
+      }
+    }
   } else if (op == "InputSdlWindow") {
     c.args(d, 1, 1);
     auto h = c.handle(0, "InputHost");
@@ -1550,12 +1760,14 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
 static bool is_stateless_local_op(const char* name) {
   return !strcmp(name, "TextAnalyze") || !strcmp(name, "InputNow") ||
          !strcmp(name, "FontStrokePath") || !strcmp(name, "InputNoRange") ||
-         !strcmp(name, "FontBuildId") || !strcmp(name, "GfxGetBackend") ||
+         !strcmp(name, "GfxGetBackend") ||
          !strcmp(name, "GfxGetTextureFormatInfo") ||
          !strncmp(name, "GfxDefault", 10);
 }
 static bool is_unlocked_font_op(const char* name) {
-  return !strcmp(name, "FontShape") || !strcmp(name, "FontEncodeGlyphs") ||
+  return !strcmp(name, "FontBuildId") || !strcmp(name, "FontOpenFace") ||
+         !strcmp(name, "FontOpenFont") || !strcmp(name, "FontShape") ||
+         !strcmp(name, "FontEncodeGlyphs") ||
          !strcmp(name, "FontGetGlyphMetrics") ||
          !strcmp(name, "FontGlyphCarets") || !strcmp(name, "FontMapGlyphs") ||
          !strcmp(name, "FontOutline") || !strcmp(name, "FontEncodePath") ||
@@ -1565,28 +1777,29 @@ static bool is_unlocked_font_op(const char* name) {
          !strcmp(name, "FontFontMetrics") ||
          !strcmp(name, "FontResultExport") || !strcmp(name, "FontResultSlice");
 }
-static P find_font_context(const std::vector<P>& hs) {
-  std::function<P(const P&, unsigned)> walk = [&](const P& q,
-                                                  unsigned depth) -> P {
-    if (!q || depth > 8)
-      return {};
-    if (q->kind == "FontContext")
-      return q;
-    for (auto& d : q->deps)
-      if (auto found = walk(d, depth + 1))
-        return found;
-    return {};
-  };
-  for (auto& h : hs)
-    if (auto found = walk(h, 0))
-      return found;
-  return {};
+static void encode_error_reply(ng_reply* reply, const char* domain,
+                               unsigned code, const char* msg) noexcept {
+  try {
+    reply->status = 1;
+    reply->bytes.clear();
+    std::string safe = msg ? msg : "native error";
+    if (safe.size() > 4096)
+      safe.resize(4096);
+    encode(
+        row({cord(domain ? domain : "bridge"), num(code), text(safe.c_str())}),
+        reply->bytes);
+  } catch (...) {
+    reply->status = 1;
+    reply->bytes.clear();
+  }
 }
 static ng_reply* call_impl(const char* name, ng_handle* const* handles,
                            size_t count, const uint8_t* data, size_t size,
                            uintptr_t session, bool buffer_upload,
                            const uint8_t* buffer_bytes, size_t buffer_size) {
-  auto reply = new ng_reply;
+  ng_reply* reply = new (std::nothrow) ng_reply;
+  if (!reply)
+    return nullptr;
   calling_session = session;
   last_error.clear();
 
@@ -1606,78 +1819,85 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
       if (!c.pending)
         encode(result, reply->bytes);
     } catch (const Error& e) {
-      reply->status = 1;
-      reply->bytes.clear();
-      encode(row({cord(e.domain), num(e.code), text(e.what())}), reply->bytes);
+      encode_error_reply(reply, e.domain.c_str(), e.code, e.what());
     } catch (const std::exception& e) {
-      reply->status = 1;
-      reply->bytes.clear();
-      encode(row({cord("bridge"), num(2), text(e.what())}), reply->bytes);
+      encode_error_reply(reply, "bridge", 2, e.what());
+    } catch (...) {
+      encode_error_reply(reply, "bridge", 2, "unknown exception");
     }
     return reply;
   }
 
-  /* Fast Path 2: Compute Font ops (FontShape, FontEncodeGlyphs, etc.) only
-   * briefly lock the global mutex to resolve handles, then drop it and run
-   * HarfBuzz/FreeType/glyph-encoding under the owning FontContext's op_mu.
-   * Never holds global mutex and op_mu simultaneously (zero deadlock risk). */
-  if (!buffer_upload && is_unlocked_font_op(name)) {
-    std::vector<P> local_made;
-    try {
-      require(count <= 256 && size <= limit, "request limit");
-      Ctx c;
-      c.session = session;
-      P font_ctx;
-      {
-        std::lock_guard<std::recursive_mutex> g(mutex);
-        for (size_t i = 0; i < count; i++) {
-          require(handles[i] && handles[i]->h && handles[i]->h->p,
-                  "closed resource");
-          c.h.push_back(handles[i]->h->p);
+  /* Fast Path 2: Font ops (FontOpen*, FontBuildId, FontShape, FontEncodeGlyphs,
+   * etc.) briefly lock global mutex to resolve handles and find their owning
+   * FontContext, then drop global mutex and serialize under font_ctx->op_mu.
+   * Never holds global mutex and font_ctx->op_mu simultaneously (lock order is
+   * strictly mutex -> op_mu only during retire/garbage cleanup). If no valid
+   * FontContext handle is present (e.g. invalid handle type), fall through to
+   * the slow path so validation runs under global mutex. */
+  if (!buffer_upload && count > 0 && count <= 256 &&
+      is_unlocked_font_op(name)) {
+    P font_ctx;
+    std::vector<P> resolved_h;
+    bool handles_ok = true;
+    {
+      std::lock_guard<std::recursive_mutex> g(mutex);
+      resolved_h.reserve(count);
+      for (size_t i = 0; i < count; i++) {
+        if (!handles[i] || !handles[i]->h || !handles[i]->h->p) {
+          handles_ok = false;
+          break;
         }
-        font_ctx = find_font_context(c.h);
+        resolved_h.push_back(handles[i]->h->p);
       }
-      const uint8_t* p = data;
-      size_t items = 0;
-      V d = parse(p, data + size, 0, items);
-      require(p == data + size, "trailing input");
-      V result;
-      {
-        std::unique_lock<std::mutex> flock;
-        if (font_ctx)
-          flock = std::unique_lock<std::mutex>(font_ctx->op_mu);
-        deferred_resources = &local_made;
-        struct ResetDeferred {
-          ~ResetDeferred() {
-            deferred_resources = nullptr;
-          }
-        } reset_deferred;
-        result = dispatch(c, name, d);
-      }
-      reply->pending = c.pending;
-      if (!c.pending) {
-        encode(result, reply->bytes);
-        if (!local_made.empty() || !c.out.empty()) {
-          std::lock_guard<std::recursive_mutex> g(mutex);
-          for (auto& made : local_made)
-            resources.push_back(made);
-          for (auto& out : c.out) {
-            auto h = std::make_shared<H>(H{out});
-            wrappers.push_back(h);
-            reply->handles.push_back(new ng_handle{h});
-          }
-        }
-      }
-    } catch (const Error& e) {
-      reply->status = 1;
-      reply->bytes.clear();
-      encode(row({cord(e.domain), num(e.code), text(e.what())}), reply->bytes);
-    } catch (const std::exception& e) {
-      reply->status = 1;
-      reply->bytes.clear();
-      encode(row({cord("bridge"), num(2), text(e.what())}), reply->bytes);
+      if (handles_ok)
+        font_ctx = find_font_context(resolved_h);
     }
-    return reply;
+    if (handles_ok && font_ctx) {
+      std::vector<P> local_made;
+      try {
+        require(size <= limit, "request limit");
+        Ctx c;
+        c.session = session;
+        c.h = std::move(resolved_h);
+        const uint8_t* p = data;
+        size_t items = 0;
+        V d = parse(p, data + size, 0, items);
+        require(p == data + size, "trailing input");
+        V result;
+        {
+          std::unique_lock<std::mutex> flock(font_ctx->op_mu);
+          deferred_resources = &local_made;
+          struct ResetDeferred {
+            ~ResetDeferred() {
+              deferred_resources = nullptr;
+            }
+          } reset_deferred;
+          result = dispatch(c, name, d);
+        }
+        reply->pending = c.pending;
+        if (!c.pending) {
+          encode(result, reply->bytes);
+          if (!local_made.empty() || !c.out.empty()) {
+            std::lock_guard<std::recursive_mutex> g(mutex);
+            for (auto& made : local_made)
+              resources.push_back(made);
+            for (auto& out : c.out) {
+              auto h = std::make_shared<H>(H{out});
+              wrappers.push_back(h);
+              reply->handles.push_back(new ng_handle{h});
+            }
+          }
+        }
+      } catch (const Error& e) {
+        encode_error_reply(reply, e.domain.c_str(), e.code, e.what());
+      } catch (const std::exception& e) {
+        encode_error_reply(reply, "bridge", 2, e.what());
+      } catch (...) {
+        encode_error_reply(reply, "bridge", 2, "unknown exception");
+      }
+      return reply;
+    }
   }
 
   std::unique_lock lock(mutex);
@@ -1724,12 +1944,6 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
     nogfx_set_error_callback(error_callback);
     V result = dispatch(c, name, d);
     nogfx_set_error_callback(nullptr);
-    if (name[0] == 'G') {
-      if (!strcmp(name, "GfxAcquire") && !c.pending)
-        g_in_frame.store(true, std::memory_order_release);
-      else if (!strcmp(name, "GfxSubmitAndPresent"))
-        g_in_frame.store(false, std::memory_order_release);
-    }
     for (size_t i = 0; i < count; i++)
       if (handles[i] && handles[i]->h->p && handles[i]->h->p->closed) {
         garbage.push_back(handles[i]->h->p);
@@ -1745,13 +1959,11 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
       }
     }
   } catch (const Error& e) {
-    reply->status = 1;
-    reply->bytes.clear();
-    encode(row({cord(e.domain), num(e.code), text(e.what())}), reply->bytes);
+    encode_error_reply(reply, e.domain.c_str(), e.code, e.what());
   } catch (const std::exception& e) {
-    reply->status = 1;
-    reply->bytes.clear();
-    encode(row({cord("bridge"), num(2), text(e.what())}), reply->bytes);
+    encode_error_reply(reply, "bridge", 2, e.what());
+  } catch (...) {
+    encode_error_reply(reply, "bridge", 2, "unknown exception");
   }
   nogfx_set_error_callback(nullptr);
   return reply;
@@ -1812,13 +2024,20 @@ extern "C" void ng_poll(void) {
   retire();
   if (!closing_sessions.empty()) {
     for (auto session : closing_sessions) {
+      for (auto& f : flights)
+        if (f.device->session == session)
+          nogfx_wait_idle((nogfx_device*)f.device->ptr);
+      retire();
+      std::vector<P> to_close;
       for (auto& weak : wrappers)
         if (auto h = weak.lock())
-          if (h->p && h->p->session == session) {
-            h->p->closed = true;
-            garbage.push_back(h->p);
-            h->p.reset();
-          }
+          if (h->p && h->p->session == session)
+            to_close.push_back(h->p);
+      for (auto& p : to_close)
+        close_resource(p);
+      for (auto& weak : hosts)
+        if (auto h = weak.lock())
+          h->wait_deadlines.erase(session);
       muted.erase(std::remove(muted.begin(), muted.end(), session),
                   muted.end());
       diagnostics.erase(
@@ -1846,29 +2065,26 @@ extern "C" void ng_poll(void) {
   input_pump();
 }
 extern "C" void ng_shutdown(uintptr_t session) {
-  g_in_frame.store(false, std::memory_order_release);
   std::lock_guard lock(mutex);
   closing_sessions.push_back(session);
-  if (render_thread()) {
-    for (auto& f : flights)
-      if (f.device->session == session)
-        nogfx_wait_idle((nogfx_device*)f.device->ptr);
+  if (render_thread())
     ng_poll();
-  }
 }
 extern "C" void ng_set_render_thread(void) {
-  tl_is_render_thread = true;
-  g_render_thread_set.store(true, std::memory_order_release);
+  std::lock_guard<std::mutex> g(g_render_thread_mu);
+  g_render_thread_id = std::this_thread::get_id();
+  g_render_thread_set = true;
 }
 extern "C" void ng_clear_render_thread(void) {
-  tl_is_render_thread = false;
-  g_render_thread_set.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> g(g_render_thread_mu);
+  g_render_thread_set = false;
+  g_render_thread_id = {};
 }
 extern "C" bool ng_is_render_thread(void) {
   return render_thread();
 }
 extern "C" bool ng_in_frame(void) {
-  return g_in_frame.load(std::memory_order_acquire);
+  return g_in_frame_count.load(std::memory_order_acquire) > 0;
 }
 extern "C" void ng_set_wake_callback(void (*fn)(void)) {
   g_wake_cb.store(fn, std::memory_order_release);
@@ -1885,18 +2101,25 @@ static bool SDLCALL os_main_event_filter(void*, SDL_Event* ev) {
    * native scroll user events synchronously on the OS main thread at 0ms
    * latency and wake the render thread immediately. */
   if (ev->type >= SDL_EVENT_USER && ev->type != wake_ev) {
-    bool woke = false;
+    std::vector<P> live_hosts;
     {
       std::lock_guard<std::mutex> g(g_mac_hosts_mu);
+      live_hosts.reserve(g_mac_hosts.size());
       for (auto& entry : g_mac_hosts) {
         auto h = entry.host.lock();
-        if (!h || h->closed.load(std::memory_order_acquire))
-          continue;
-        std::lock_guard<std::mutex> hg(h->op_mu);
-        if (si_sdl_feed((si_host*)h->ptr, ev))
-          woke = true;
+        if (h && !h->closed.load(std::memory_order_acquire))
+          live_hosts.push_back(std::move(h));
       }
     }
+    bool woke = false;
+    for (auto& h : live_hosts) {
+      if (h->closed.load(std::memory_order_acquire))
+        continue;
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      if (si_sdl_feed((si_host*)h->ptr, ev))
+        woke = true;
+    }
+    live_hosts.clear();
     if (woke) {
       auto cb = g_wake_cb.load(std::memory_order_acquire);
       if (cb)
@@ -1918,7 +2141,10 @@ extern "C" void ng_os_main_prepare(void) {
     g_os_main_wake_event.store(ev_type, std::memory_order_release);
   }
   g_os_main_stop.store(false, std::memory_order_release);
-  g_os_main_active.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> g(g_os_main_mu);
+    g_os_main_active.store(true, std::memory_order_release);
+  }
   SDL_SetEventFilter(os_main_event_filter, nullptr);
 #endif
 }
@@ -1936,15 +2162,28 @@ extern "C" void ng_os_main_run(void) {
       if (wake_ev != 0 && ev.type == wake_ev)
         continue;
       if (ev.type == SDL_EVENT_QUIT) {
-        std::lock_guard<std::mutex> g(g_mac_hosts_mu);
-        for (auto& entry : g_mac_hosts) {
-          auto h = entry.host.lock();
-          if (!h || h->closed.load(std::memory_order_acquire))
+        std::vector<std::pair<P, std::vector<P>>> snap;
+        {
+          std::lock_guard<std::mutex> g(g_mac_hosts_mu);
+          for (auto& entry : g_mac_hosts) {
+            auto h = entry.host.lock();
+            if (!h || h->closed.load(std::memory_order_acquire))
+              continue;
+            std::vector<P> wins;
+            for (auto& ww : entry.windows) {
+              auto w = ww.lock();
+              if (w && !w->closed.load(std::memory_order_acquire))
+                wins.push_back(std::move(w));
+            }
+            snap.emplace_back(std::move(h), std::move(wins));
+          }
+        }
+        for (auto& [h, wins] : snap) {
+          if (h->closed.load(std::memory_order_acquire))
             continue;
           std::lock_guard<std::mutex> hg(h->op_mu);
-          for (auto& ww : entry.windows) {
-            auto w = ww.lock();
-            if (!w || w->closed.load(std::memory_order_acquire))
+          for (auto& w : wins) {
+            if (w->closed.load(std::memory_order_acquire))
               continue;
             SDL_Event close_ev{};
             close_ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
@@ -1955,10 +2194,18 @@ extern "C" void ng_os_main_run(void) {
           }
         }
       } else {
-        std::lock_guard<std::mutex> g(g_mac_hosts_mu);
-        for (auto& entry : g_mac_hosts) {
-          auto h = entry.host.lock();
-          if (!h || h->closed.load(std::memory_order_acquire))
+        std::vector<P> live_hosts;
+        {
+          std::lock_guard<std::mutex> g(g_mac_hosts_mu);
+          live_hosts.reserve(g_mac_hosts.size());
+          for (auto& entry : g_mac_hosts) {
+            auto h = entry.host.lock();
+            if (h && !h->closed.load(std::memory_order_acquire))
+              live_hosts.push_back(std::move(h));
+          }
+        }
+        for (auto& h : live_hosts) {
+          if (h->closed.load(std::memory_order_acquire))
             continue;
           std::lock_guard<std::mutex> hg(h->op_mu);
           if (si_sdl_feed((si_host*)h->ptr, &ev))
@@ -1974,7 +2221,19 @@ extern "C" void ng_os_main_run(void) {
     }
   }
   SDL_SetEventFilter(nullptr, nullptr);
-  g_os_main_active.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> g(g_os_main_mu);
+    g_os_main_active.store(false, std::memory_order_release);
+  }
+  /* Drain any SDL_RunOnMainThread requests that entered before active cleared.
+   */
+  for (;;) {
+    SDL_PumpEvents();
+    std::unique_lock<std::mutex> g(g_os_main_mu);
+    if (g_os_main_inflight == 0)
+      break;
+    g_os_main_cv.wait_for(g, std::chrono::milliseconds(1));
+  }
 #endif
 }
 extern "C" void ng_os_main_stop(void) {
