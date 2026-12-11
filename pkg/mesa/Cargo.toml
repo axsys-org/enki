@@ -9,16 +9,16 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 # libmesa at one commit. Change the commit of each line together.
-mesa-wire = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-crypto = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-core = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-transport = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-pki = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-jael = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-keys = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-noun = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-identity = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
-mesa-urbit = { git = "https://github.com/gwbtc/libmesa", rev = "8ae492ab504e5aacc92da5e2e352179dbd040b4b" }
+mesa-wire = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-crypto = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-core = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-transport = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-pki = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-jael = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-keys = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-noun = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-identity = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
+mesa-urbit = { git = "https://github.com/gwbtc/libmesa", rev = "4b1db53f52c5c0498be9b2e0ad3dd7f94c619277" }
 zeroize = "1.9"
 libc = "0.2"
 

@@ -72,7 +72,7 @@
               "transport"
               "urbit"
               "wire"
-            ]) (_: "sha256-V/VO1NBGbhX/VDQdA6EqrtD8ptYTEpZd5cSqohwFOn0=");
+            ]) (_: "sha256-+KFKUM/6++JeNpGzjAgOKicP6qyLP0KOKnp6Yh2cT2s=");
           };
           __darwinAllowLocalNetworking = true;
           installPhase = ''
