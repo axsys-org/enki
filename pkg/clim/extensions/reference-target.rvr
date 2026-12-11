@@ -1,3 +1,0 @@
-[["use-reference-target" "Translator" [reference-type] [definition-type] 0
-  ["Select" (lambda (ref domain) (Eq 3 (Sz (_0 ref))))
-   (lambda (ref domain) (reference-target ref)) "Use reference target"]]]

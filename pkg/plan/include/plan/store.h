@@ -184,6 +184,11 @@ void pl_store_gc_wait(pl_store* s); /* wait for concurrent sweep */
 /* Allocation budget between cycles; 0 disables automatic requests. Explicit
  * requests still work. Default: 64 MiB, or the last live size if larger. */
 void pl_store_gc_set_threshold(pl_store* s, size_t bytes);
+/* Freeze all currently allocated store spans as immortal terminals (intended
+ * right after loading a closed immutable bundle/image at startup). Frozen
+ * spans are never traced or swept, remain permanently live, and their bytes
+ * are excluded from subsequent collection budgets until store teardown. */
+void pl_store_gc_freeze_loaded(pl_store* s);
 typedef struct pl_gc2_stats {
   size_t capacity_bytes, allocated_bytes, live_bytes, span_bytes;
   size_t external_bytes; /* includes pending native finalizers */

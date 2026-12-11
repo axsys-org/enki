@@ -112,7 +112,10 @@ static void pl_restore_thke(pl_val thke) {
   ax_assume((pl_hdr_flags(p[0]) & PL_F_HOLE) != 0,
             "unwound THKE is not blackholed");
   uint32_t flags = pl_hdr_flags(p[0]) & ~PL_F_HOLE;
-  p[0] = pl_hdr_make(PL_K_THKE, flags, pl_hdr_meta(p[0]), pl_hdr_cells(p[0]));
+  __atomic_store_n(
+      &p[0],
+      pl_hdr_make(PL_K_THKE, flags, pl_hdr_meta(p[0]), pl_hdr_cells(p[0])),
+      __ATOMIC_RELEASE);
 }
 
 /* Roll back the in-place blackholes owned by frames that an exception or
@@ -131,9 +134,18 @@ static void pl_unwind_frames(pl_thread* t, size_t base) {
       pl_cell* p = pl_ptr(fr->a);
       ax_assume(pl_hdr_kind(p[0]) == PL_K_BH,
                 "unwound legacy thunk is not blackholed");
-      p[0] = pl_hdr_make(PL_K_THUNK, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
-                         pl_hdr_cells(p[0]));
-      p[2] = fr->b;
+      if (ax_unlikely(pl_heap_is_old(t->heap, p))) {
+        pl_old_barrier_edge(t->heap, p, 0, fr->b);
+        __atomic_store_n(&p[2], fr->b, __ATOMIC_RELEASE);
+        __atomic_store_n(&p[0],
+                         pl_hdr_make(PL_K_THUNK, pl_hdr_flags(p[0]),
+                                     pl_hdr_meta(p[0]), pl_hdr_cells(p[0])),
+                         __ATOMIC_RELEASE);
+      } else {
+        p[0] = pl_hdr_make(PL_K_THUNK, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
+                           pl_hdr_cells(p[0]));
+        p[2] = fr->b;
+      }
       continue;
     }
     if (fr->kind != PL_F_UPD)
@@ -799,19 +811,19 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
 #endif
   };
   static void* const ret_tbl[PL_F_KIND_COUNT] = {
-      [PL_F_UPDATE] = &&ret_update, [PL_F_APPLY] = &&ret_apply,
-      [PL_F_SEQ] = &&ret_seq,       [PL_F_KAL] = &&ret_kal,
-      [PL_F_KAPP] = &&ret_kapp,     [PL_F_OPENT] = &&ret_opent,
-      [PL_F_OPARG] = &&ret_oparg,   [PL_F_OPDEEP] = &&ret_opdeep,
-      [PL_F_NF] = &&ret_nf,         [PL_F_NFOBJ] = &&ret_nfobj,
-      [PL_F_EXEC] = &&ret_exec,     [PL_F_EXECV] = &&ret_exec,
-      [PL_F_UPD] = &&ret_upd,       [PL_F_TRY] = &&ret_try,
-      [PL_F_TRY_TIMED] = &&ret_try,
-      [PL_F_JUDGE] = &&ret_judge,   [PL_F_NIL] = &&ret_nil,
-      [PL_F_PROF] = &&ret_prof,     [PL_F_APPLYN] = &&ret_applyn,
-      [PL_F_MEMO] = &&ret_memo,     [PL_F_HOST] = &&ret_host,
-      [PL_F_STRICT] = &&ret_strict, [PL_F_OPHOST] = &&ret_ophost,
-      [PL_F_CAPS] = &&ret_caps,     [PL_F_CAPITEM] = &&ret_capitem,
+      [PL_F_UPDATE] = &&ret_update,   [PL_F_APPLY] = &&ret_apply,
+      [PL_F_SEQ] = &&ret_seq,         [PL_F_KAL] = &&ret_kal,
+      [PL_F_KAPP] = &&ret_kapp,       [PL_F_OPENT] = &&ret_opent,
+      [PL_F_OPARG] = &&ret_oparg,     [PL_F_OPDEEP] = &&ret_opdeep,
+      [PL_F_NF] = &&ret_nf,           [PL_F_NFOBJ] = &&ret_nfobj,
+      [PL_F_EXEC] = &&ret_exec,       [PL_F_EXECV] = &&ret_exec,
+      [PL_F_UPD] = &&ret_upd,         [PL_F_TRY] = &&ret_try,
+      [PL_F_TRY_TIMED] = &&ret_try,   [PL_F_JUDGE] = &&ret_judge,
+      [PL_F_NIL] = &&ret_nil,         [PL_F_PROF] = &&ret_prof,
+      [PL_F_APPLYN] = &&ret_applyn,   [PL_F_MEMO] = &&ret_memo,
+      [PL_F_HOST] = &&ret_host,       [PL_F_STRICT] = &&ret_strict,
+      [PL_F_OPHOST] = &&ret_ophost,   [PL_F_CAPS] = &&ret_caps,
+      [PL_F_CAPITEM] = &&ret_capitem,
   };
 
   if (entry == PL_RES_RETURN)
@@ -857,9 +869,18 @@ defer_thunk: {
   env = pl_thunk_env(p);
   expr = pl_thunk_expr(p);
   /* blackhole; the F_UPDATE frame writes the result back */
-  p[0] = pl_hdr_make(PL_K_BH, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
-                     pl_hdr_cells(p[0]));
-  p[2] = 0;
+  if (ax_unlikely(pl_heap_is_old(t->heap, p))) {
+    pl_old_barrier_edge(t->heap, p, expr, 0);
+    __atomic_store_n(&p[0],
+                     pl_hdr_make(PL_K_BH, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
+                                 pl_hdr_cells(p[0])),
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&p[2], (pl_cell)0, __ATOMIC_RELEASE);
+  } else {
+    p[0] = pl_hdr_make(PL_K_BH, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
+                       pl_hdr_cells(p[0]));
+    p[2] = 0;
+  }
   fr = pl_fpush(t);
   fr->kind = PL_F_UPDATE;
   fr->a = v;
@@ -874,7 +895,7 @@ defer_thke: {
                          frame; re-entry re-evaluates */
   if ((pl_hdr_flags(p[0]) & PL_F_HOLE) != 0)
     pl_raise_msg(t, "<<loop>>");
-  p[0] = pl_hdr_set_flag(p[0], PL_F_HOLE);
+  __atomic_store_n(&p[0], pl_hdr_set_flag(p[0], PL_F_HOLE), __ATOMIC_RELEASE);
   pl_push_thke_update(t, base, v);
   goto eval_thke_v;
 }
@@ -2050,8 +2071,15 @@ ret_caps: {
   goto eval;
 }
 
-ret_capitem:
-  pl_app_args(pl_ptr(fr->a))[fr->k++] = v;
+ret_capitem: {
+  pl_cell* cap_p = pl_ptr(fr->a);
+  uint32_t cap_idx = 2 + fr->k++;
+  if (ax_unlikely(pl_heap_is_old(t->heap, cap_p))) {
+    pl_old_barrier_edge(t->heap, cap_p, (pl_val)cap_p[cap_idx], v);
+    __atomic_store_n(&cap_p[cap_idx], v, __ATOMIC_RELEASE);
+  } else {
+    cap_p[cap_idx] = v;
+  }
   if (fr->k < pl_app_n(pl_ptr(fr->a))) {
     v = pl_app_args(pl_ptr(fr->a))[fr->k];
     goto eval;
@@ -2059,6 +2087,7 @@ ret_capitem:
   v = fr->a;
   t->fsp--;
   goto ret;
+}
 
 ret_opdeep: {
   t->vstack[fr->argbase + fr->k] = v; /* deeply normalized arg k */
@@ -2080,7 +2109,7 @@ ret_nf: {
 }
 
 ret_nfobj: {
-  pl_nf_writeback(fr->a, fr->k, v);
+  pl_nf_writeback(t, fr->a, fr->k, v);
   fr->k++;
   if (fr->k < pl_nf_nfields(fr->a)) {
     pl_push_nf(t);
@@ -2088,8 +2117,11 @@ ret_nfobj: {
     goto eval;
   }
   pl_cell* p = pl_ptr(fr->a);
-  p[0] = pl_hdr_make(pl_hdr_kind(p[0]), pl_hdr_flags(p[0]) | PL_F_NORMAL,
-                     pl_hdr_meta(p[0]), pl_hdr_cells(p[0]));
+  __atomic_store_n(&p[0],
+                   pl_hdr_make(pl_hdr_kind(p[0]),
+                               pl_hdr_flags(p[0]) | PL_F_NORMAL,
+                               pl_hdr_meta(p[0]), pl_hdr_cells(p[0])),
+                   __ATOMIC_RELEASE);
   v = fr->a;
   t->fsp--;
   goto ret;

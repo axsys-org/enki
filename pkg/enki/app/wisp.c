@@ -7,9 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/stat.h>
+
+#if defined(PL_NOGFX) && defined(__APPLE__)
+extern void ng_set_render_thread(void);
+extern void ng_clear_render_thread(void);
+extern void ng_os_main_prepare(void);
+extern void ng_os_main_run(void);
+extern void ng_os_main_stop(void);
+#endif
 
 #include "axsys/allocator.h"
 #include "axsys/assume.h"
@@ -756,136 +765,9 @@ static int boot_bundle_run(int argc, char** argv, const en_bundle* bundle) {
   return status;
 }
 
-int main(int argc, char** argv) {
-  en_bundle bundle;
-  char bundle_err[256];
-  int found = en_bundle_locate(&bundle, bundle_err, sizeof(bundle_err));
-  if (found < 0) {
-    fprintf(stderr, "enki: %s\n", bundle_err);
-    return 126;
-  }
-  const char* mode = getenv("ENKI_BUNDLE_MODE");
-  bool rebundle = found > 0 && mode != NULL && strcmp(mode, "1") == 0;
-  if (found > 0 || (argc > 1 && strcmp(argv[1], "bundle") == 0)) {
-    /* Neither the bundle writer nor a bundled program opens a global cache. */
-    if (setenv("PL_CODECACHE", "0", 1) != 0) {
-      fprintf(stderr, "enki: cannot disable persistent cache\n");
-      en_bundle_close(&bundle);
-      return 126;
-    }
-    int status;
-    if (found > 0 && !rebundle) {
-      struct sigaction action = {.sa_handler = SIG_DFL};
-      sigemptyset(&action.sa_mask);
-      if (sigaction(SIGPIPE, &action, NULL) != 0) {
-        fprintf(stderr, "enki: cannot restore SIGPIPE\n");
-        en_bundle_close(&bundle);
-        return 126;
-      }
-      pl_rplan_unix_tool();
-      status = boot_bundle_run(argc, argv, &bundle);
-    } else if (argc > 1 && strcmp(argv[1], "bundle") == 0) {
-      status = boot_bundle_command(argc, argv, &bundle);
-    } else {
-      fprintf(stderr, "enki: ENKI_BUNDLE_MODE=1 requires the bundle command\n");
-      status = 2;
-    }
-    en_bundle_close(&bundle);
-    return status;
-  }
-
-  boot_default_codecache();
-  if (!boot_configure_tracy_quantum()) {
-    fprintf(stderr, "wisp: cannot configure Tracy quantum: %s\n",
-            strerror(errno));
-    return 1;
-  }
-  const char* file_root_c = boot_env_file_root();
-  const char* profile_json_c = NULL;
-  double tracy_wait_s = 0.0;
-  bool text_hash_f = false;
-  volatile int argi = 1;
-  while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
-    if (strcmp(argv[argi], "--") == 0) {
-      argi++;
-      break;
-    }
-    if (strcmp(argv[argi], "--text-hash") == 0) {
-      text_hash_f = true;
-      argi++;
-      continue;
-    }
-    if (strcmp(argv[argi], "--file-root") == 0) {
-      if (argi + 1 >= argc) {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      file_root_c = argv[argi + 1];
-      argi += 2;
-      continue;
-    }
-    const char prefix_c[] = "--file-root=";
-    size_t prefix_s = sizeof(prefix_c) - 1;
-    if (strncmp(argv[argi], prefix_c, prefix_s) == 0) {
-      file_root_c = argv[argi] + prefix_s;
-      argi++;
-      continue;
-    }
-    if (strcmp(argv[argi], "--profile-json") == 0) {
-      if (argi + 1 >= argc || argv[argi + 1][0] == '\0') {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      profile_json_c = argv[argi + 1];
-      argi += 2;
-      continue;
-    }
-    const char json_prefix_c[] = "--profile-json=";
-    size_t json_prefix_s = sizeof(json_prefix_c) - 1;
-    if (strncmp(argv[argi], json_prefix_c, json_prefix_s) == 0) {
-      profile_json_c = argv[argi] + json_prefix_s;
-      if (profile_json_c[0] == '\0') {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      argi++;
-      continue;
-    }
-    if (strcmp(argv[argi], "--wait-for-tracy") == 0) {
-      tracy_wait_s = 10.0;
-      if (argi + 1 < argc && strncmp(argv[argi + 1], "--", 2) != 0) {
-        double parsed_s;
-        if (boot_parse_double(argv[argi + 1], &parsed_s)) {
-          tracy_wait_s = parsed_s;
-          argi++;
-        }
-      }
-      argi++;
-      continue;
-    }
-    const char tracy_prefix_c[] = "--wait-for-tracy=";
-    size_t tracy_prefix_s = sizeof(tracy_prefix_c) - 1;
-    if (strncmp(argv[argi], tracy_prefix_c, tracy_prefix_s) == 0) {
-      if (!boot_parse_double(argv[argi] + tracy_prefix_s, &tracy_wait_s)) {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      argi++;
-      continue;
-    }
-    boot_usage(argv[0]);
-    return 2;
-  }
-
-  if (argc - argi < 2) {
-    boot_usage(argv[0]);
-    return 2;
-  }
-  if (file_root_c[0] == '\0') {
-    boot_usage(argv[0]);
-    return 2;
-  }
-
+static int wisp_run_body(int argc, char** argv, int argi,
+                         const char* file_root_c, const char* profile_json_c,
+                         double tracy_wait_s, bool text_hash_f) {
   if (profile_json_c != NULL && !ax_profile_json_start(profile_json_c)) {
     fprintf(stderr, "wisp: cannot open profile JSON `%s`: %s\n", profile_json_c,
             strerror(errno));
@@ -990,4 +872,198 @@ int main(int argc, char** argv) {
     exit_code = 1;
   }
   return exit_code;
+}
+
+#if defined(PL_NOGFX) && defined(__APPLE__)
+typedef struct wisp_gui_args {
+  int argc;
+  char** argv;
+  int argi;
+  const char* file_root_c;
+  const char* profile_json_c;
+  double tracy_wait_s;
+  bool text_hash_f;
+  int rc;
+} wisp_gui_args;
+
+static void* wisp_gui_render_thread(void* raw) {
+  wisp_gui_args* a = raw;
+  ng_set_render_thread();
+  a->rc = wisp_run_body(a->argc, a->argv, a->argi, a->file_root_c,
+                        a->profile_json_c, a->tracy_wait_s, a->text_hash_f);
+  ng_clear_render_thread();
+  ng_os_main_stop();
+  return NULL;
+}
+#endif
+
+int main(int argc, char** argv) {
+  en_bundle bundle;
+  char bundle_err[256];
+  int found = en_bundle_locate(&bundle, bundle_err, sizeof(bundle_err));
+  if (found < 0) {
+    fprintf(stderr, "enki: %s\n", bundle_err);
+    return 126;
+  }
+  const char* mode = getenv("ENKI_BUNDLE_MODE");
+  bool rebundle = found > 0 && mode != NULL && strcmp(mode, "1") == 0;
+  if (found > 0 || (argc > 1 && strcmp(argv[1], "bundle") == 0)) {
+    /* Neither the bundle writer nor a bundled program opens a global cache. */
+    if (setenv("PL_CODECACHE", "0", 1) != 0) {
+      fprintf(stderr, "enki: cannot disable persistent cache\n");
+      en_bundle_close(&bundle);
+      return 126;
+    }
+    int status;
+    if (found > 0 && !rebundle) {
+      struct sigaction action = {.sa_handler = SIG_DFL};
+      sigemptyset(&action.sa_mask);
+      if (sigaction(SIGPIPE, &action, NULL) != 0) {
+        fprintf(stderr, "enki: cannot restore SIGPIPE\n");
+        en_bundle_close(&bundle);
+        return 126;
+      }
+      pl_rplan_unix_tool();
+      status = boot_bundle_run(argc, argv, &bundle);
+    } else if (argc > 1 && strcmp(argv[1], "bundle") == 0) {
+      status = boot_bundle_command(argc, argv, &bundle);
+    } else {
+      fprintf(stderr, "enki: ENKI_BUNDLE_MODE=1 requires the bundle command\n");
+      status = 2;
+    }
+    en_bundle_close(&bundle);
+    return status;
+  }
+
+  boot_default_codecache();
+  if (!boot_configure_tracy_quantum()) {
+    fprintf(stderr, "wisp: cannot configure Tracy quantum: %s\n",
+            strerror(errno));
+    return 1;
+  }
+  const char* file_root_c = boot_env_file_root();
+  const char* profile_json_c = NULL;
+  double tracy_wait_s = 0.0;
+  bool text_hash_f = false;
+  bool gui_split_f = false;
+  volatile int argi = 1;
+  while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
+    if (strcmp(argv[argi], "--") == 0) {
+      argi++;
+      break;
+    }
+    if (strcmp(argv[argi], "--gui") == 0) {
+      gui_split_f = true;
+      argi++;
+      continue;
+    }
+    if (strcmp(argv[argi], "--text-hash") == 0) {
+      text_hash_f = true;
+      argi++;
+      continue;
+    }
+    if (strcmp(argv[argi], "--file-root") == 0) {
+      if (argi + 1 >= argc) {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      file_root_c = argv[argi + 1];
+      argi += 2;
+      continue;
+    }
+    const char prefix_c[] = "--file-root=";
+    size_t prefix_s = sizeof(prefix_c) - 1;
+    if (strncmp(argv[argi], prefix_c, prefix_s) == 0) {
+      file_root_c = argv[argi] + prefix_s;
+      argi++;
+      continue;
+    }
+    if (strcmp(argv[argi], "--profile-json") == 0) {
+      if (argi + 1 >= argc || argv[argi + 1][0] == '\0') {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      profile_json_c = argv[argi + 1];
+      argi += 2;
+      continue;
+    }
+    const char json_prefix_c[] = "--profile-json=";
+    size_t json_prefix_s = sizeof(json_prefix_c) - 1;
+    if (strncmp(argv[argi], json_prefix_c, json_prefix_s) == 0) {
+      profile_json_c = argv[argi] + json_prefix_s;
+      if (profile_json_c[0] == '\0') {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      argi++;
+      continue;
+    }
+    if (strcmp(argv[argi], "--wait-for-tracy") == 0) {
+      tracy_wait_s = 10.0;
+      if (argi + 1 < argc && strncmp(argv[argi + 1], "--", 2) != 0) {
+        double parsed_s;
+        if (boot_parse_double(argv[argi + 1], &parsed_s)) {
+          tracy_wait_s = parsed_s;
+          argi++;
+        }
+      }
+      argi++;
+      continue;
+    }
+    const char tracy_prefix_c[] = "--wait-for-tracy=";
+    size_t tracy_prefix_s = sizeof(tracy_prefix_c) - 1;
+    if (strncmp(argv[argi], tracy_prefix_c, tracy_prefix_s) == 0) {
+      if (!boot_parse_double(argv[argi] + tracy_prefix_s, &tracy_wait_s)) {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      argi++;
+      continue;
+    }
+    boot_usage(argv[0]);
+    return 2;
+  }
+
+  if (argc - argi < 2) {
+    boot_usage(argv[0]);
+    return 2;
+  }
+  if (file_root_c[0] == '\0') {
+    boot_usage(argv[0]);
+    return 2;
+  }
+
+#if defined(PL_NOGFX) && defined(__APPLE__)
+  if (gui_split_f) {
+    ng_os_main_prepare();
+    wisp_gui_args ga = {
+        .argc = argc,
+        .argv = argv,
+        .argi = argi,
+        .file_root_c = file_root_c,
+        .profile_json_c = profile_json_c,
+        .tracy_wait_s = tracy_wait_s,
+        .text_hash_f = text_hash_f,
+        .rc = 1,
+    };
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)16 * 1024 * 1024);
+    if (pthread_create(&tid, &attr, wisp_gui_render_thread, &ga) != 0) {
+      pthread_attr_destroy(&attr);
+      fprintf(stderr, "wisp: failed to spawn GUI render thread\n");
+      return 1;
+    }
+    pthread_attr_destroy(&attr);
+    ng_os_main_run();
+    pthread_join(tid, NULL);
+    return ga.rc;
+  }
+#else
+  (void)gui_split_f;
+#endif
+
+  return wisp_run_body(argc, argv, argi, file_root_c, profile_json_c,
+                       tracy_wait_s, text_hash_f);
 }

@@ -14,6 +14,7 @@
 #include FT_STROKER_H
 #include FT_OUTLINE_H
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -30,6 +31,7 @@
 #include <unordered_map>
 #include <vector>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <pthread.h>
 #endif
 namespace {
@@ -157,6 +159,11 @@ void encode(const V& v, std::vector<uint8_t>& b, unsigned depth = 0) {
   } else
     b.insert(b.end(), v.b.begin(), v.b.end());
 }
+struct FontOptCache {
+  bool has_encoding = false;
+  V encoding_info;
+  std::unordered_map<uint32_t, V> glyphs;
+};
 struct N;
 using P = std::shared_ptr<N>;
 struct N {
@@ -169,7 +176,8 @@ struct N {
   uint64_t generation = 0, parent_generation = 0, offset = 0, size = 0,
            serial = 0, value = 0;
   unsigned state = 0, memory = 0;
-  bool closed = false, ready = false, manual = false;
+  std::atomic<bool> closed{false};
+  bool ready = false, manual = false;
   nogfx_gpu_heap gpu{};
   nogfx_texture_heap texheap{};
   nogfx_texture_desc texture{};
@@ -177,6 +185,8 @@ struct N {
   std::string result_kind;
   size_t result_count = 0;
   uintptr_t session = 0;
+  std::mutex op_mu;
+  std::unordered_map<uint64_t, FontOptCache> glyph_cache;
   ~N() {
     if (destroy)
       destroy();
@@ -196,13 +206,17 @@ std::vector<Flight> flights;
 std::vector<std::weak_ptr<N>> hosts;
 std::vector<std::weak_ptr<N>> resources;
 std::vector<std::weak_ptr<H>> wrappers;
+bool weak_dirty = false;
+uint32_t poll_compact_ticks = 0;
 std::vector<uintptr_t> closing_sessions;
 std::deque<std::pair<uintptr_t, V>> diagnostics;
 thread_local uintptr_t calling_session = 0;
-std::string last_error;
+thread_local std::string last_error;
+thread_local std::vector<P>* deferred_resources = nullptr;
 std::vector<uintptr_t> muted;
 void error_callback(const char* msg, bool fatal) {
   last_error = msg ? msg : "native error";
+  std::lock_guard<std::recursive_mutex> g(mutex);
   if (std::find(muted.begin(), muted.end(), calling_session) == muted.end()) {
     if (diagnostics.size() == 4096)
       diagnostics.pop_front();
@@ -210,13 +224,64 @@ void error_callback(const char* msg, bool fatal) {
                              row({num(fatal), text(last_error.c_str())}));
   }
 }
-bool main_thread() {
+std::atomic<bool> g_render_thread_set{false};
+thread_local bool tl_is_render_thread = false;
+std::atomic<void (*)(void)> g_wake_cb{nullptr};
+std::atomic<bool> g_in_frame{false};
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+std::atomic<bool> g_os_main_active{false};
+std::atomic<bool> g_os_main_stop{false};
+std::atomic<uint32_t> g_os_main_wake_event{0};
+struct MacHostEntry {
+  std::weak_ptr<N> host;
+  std::vector<std::weak_ptr<N>> windows;
+};
+std::mutex g_mac_hosts_mu;
+std::vector<MacHostEntry> g_mac_hosts;
+#endif
+bool os_main_thread() {
 #ifdef __APPLE__
   return pthread_main_np() != 0;
 #else
   return SDL_IsMainThread();
 #endif
 }
+bool render_thread() {
+  if (g_render_thread_set.load(std::memory_order_acquire))
+    return tl_is_render_thread;
+  return os_main_thread();
+}
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+template <class Fn> void run_on_os_main(Fn&& fn) {
+  if (os_main_thread() || !g_os_main_active.load(std::memory_order_acquire)) {
+    fn();
+    return;
+  }
+  struct Trampoline {
+    Fn* fn;
+    std::exception_ptr ex;
+  };
+  Trampoline tr{&fn, nullptr};
+  bool ok = SDL_RunOnMainThread(
+      [](void* ud) {
+        auto* t = static_cast<Trampoline*>(ud);
+        try {
+          (*t->fn)();
+        } catch (...) {
+          t->ex = std::current_exception();
+        }
+      },
+      &tr, true);
+  if (!ok)
+    throw Error(SDL_GetError());
+  if (tr.ex)
+    std::rethrow_exception(tr.ex);
+}
+#else
+template <class Fn> void run_on_os_main(Fn&& fn) {
+  fn();
+}
+#endif
 P make(const char* kind, void* ptr, std::function<void()> d = {}) {
   require(ptr, "native allocation failed");
   auto p = std::make_shared<N>();
@@ -224,7 +289,10 @@ P make(const char* kind, void* ptr, std::function<void()> d = {}) {
   p->ptr = ptr;
   p->destroy = std::move(d);
   p->session = calling_session;
-  resources.push_back(p);
+  if (deferred_resources)
+    deferred_resources->push_back(p);
+  else
+    resources.push_back(p);
   return p;
 }
 P plain(const char* kind) {
@@ -252,15 +320,29 @@ bool uses(const P& p, const P& q, unsigned depth = 0) {
   return false;
 }
 void retire() {
-  flights.erase(
-      std::remove_if(flights.begin(), flights.end(),
-                     [](const Flight& f) {
-                       return nogfx_timeline_completed_value(
-                                  (nogfx_timeline_semaphore*)f.timeline->ptr) >=
-                              f.value;
-                     }),
-      flights.end());
-  garbage.clear();
+  if (!flights.empty()) {
+    size_t before = flights.size();
+    flights.erase(
+        std::remove_if(flights.begin(), flights.end(),
+                       [](const Flight& f) {
+                         if (nogfx_timeline_completed_value(
+                                 (nogfx_timeline_semaphore*)f.timeline->ptr) >=
+                             f.value) {
+                           for (auto& cmd : f.commands)
+                             if (cmd && cmd->state == 3)
+                               cmd->state = 4;
+                           return true;
+                         }
+                         return false;
+                       }),
+        flights.end());
+    if (flights.size() != before)
+      weak_dirty = true;
+  }
+  if (!garbage.empty()) {
+    garbage.clear();
+    weak_dirty = true;
+  }
 }
 bool busy(const P& p) {
   for (auto& f : flights)
@@ -550,44 +632,46 @@ bool recorded(const P& p) {
     return true;
   for (auto& w : resources)
     if (auto q = w.lock())
-      if (q->kind == "Commands" && q->state < 4 && uses(q, p))
+      if (q->kind == "Commands" && q->state < 3 && uses(q, p))
         return true;
   return false;
 }
-struct FontOptCache {
-  bool has_encoding = false;
-  V encoding_info;
-  std::unordered_map<uint32_t, V> glyphs;
-};
-std::unordered_map<sf_font*, std::unordered_map<uint64_t, FontOptCache>>
-    font_glyph_cache;
-
-void evict_font_glyph_cache(sf_font* font) {
-  if (font)
-    font_glyph_cache.erase(font);
-}
-
 void close_resource(const P& p) {
   if (p->closed)
     return;
-  if (p->kind == "Font")
-    evict_font_glyph_cache((sf_font*)p->ptr);
   if (p->kind == "Window") {
     for (auto& w : hosts)
       if (auto h = w.lock())
         if (!h->closed) {
-          auto s = si_sdl_surface((si_host*)h->ptr, (SDL_Window*)p->ptr);
-          if (s)
-            si_sdl_detach((si_host*)h->ptr, s);
+          run_on_os_main([&] {
+            std::lock_guard<std::mutex> hg(h->op_mu);
+            auto s = si_sdl_surface((si_host*)h->ptr, (SDL_Window*)p->ptr);
+            if (s)
+              si_sdl_detach((si_host*)h->ptr, s);
+          });
           h->deps.erase(std::remove(h->deps.begin(), h->deps.end(), p),
                         h->deps.end());
         }
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    {
+      std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
+      for (auto& entry : g_mac_hosts)
+        entry.windows.erase(std::remove_if(entry.windows.begin(),
+                                           entry.windows.end(),
+                                           [&](const std::weak_ptr<N>& ww) {
+                                             auto sp = ww.lock();
+                                             return !sp || sp == p;
+                                           }),
+                            entry.windows.end());
+    }
+#endif
     for (auto& w : resources)
       if (auto d = w.lock())
         if (d->kind == "Device" && uses(d, p))
           close_resource(d);
   }
   p->closed = true;
+  weak_dirty = true;
   if (p->kind == "CommandPool") {
     ++p->generation;
     for (auto& weak : resources)
@@ -809,14 +893,29 @@ std::shared_ptr<OwnedEvent> copy_event(const SDL_Event& e) {
   return o;
 }
 void surface(P h, uint64_t s) {
+  std::lock_guard<std::mutex> hg(h->op_mu);
   require(si_sdl_window((si_host*)h->ptr, s) != nullptr, "unknown surface");
 }
 void sdl_init() {
-  require(main_thread(), "SDL requires the process UI thread");
-  if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO))
-    require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
+  require(render_thread(), "SDL requires the process UI thread");
+  run_on_os_main([] {
+    if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO))
+      require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
+  });
 }
 void input_pump() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  /* UIKit pushes touch/scroll/text events directly into si_host::queue and
+   * wakes the executor via er_gfx_wake(); SDL_PeepEvents is a no-op shim. */
+  return;
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+  /* In macOS split-thread mode, the OS main thread pumps SDL/AppKit directly
+   * into active si_host queues and wakes the render executor via er_gfx_wake().
+   */
+  if (g_os_main_active.load(std::memory_order_acquire))
+    return;
+#endif
   bool managed = false;
   for (auto& w : hosts)
     if (auto p = w.lock())
@@ -873,9 +972,8 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       size_t gcount = length(at(d, 1));
       const sf_gid* gids = c.array<sf_gid>(at(d, 1));
       sf_font* font = (sf_font*)p->ptr;
-      uint64_t opt_key =
-          (uint64_t(input.kind) << 32) | uint64_t(input.palette);
-      auto& fc = font_glyph_cache[font][opt_key];
+      uint64_t opt_key = (uint64_t(input.kind) << 32) | uint64_t(input.palette);
+      auto& fc = p->glyph_cache[opt_key];
       std::vector<sf_gid> missing;
       if (!fc.has_encoding || gcount > 0) {
         std::unordered_map<uint32_t, bool> seen_missing;
@@ -929,7 +1027,11 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     auto now = SDL_GetTicksNS();
     if (!h->offset)
       h->offset = now + uint64_t(ms) * 1000000;
-    bool events = si_poll((si_host*)h->ptr).count != 0;
+    bool events = false;
+    {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      events = si_poll((si_host*)h->ptr).count != 0;
+    }
     c.pending = !events && now < h->offset;
     if (!c.pending)
       h->offset = 0;
@@ -1143,23 +1245,43 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
                         SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS |
                         SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALWAYS_ON_TOP)),
             "unsupported window flags");
+    SDL_Window* x = nullptr;
 #ifdef __APPLE__
-    bool metal = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
-    if (metal)
-      flags |= SDL_WINDOW_METAL;
+    bool metal = false;
+    SDL_MetalView view = nullptr;
+    void* layer = nullptr;
 #endif
-    auto x = SDL_CreateWindow(title, w, h, flags);
-    require(x, SDL_GetError());
-    auto p = make("Window", x, [x] { SDL_DestroyWindow(x); });
+    run_on_os_main([&] {
+#ifdef __APPLE__
+      metal = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
+      if (metal)
+        flags |= SDL_WINDOW_METAL;
+#endif
+      x = SDL_CreateWindow(title, w, h, flags);
+      require(x, SDL_GetError());
+#ifdef __APPLE__
+      if (metal) {
+        view = SDL_Metal_CreateView(x);
+        if (!view) {
+          const char* err = SDL_GetError();
+          SDL_DestroyWindow(x);
+          x = nullptr;
+          throw Error(err);
+        }
+        layer = SDL_Metal_GetLayer(view);
+      }
+#endif
+    });
+    auto p = make("Window", x,
+                  [x] { run_on_os_main([x] { SDL_DestroyWindow(x); }); });
 #ifdef __APPLE__
     if (metal) {
-      auto view = SDL_Metal_CreateView(x);
-      require(view, SDL_GetError());
-      auto layer = SDL_Metal_GetLayer(view);
       auto q = make("MetalLayer", layer);
       p->destroy = [view, x] {
-        SDL_Metal_DestroyView(view);
-        SDL_DestroyWindow(x);
+        run_on_os_main([view, x] {
+          SDL_Metal_DestroyView(view);
+          SDL_DestroyWindow(x);
+        });
       };
       depend(p, q);
     }
@@ -1170,29 +1292,78 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     sdl_init();
     auto flags = get<uint32_t>(c, at(d, 0));
     require(flags == 0 || flags == SI_SDL_PUMP, "input host flags");
-    auto x = si_sdl_create(flags);
-    require(x, SDL_GetError());
-    auto p = make("InputHost", x, [x] { si_sdl_destroy(x); });
+    uint32_t native_flags = flags;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    bool split_managed = (flags == SI_SDL_PUMP) &&
+                         g_os_main_active.load(std::memory_order_acquire);
+    if (split_managed)
+      native_flags = 0; /* OS main thread feeds events via si_sdl_feed. */
+#endif
+    si_host* x = nullptr;
+    run_on_os_main([&] {
+      x = si_sdl_create(native_flags);
+      require(x, SDL_GetError());
+    });
+    auto p = make("InputHost", x, [x] {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+      {
+        std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
+        g_mac_hosts.erase(std::remove_if(g_mac_hosts.begin(), g_mac_hosts.end(),
+                                         [](const MacHostEntry& e) {
+                                           return e.host.expired();
+                                         }),
+                          g_mac_hosts.end());
+      }
+#endif
+      run_on_os_main([x] { si_sdl_destroy(x); });
+    });
     p->manual = flags == 0;
     hosts.push_back(p);
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    if (split_managed) {
+      std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
+      g_mac_hosts.push_back(MacHostEntry{p, {}});
+    }
+#endif
     c.output(p);
   } else if (op == "InputSdlAttach") {
     c.args(d, 0, 2);
     auto h = c.handle(0, "InputHost"), w = c.handle(1, "Window");
-    auto s = si_sdl_attach((si_host*)h->ptr, (SDL_Window*)w->ptr);
+    si_surface s = 0;
+    run_on_os_main([&] {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      s = si_sdl_attach((si_host*)h->ptr, (SDL_Window*)w->ptr);
+    });
     require(s, "surface attachment failed");
     depend(h, w);
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    if (g_os_main_active.load(std::memory_order_acquire) && !h->manual) {
+      std::lock_guard<std::mutex> mg(g_mac_hosts_mu);
+      for (auto& entry : g_mac_hosts)
+        if (entry.host.lock() == h) {
+          entry.windows.push_back(w);
+          break;
+        }
+    }
+#endif
     c.result = num(s);
   } else if (op == "InputSdlDetach") {
     c.args(d, 1, 1);
     auto h = c.handle(0, "InputHost");
     auto s = uint(at(d, 0));
     surface(h, s);
-    si_sdl_detach((si_host*)h->ptr, s);
+    run_on_os_main([&] {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      si_sdl_detach((si_host*)h->ptr, s);
+    });
   } else if (op == "InputSdlWindow") {
     c.args(d, 1, 1);
     auto h = c.handle(0, "InputHost");
-    auto x = si_sdl_window((si_host*)h->ptr, uint(at(d, 0)));
+    SDL_Window* x = nullptr;
+    {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      x = si_sdl_window((si_host*)h->ptr, uint(at(d, 0)));
+    }
     c.result = absent();
     if (x) {
       for (auto& w : h->deps)
@@ -1205,7 +1376,12 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
   } else if (op == "InputSdlSurface") {
     c.args(d, 0, 2);
     auto h = c.handle(0, "InputHost"), w = c.handle(1, "Window");
-    c.result = num(si_sdl_surface((si_host*)h->ptr, (SDL_Window*)w->ptr));
+    si_surface s = 0;
+    {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      s = si_sdl_surface((si_host*)h->ptr, (SDL_Window*)w->ptr);
+    }
+    c.result = num(s);
   } else if (op == "InputSdlFeed") {
     c.args(d, 0, 2);
     auto h = c.handle(0, "InputHost"), e = c.handle(1, "SdlEvent");
@@ -1213,19 +1389,27 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     require(!e->deps.empty() && e->deps[0] == h,
             "event belongs to another input host");
     require(e->state == 0, "event already fed");
-    c.result =
-        num(si_sdl_feed((si_host*)h->ptr, &((OwnedEvent*)e->ptr)->e) != 0);
+    int fed = 0;
+    run_on_os_main([&] {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      fed = si_sdl_feed((si_host*)h->ptr, &((OwnedEvent*)e->ptr)->e);
+    });
+    c.result = num(fed != 0);
     e->state = 1;
   } else if (op == "InputSdlFailed") {
     c.args(d, 0, 1);
-    c.result = num(si_sdl_failed((si_host*)c.handle(0, "InputHost")->ptr) != 0);
+    auto h = c.handle(0, "InputHost");
+    std::lock_guard<std::mutex> hg(h->op_mu);
+    c.result = num(si_sdl_failed((si_host*)h->ptr) != 0);
   } else if (op == "InputNextSdlEvent") {
     c.args(d, 0, 1);
     auto h = c.handle(0, "InputHost");
     require(h->manual, "manual event mode required");
     SDL_Event event;
+    bool got = false;
+    run_on_os_main([&] { got = SDL_PollEvent(&event); });
     c.result = absent();
-    if (SDL_PollEvent(&event)) {
+    if (got) {
       auto owned = copy_event(event);
       auto p = make("SdlEvent", owned.get(), [owned] {});
       depend(p, h);
@@ -1242,12 +1426,18 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
   } else if (op == "InputPoll") {
     c.args(d, 0, 1);
     auto h = c.handle(0, "InputHost");
-    auto b = si_poll((si_host*)h->ptr);
-    require(b.count <= 1000000, "input batch limit");
     std::vector<V> events;
-    for (size_t i = 0; i < b.count; i++)
-      events.push_back(input_event(b.events[i]));
-    h->size = b.count;
+    size_t bcount = 0;
+    {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      auto b = si_poll((si_host*)h->ptr);
+      require(b.count <= 1000000, "input batch limit");
+      bcount = b.count;
+      events.reserve(b.count);
+      for (size_t i = 0; i < b.count; i++)
+        events.push_back(input_event(b.events[i]));
+    }
+    h->size = bcount;
     ++h->serial;
     h->ready = true;
     c.result = row({num(h->serial), rows(std::move(events))});
@@ -1258,7 +1448,10 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     auto n = get<size_t>(c, at(d, 1));
     require(h->ready && id == h->serial && n <= h->size,
             "stale batch or consume bounds");
-    si_consume((si_host*)h->ptr, n);
+    {
+      std::lock_guard<std::mutex> hg(h->op_mu);
+      si_consume((si_host*)h->ptr, n);
+    }
     h->ready = false;
   } else if (op == "InputCapture" || op == "InputRawPointer" ||
              op == "InputCursor" || op == "InputTextOpen" ||
@@ -1272,90 +1465,221 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     auto host = (si_host*)h->ptr;
     if (op == "InputCapture") {
       record(d, 3, 0);
-      si_capture(host, s, uint(at(d, 1)), get<bool>(c, at(d, 2)));
+      auto pid = uint(at(d, 1));
+      bool active = get<bool>(c, at(d, 2));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        si_capture(host, s, pid, active);
+      });
     } else if (op == "InputRawPointer") {
       record(d, 2, 0);
-      si_raw_pointer(host, s, get<bool>(c, at(d, 1)));
+      bool enabled = get<bool>(c, at(d, 1));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        si_raw_pointer(host, s, enabled);
+      });
     } else if (op == "InputCursor") {
       record(d, 2, 0);
       auto cursor = get<uint32_t>(c, at(d, 1));
       require(cursor >= SI_CURSOR_DEFAULT && cursor <= SI_CURSOR_RESIZE_NE_SW,
               "cursor enum");
-      si_cursor(host, s, cursor);
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        si_cursor(host, s, cursor);
+      });
     } else if (op == "InputTextOpen") {
       record(d, 2, 0);
       auto state = get<si_text_state>(c, at(d, 1));
-      sicheck(si_text_open(host, s, &state));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        sicheck(si_text_open(host, s, &state));
+      });
     } else if (op == "InputTextClose") {
       record(d, 2, 0);
-      si_text_close(host, s, uint(at(d, 1)));
+      auto sess = uint(at(d, 1));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        si_text_close(host, s, sess);
+      });
     } else if (op == "InputTextAck") {
       record(d, 4, 0);
-      sicheck(
-          si_text_ack(host, s, uint(at(d, 1)), uint(at(d, 2)), uint(at(d, 3))));
+      auto sess = uint(at(d, 1));
+      auto ep = uint(at(d, 2));
+      auto rev = uint(at(d, 3));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        sicheck(si_text_ack(host, s, sess, ep, rev));
+      });
     } else if (op == "InputTextLayout") {
       record(d, 2, 0);
       auto geometry = get<si_text_geometry>(c, at(d, 1));
-      sicheck(si_text_layout(host, s, &geometry));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        sicheck(si_text_layout(host, s, &geometry));
+      });
     } else if (op == "InputTextKeyboard") {
       record(d, 2, 0);
-      si_text_keyboard(host, s, get<bool>(c, at(d, 1)));
+      bool show = get<bool>(c, at(d, 1));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        si_text_keyboard(host, s, show);
+      });
     } else if (op == "InputClipboardRead") {
       record(d, 3, 0);
-      sicheck(si_clipboard_read(host, s, uint(at(d, 1)),
-                                get<si_text>(c, at(d, 2))));
+      auto req = uint(at(d, 1));
+      auto mime = get<si_text>(c, at(d, 2));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        sicheck(si_clipboard_read(host, s, req, mime));
+      });
     } else {
       record(d, 4, 0);
-      sicheck(si_clipboard_write(host, s, uint(at(d, 1)),
-                                 get<si_text>(c, at(d, 2)),
-                                 get<si_text>(c, at(d, 3))));
+      auto req = uint(at(d, 1));
+      auto mime = get<si_text>(c, at(d, 2));
+      auto text_v = get<si_text>(c, at(d, 3));
+      run_on_os_main([&] {
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        sicheck(si_clipboard_write(host, s, req, mime, text_v));
+      });
     }
   } else
     throw Error("unknown graphics/input/font operation");
   return c.result;
 }
 } // namespace
-struct ShrinePerfState {
-  uint64_t t_wake = 0;
-  uint64_t t_frame_start = 0;
-  uint64_t t_after_acq = 0;
-  uint64_t t_submit = 0;
-  uint64_t t_prev_done = 0;
-  uint64_t foil_pre_ns = 0;
-  uint64_t acq_ns = 0;
-  uint64_t enc_ns = 0;
-  uint64_t upload_ns = 0;
-  uint64_t gpu_wait_ns = 0;
-  uint64_t gpu_idle_ns = 0;
-  uint32_t gpu_idle_frames = 0;
-  uint64_t active_ns = 0;
-  uint64_t frame_active_ns[64] = {};
-  uint32_t frame_active_n = 0;
-  uint64_t admit_max_ns = 0;
-  bool cur_admitted = false;
-  uint64_t cadence_ns = 0;
-  uint32_t cadence_frames = 0;
-  uint32_t frames = 0;
-  uint32_t total_frames = 0;
-  uint32_t rebuilds = 0;
-  uint32_t shifts = 0;
-  uint32_t cur_draws = 0;
-  uint32_t cur_prims = 0;
-  uint32_t cur_polls = 0;
-  uint64_t sum_draws = 0;
-  uint64_t sum_prims = 0;
-  uint64_t sum_polls = 0;
-};
-static ShrinePerfState g_perf;
-static inline uint64_t perf_now_ns() {
-  using namespace std::chrono;
-  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+static bool is_stateless_local_op(const char* name) {
+  return !strcmp(name, "TextAnalyze") || !strcmp(name, "InputNow") ||
+         !strcmp(name, "FontStrokePath") || !strcmp(name, "InputNoRange") ||
+         !strcmp(name, "FontBuildId") || !strcmp(name, "GfxGetBackend") ||
+         !strcmp(name, "GfxGetTextureFormatInfo") ||
+         !strncmp(name, "GfxDefault", 10);
+}
+static bool is_unlocked_font_op(const char* name) {
+  return !strcmp(name, "FontShape") || !strcmp(name, "FontEncodeGlyphs") ||
+         !strcmp(name, "FontGetGlyphMetrics") ||
+         !strcmp(name, "FontGlyphCarets") || !strcmp(name, "FontMapGlyphs") ||
+         !strcmp(name, "FontOutline") || !strcmp(name, "FontEncodePath") ||
+         !strcmp(name, "FontShaderSource") ||
+         !strcmp(name, "FontGetFaceInfo") ||
+         !strcmp(name, "FontFaceCoverage") || !strcmp(name, "FontFaceTable") ||
+         !strcmp(name, "FontFontMetrics") ||
+         !strcmp(name, "FontResultExport") || !strcmp(name, "FontResultSlice");
+}
+static P find_font_context(const std::vector<P>& hs) {
+  std::function<P(const P&, unsigned)> walk = [&](const P& q,
+                                                  unsigned depth) -> P {
+    if (!q || depth > 8)
+      return {};
+    if (q->kind == "FontContext")
+      return q;
+    for (auto& d : q->deps)
+      if (auto found = walk(d, depth + 1))
+        return found;
+    return {};
+  };
+  for (auto& h : hs)
+    if (auto found = walk(h, 0))
+      return found;
+  return {};
 }
 static ng_reply* call_impl(const char* name, ng_handle* const* handles,
                            size_t count, const uint8_t* data, size_t size,
                            uintptr_t session, bool buffer_upload,
                            const uint8_t* buffer_bytes, size_t buffer_size) {
   auto reply = new ng_reply;
+  calling_session = session;
+  last_error.clear();
+
+  /* Fast Path 1: Pure stateless local ops (TextAnalyze, InputNow,
+   * FontStrokePath, GfxDefault*, etc.) acquire ZERO mutexes! */
+  if (!buffer_upload && count == 0 && is_stateless_local_op(name)) {
+    try {
+      require(size <= limit, "request limit");
+      Ctx c;
+      c.session = session;
+      const uint8_t* p = data;
+      size_t items = 0;
+      V d = parse(p, data + size, 0, items);
+      require(p == data + size, "trailing input");
+      V result = dispatch(c, name, d);
+      reply->pending = c.pending;
+      if (!c.pending)
+        encode(result, reply->bytes);
+    } catch (const Error& e) {
+      reply->status = 1;
+      reply->bytes.clear();
+      encode(row({cord(e.domain), num(e.code), text(e.what())}), reply->bytes);
+    } catch (const std::exception& e) {
+      reply->status = 1;
+      reply->bytes.clear();
+      encode(row({cord("bridge"), num(2), text(e.what())}), reply->bytes);
+    }
+    return reply;
+  }
+
+  /* Fast Path 2: Compute Font ops (FontShape, FontEncodeGlyphs, etc.) only
+   * briefly lock the global mutex to resolve handles, then drop it and run
+   * HarfBuzz/FreeType/glyph-encoding under the owning FontContext's op_mu.
+   * Never holds global mutex and op_mu simultaneously (zero deadlock risk). */
+  if (!buffer_upload && is_unlocked_font_op(name)) {
+    std::vector<P> local_made;
+    try {
+      require(count <= 256 && size <= limit, "request limit");
+      Ctx c;
+      c.session = session;
+      P font_ctx;
+      {
+        std::lock_guard<std::recursive_mutex> g(mutex);
+        for (size_t i = 0; i < count; i++) {
+          require(handles[i] && handles[i]->h && handles[i]->h->p,
+                  "closed resource");
+          c.h.push_back(handles[i]->h->p);
+        }
+        font_ctx = find_font_context(c.h);
+      }
+      const uint8_t* p = data;
+      size_t items = 0;
+      V d = parse(p, data + size, 0, items);
+      require(p == data + size, "trailing input");
+      V result;
+      {
+        std::unique_lock<std::mutex> flock;
+        if (font_ctx)
+          flock = std::unique_lock<std::mutex>(font_ctx->op_mu);
+        deferred_resources = &local_made;
+        struct ResetDeferred {
+          ~ResetDeferred() {
+            deferred_resources = nullptr;
+          }
+        } reset_deferred;
+        result = dispatch(c, name, d);
+      }
+      reply->pending = c.pending;
+      if (!c.pending) {
+        encode(result, reply->bytes);
+        if (!local_made.empty() || !c.out.empty()) {
+          std::lock_guard<std::recursive_mutex> g(mutex);
+          for (auto& made : local_made)
+            resources.push_back(made);
+          for (auto& out : c.out) {
+            auto h = std::make_shared<H>(H{out});
+            wrappers.push_back(h);
+            reply->handles.push_back(new ng_handle{h});
+          }
+        }
+      }
+    } catch (const Error& e) {
+      reply->status = 1;
+      reply->bytes.clear();
+      encode(row({cord(e.domain), num(e.code), text(e.what())}), reply->bytes);
+    } catch (const std::exception& e) {
+      reply->status = 1;
+      reply->bytes.clear();
+      encode(row({cord("bridge"), num(2), text(e.what())}), reply->bytes);
+    }
+    return reply;
+  }
+
   std::unique_lock lock(mutex);
   try {
     require(count <= 256 && size <= limit, "request limit");
@@ -1371,17 +1695,17 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
             "invalid buffer operation");
     c.releasing = strstr(name, "Destroy") || strstr(name, "Close") ||
                   strstr(name, "Release");
-    calling_session = session;
-    last_error.clear();
     // Share affinity metadata with the PLAN dispatcher. CPU text analysis
     // must remain callable from a foot/worker as well as the root actor.
     bool local = false;
-#define NG_OP(op, ui) if (strcmp(name, op) == 0) local = !(ui);
+#define NG_OP(op, ui)                                                          \
+  if (strcmp(name, op) == 0)                                                   \
+    local = !(ui);
 #include "../include/ops.def"
 #include "../include/buffer_ops.def"
 #undef NG_OP
     if (!local) {
-      require(main_thread(), "graphics/input must run on the UI owner");
+      require(render_thread(), "graphics/input must run on the UI owner");
       retire();
     }
     for (size_t i = 0; i < count; i++) {
@@ -1398,129 +1722,13 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
     V d = parse(p, data + size, 0, items);
     require(p == data + size, "trailing input");
     nogfx_set_error_callback(error_callback);
-    const uint64_t perf_t0 = perf_now_ns();
     V result = dispatch(c, name, d);
-    const uint64_t perf_t1 = perf_now_ns();
     nogfx_set_error_callback(nullptr);
-    if (name[0] == 'I' && !strcmp(name, "InputWait")) {
-      if (!c.pending)
-        g_perf.t_wake = perf_t1;
-    } else if (name[0] == 'G') {
-      if (!strcmp(name, "GfxResetCommandPool")) {
-        g_perf.t_frame_start = perf_t0;
-        if (g_perf.t_wake && perf_t0 > g_perf.t_wake && (perf_t0 - g_perf.t_wake) < 200000000ULL)
-          g_perf.foil_pre_ns += (perf_t0 - g_perf.t_wake);
-        g_perf.cur_draws = 0;
-        g_perf.cur_prims = 0;
-        g_perf.cur_admitted = false;
-      } else if (!strcmp(name, "GfxAcquire")) {
-        g_perf.acq_ns += (perf_t1 - perf_t0);
-        g_perf.t_after_acq = perf_t1;
-      } else if (!strcmp(name, "GfxUploadBufferRelocated")) {
-        g_perf.rebuilds++;
-        g_perf.cur_admitted = true;
-        g_perf.upload_ns += (perf_t1 - perf_t0);
-      } else if (!strcmp(name, "GfxUploadBuffer") ||
-                 !strcmp(name, "GfxUploadBufferBatch")) {
-        g_perf.shifts++;
-        g_perf.upload_ns += (perf_t1 - perf_t0);
-      } else if (!strcmp(name, "GfxDraw")) {
-        g_perf.cur_draws++;
-        if (d.isrow && d.a.size() >= 3 && !d.a[2].isrow) {
-          uint32_t ic = 0;
-          for (size_t k = 0; k < d.a[2].b.size() && k < 4; ++k)
-            ic |= (uint32_t)d.a[2].b[k] << (k * 8);
-          g_perf.cur_prims += ic;
-        }
-      } else if (!strcmp(name, "GfxSubmitAndPresent")) {
-        if (g_perf.t_prev_done && perf_t0 >= g_perf.t_prev_done &&
-            (perf_t0 - g_perf.t_prev_done) < 200000000ULL) {
-          g_perf.gpu_idle_ns += (perf_t0 - g_perf.t_prev_done);
-          g_perf.gpu_idle_frames++;
-        }
-        if (g_perf.t_after_acq && perf_t1 >= g_perf.t_after_acq)
-          g_perf.enc_ns += (perf_t1 - g_perf.t_after_acq);
-        g_perf.t_submit = perf_t1;
-        g_perf.cur_polls = 0;
-      } else if (!strcmp(name, "GfxWaitTimeline")) {
-        if (c.pending) {
-          g_perf.cur_polls++;
-        } else if (g_perf.t_submit) {
-          g_perf.gpu_wait_ns += (perf_t1 - g_perf.t_submit);
-          if (g_perf.t_frame_start) {
-            uint64_t act = perf_t1 - g_perf.t_frame_start;
-            g_perf.active_ns += act;
-            if (g_perf.frame_active_n < 64)
-              g_perf.frame_active_ns[g_perf.frame_active_n++] = act;
-            if (g_perf.cur_admitted && act > g_perf.admit_max_ns)
-              g_perf.admit_max_ns = act;
-          }
-          if (g_perf.t_prev_done && (perf_t1 - g_perf.t_prev_done) < 200000000ULL) {
-            g_perf.cadence_ns += (perf_t1 - g_perf.t_prev_done);
-            g_perf.cadence_frames++;
-          }
-          g_perf.t_prev_done = perf_t1;
-          g_perf.t_wake = perf_t1;
-          g_perf.t_submit = 0;
-          g_perf.sum_draws += g_perf.cur_draws;
-          g_perf.sum_prims += g_perf.cur_prims;
-          g_perf.sum_polls += g_perf.cur_polls;
-          g_perf.frames++;
-          g_perf.total_frames++;
-          if (g_perf.total_frames == 1 || g_perf.frames >= 60) {
-            double n = (double)g_perf.frames;
-            double cad_ms = g_perf.cadence_frames
-                ? (double)g_perf.cadence_ns / (1e6 * (double)g_perf.cadence_frames)
-                : (double)g_perf.active_ns / (1e6 * n);
-            double fps = cad_ms > 0.01 ? 1000.0 / cad_ms : 0.0;
-            double p99_ms = 0.0;
-            if (g_perf.frame_active_n > 0) {
-              uint64_t sorted[64];
-              uint32_t m = g_perf.frame_active_n;
-              for (uint32_t i = 0; i < m; ++i) sorted[i] = g_perf.frame_active_ns[i];
-              for (uint32_t i = 1; i < m; ++i) {
-                uint64_t v = sorted[i];
-                uint32_t j = i;
-                while (j > 0 && sorted[j - 1] > v) { sorted[j] = sorted[j - 1]; --j; }
-                sorted[j] = v;
-              }
-              uint32_t p99_idx = (m * 99) / 100;
-              if (p99_idx >= m) p99_idx = m - 1;
-              p99_ms = (double)sorted[p99_idx] / 1e6;
-            }
-            double idle_ms = g_perf.gpu_idle_frames
-                ? (double)g_perf.gpu_idle_ns / (1e6 * (double)g_perf.gpu_idle_frames)
-                : 0.0;
-            fprintf(stderr,
-                    "[ShrinePerf] #%u n=%u cadence=%.2fms(%.1ffps) active=%.2fms p99=%.2fms "
-                    "admit_max=%.2fms foil=%.2fms acq=%.2fms enc=%.2fms up=%.2fms "
-                    "gpu_wait=%.2fms gpu_idle=%.2fms polls=%.1f draws=%.1f prims=%.0f "
-                    "rebuild=%u shift=%u\n",
-                    g_perf.total_frames, g_perf.frames, cad_ms, fps,
-                    (double)g_perf.active_ns / (1e6 * n), p99_ms,
-                    (double)g_perf.admit_max_ns / 1e6,
-                    (double)g_perf.foil_pre_ns / (1e6 * n),
-                    (double)g_perf.acq_ns / (1e6 * n),
-                    (double)g_perf.enc_ns / (1e6 * n),
-                    (double)g_perf.upload_ns / (1e6 * n),
-                    (double)g_perf.gpu_wait_ns / (1e6 * n),
-                    idle_ms,
-                    (double)g_perf.sum_polls / n,
-                    (double)g_perf.sum_draws / n,
-                    (double)g_perf.sum_prims / n,
-                    g_perf.rebuilds, g_perf.shifts);
-            fflush(stderr);
-            g_perf.foil_pre_ns = g_perf.acq_ns = g_perf.enc_ns = 0;
-            g_perf.upload_ns = g_perf.gpu_wait_ns = g_perf.gpu_idle_ns = g_perf.active_ns = 0;
-            g_perf.gpu_idle_frames = g_perf.frame_active_n = 0;
-            g_perf.admit_max_ns = 0;
-            g_perf.cadence_ns = 0;
-            g_perf.cadence_frames = g_perf.frames = 0;
-            g_perf.rebuilds = g_perf.shifts = 0;
-            g_perf.sum_draws = g_perf.sum_prims = g_perf.sum_polls = 0;
-          }
-        }
-      }
+    if (name[0] == 'G') {
+      if (!strcmp(name, "GfxAcquire") && !c.pending)
+        g_in_frame.store(true, std::memory_order_release);
+      else if (!strcmp(name, "GfxSubmitAndPresent"))
+        g_in_frame.store(false, std::memory_order_release);
     }
     for (size_t i = 0; i < count; i++)
       if (handles[i] && handles[i]->h->p && handles[i]->h->p->closed) {
@@ -1587,6 +1795,7 @@ extern "C" void ng_handle_free(void* value) {
   std::lock_guard lock(mutex);
   if (h && h->h && h->h->p)
     garbage.push_back(h->h->p);
+  weak_dirty = true;
   delete h;
 }
 extern "C" size_t ng_handle_charge(const ng_handle* h) {
@@ -1598,43 +1807,184 @@ extern "C" size_t ng_handle_charge(const ng_handle* h) {
 }
 extern "C" void ng_poll(void) {
   std::lock_guard lock(mutex);
-  if (!main_thread())
+  if (!render_thread())
     return;
   retire();
-  for (auto session : closing_sessions) {
-    for (auto& weak : wrappers)
-      if (auto h = weak.lock())
-        if (h->p && h->p->session == session) {
-          h->p->closed = true;
-          garbage.push_back(h->p);
-          h->p.reset();
-        }
-    muted.erase(std::remove(muted.begin(), muted.end(), session), muted.end());
-    diagnostics.erase(
-        std::remove_if(diagnostics.begin(), diagnostics.end(),
-                       [&](auto& x) { return x.first == session; }),
-        diagnostics.end());
+  if (!closing_sessions.empty()) {
+    for (auto session : closing_sessions) {
+      for (auto& weak : wrappers)
+        if (auto h = weak.lock())
+          if (h->p && h->p->session == session) {
+            h->p->closed = true;
+            garbage.push_back(h->p);
+            h->p.reset();
+          }
+      muted.erase(std::remove(muted.begin(), muted.end(), session),
+                  muted.end());
+      diagnostics.erase(
+          std::remove_if(diagnostics.begin(), diagnostics.end(),
+                         [&](auto& x) { return x.first == session; }),
+          diagnostics.end());
+    }
+    closing_sessions.clear();
+    weak_dirty = true;
+    retire();
   }
-  closing_sessions.clear();
-  retire();
-  resources.erase(std::remove_if(resources.begin(), resources.end(),
-                                 [](auto& w) { return w.expired(); }),
-                  resources.end());
-  wrappers.erase(std::remove_if(wrappers.begin(), wrappers.end(),
-                                [](auto& w) { return w.expired(); }),
-                 wrappers.end());
-  hosts.erase(std::remove_if(hosts.begin(), hosts.end(),
-                             [](auto& w) { return w.expired(); }),
-              hosts.end());
+  if (weak_dirty || ++poll_compact_ticks >= 256) {
+    weak_dirty = false;
+    poll_compact_ticks = 0;
+    resources.erase(std::remove_if(resources.begin(), resources.end(),
+                                   [](auto& w) { return w.expired(); }),
+                    resources.end());
+    wrappers.erase(std::remove_if(wrappers.begin(), wrappers.end(),
+                                  [](auto& w) { return w.expired(); }),
+                   wrappers.end());
+    hosts.erase(std::remove_if(hosts.begin(), hosts.end(),
+                               [](auto& w) { return w.expired(); }),
+                hosts.end());
+  }
   input_pump();
 }
 extern "C" void ng_shutdown(uintptr_t session) {
+  g_in_frame.store(false, std::memory_order_release);
   std::lock_guard lock(mutex);
   closing_sessions.push_back(session);
-  if (main_thread()) {
+  if (render_thread()) {
     for (auto& f : flights)
       if (f.device->session == session)
         nogfx_wait_idle((nogfx_device*)f.device->ptr);
     ng_poll();
   }
+}
+extern "C" void ng_set_render_thread(void) {
+  tl_is_render_thread = true;
+  g_render_thread_set.store(true, std::memory_order_release);
+}
+extern "C" void ng_clear_render_thread(void) {
+  tl_is_render_thread = false;
+  g_render_thread_set.store(false, std::memory_order_release);
+}
+extern "C" bool ng_is_render_thread(void) {
+  return render_thread();
+}
+extern "C" bool ng_in_frame(void) {
+  return g_in_frame.load(std::memory_order_acquire);
+}
+extern "C" void ng_set_wake_callback(void (*fn)(void)) {
+  g_wake_cb.store(fn, std::memory_order_release);
+}
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+static bool SDLCALL os_main_event_filter(void*, SDL_Event* ev) {
+  if (!ev || !g_os_main_active.load(std::memory_order_acquire) ||
+      !os_main_thread())
+    return true;
+  uint32_t wake_ev = g_os_main_wake_event.load(std::memory_order_acquire);
+  /* shrine_input_cocoa.m intercepts NSEventMaskScrollWheel via a local monitor
+   * and returns nil after calling SDL_PushEvent(&user_ev), so Cocoa's
+   * nextEventMatchingMask: does not wake until the timeout expires. Deliver
+   * native scroll user events synchronously on the OS main thread at 0ms
+   * latency and wake the render thread immediately. */
+  if (ev->type >= SDL_EVENT_USER && ev->type != wake_ev) {
+    bool woke = false;
+    {
+      std::lock_guard<std::mutex> g(g_mac_hosts_mu);
+      for (auto& entry : g_mac_hosts) {
+        auto h = entry.host.lock();
+        if (!h || h->closed.load(std::memory_order_acquire))
+          continue;
+        std::lock_guard<std::mutex> hg(h->op_mu);
+        if (si_sdl_feed((si_host*)h->ptr, ev))
+          woke = true;
+      }
+    }
+    if (woke) {
+      auto cb = g_wake_cb.load(std::memory_order_acquire);
+      if (cb)
+        cb();
+    }
+    return false;
+  }
+  return true;
+}
+#endif
+extern "C" void ng_os_main_prepare(void) {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+  SDL_SetHint(SDL_HINT_MAC_SCROLL_MOMENTUM, "1");
+  if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO))
+    SDL_InitSubSystem(SDL_INIT_VIDEO);
+  uint32_t ev_type = g_os_main_wake_event.load(std::memory_order_acquire);
+  if (ev_type == 0) {
+    ev_type = SDL_RegisterEvents(1);
+    g_os_main_wake_event.store(ev_type, std::memory_order_release);
+  }
+  g_os_main_stop.store(false, std::memory_order_release);
+  g_os_main_active.store(true, std::memory_order_release);
+  SDL_SetEventFilter(os_main_event_filter, nullptr);
+#endif
+}
+extern "C" void ng_os_main_run(void) {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+  if (!g_os_main_active.load(std::memory_order_acquire))
+    ng_os_main_prepare();
+  uint32_t wake_ev = g_os_main_wake_event.load(std::memory_order_acquire);
+  SDL_Event ev;
+  while (!g_os_main_stop.load(std::memory_order_acquire)) {
+    if (!SDL_WaitEventTimeout(&ev, 16))
+      continue;
+    bool woke = false;
+    do {
+      if (wake_ev != 0 && ev.type == wake_ev)
+        continue;
+      if (ev.type == SDL_EVENT_QUIT) {
+        std::lock_guard<std::mutex> g(g_mac_hosts_mu);
+        for (auto& entry : g_mac_hosts) {
+          auto h = entry.host.lock();
+          if (!h || h->closed.load(std::memory_order_acquire))
+            continue;
+          std::lock_guard<std::mutex> hg(h->op_mu);
+          for (auto& ww : entry.windows) {
+            auto w = ww.lock();
+            if (!w || w->closed.load(std::memory_order_acquire))
+              continue;
+            SDL_Event close_ev{};
+            close_ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+            close_ev.window.timestamp = SDL_GetTicksNS();
+            close_ev.window.windowID = SDL_GetWindowID((SDL_Window*)w->ptr);
+            si_sdl_feed((si_host*)h->ptr, &close_ev);
+            woke = true;
+          }
+        }
+      } else {
+        std::lock_guard<std::mutex> g(g_mac_hosts_mu);
+        for (auto& entry : g_mac_hosts) {
+          auto h = entry.host.lock();
+          if (!h || h->closed.load(std::memory_order_acquire))
+            continue;
+          std::lock_guard<std::mutex> hg(h->op_mu);
+          if (si_sdl_feed((si_host*)h->ptr, &ev))
+            woke = true;
+        }
+      }
+    } while (!g_os_main_stop.load(std::memory_order_acquire) &&
+             SDL_PollEvent(&ev));
+    if (woke) {
+      auto cb = g_wake_cb.load(std::memory_order_acquire);
+      if (cb)
+        cb();
+    }
+  }
+  SDL_SetEventFilter(nullptr, nullptr);
+  g_os_main_active.store(false, std::memory_order_release);
+#endif
+}
+extern "C" void ng_os_main_stop(void) {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+  g_os_main_stop.store(true, std::memory_order_release);
+  uint32_t wake_ev = g_os_main_wake_event.load(std::memory_order_acquire);
+  if (wake_ev != 0) {
+    SDL_Event ev{};
+    ev.type = wake_ev;
+    SDL_PushEvent(&ev);
+  }
+#endif
 }

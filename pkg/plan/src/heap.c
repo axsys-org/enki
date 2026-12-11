@@ -9,8 +9,10 @@
 #include <sys/mman.h>
 
 #include "axsys/assume.h"
+#include "axsys/ds.h"
 #include "axsys/perf.h"
 #include "internal.h"
+#include "old_heap.h"
 #include "plan/nogfx.h"
 #include "plan/store.h"
 
@@ -30,19 +32,31 @@ static const char* const pl_cache_kind_names[PL_CACHE_KIND_CAP] = {
 };
 
 static const char* const pl_cache_frame_names[PL_CACHE_FRAME_CAP] = {
-    [PL_F_UPDATE] = "UPDATE",   [PL_F_APPLY] = "APPLY",
-    [PL_F_SEQ] = "SEQ",         [PL_F_KAL] = "KAL",
-    [PL_F_KAPP] = "KAPP",       [PL_F_OPENT] = "OPENT",
-    [PL_F_OPARG] = "OPARG",     [PL_F_OPDEEP] = "OPDEEP",
-    [PL_F_NF] = "NF",           [PL_F_NFOBJ] = "NFOBJ",
-    [PL_F_EXEC] = "EXEC",       [PL_F_EXECV] = "EXECV",
-    [PL_F_HOST] = "HOST",       [PL_F_STRICT] = "STRICT",
-    [PL_F_OPHOST] = "OPHOST",   [PL_F_CAPS] = "CAPS",
-    [PL_F_CAPITEM] = "CAPITEM", [PL_F_UPD] = "UPD",
-    [PL_F_TRY] = "TRY",         [PL_F_JUDGE] = "JUDGE",
+    [PL_F_UPDATE] = "UPDATE",
+    [PL_F_APPLY] = "APPLY",
+    [PL_F_SEQ] = "SEQ",
+    [PL_F_KAL] = "KAL",
+    [PL_F_KAPP] = "KAPP",
+    [PL_F_OPENT] = "OPENT",
+    [PL_F_OPARG] = "OPARG",
+    [PL_F_OPDEEP] = "OPDEEP",
+    [PL_F_NF] = "NF",
+    [PL_F_NFOBJ] = "NFOBJ",
+    [PL_F_EXEC] = "EXEC",
+    [PL_F_EXECV] = "EXECV",
+    [PL_F_HOST] = "HOST",
+    [PL_F_STRICT] = "STRICT",
+    [PL_F_OPHOST] = "OPHOST",
+    [PL_F_CAPS] = "CAPS",
+    [PL_F_CAPITEM] = "CAPITEM",
+    [PL_F_UPD] = "UPD",
+    [PL_F_TRY] = "TRY",
+    [PL_F_JUDGE] = "JUDGE",
     [PL_F_TRY_TIMED] = "TRY_TIMED",
-    [PL_F_NIL] = "NIL",         [PL_F_PROF] = "PROF",
-    [PL_F_APPLYN] = "APPLYN",   [PL_F_MEMO] = "MEMO",
+    [PL_F_NIL] = "NIL",
+    [PL_F_PROF] = "PROF",
+    [PL_F_APPLYN] = "APPLYN",
+    [PL_F_MEMO] = "MEMO",
 };
 
 static const char* const pl_cache_move_names[PL_CACHE_MOVE_COUNT] = {
@@ -283,8 +297,11 @@ void pl_heap_free(pl_heap* h) {
     *at = h->gc2_next;
     pthread_mutex_unlock(&h->store->mu);
   }
+  pl_old_free(h);
+  free(h->remset);
   pl_space_free(h->from, h->cells);
-  pl_space_free(h->to, h->cells);
+  if (h->to != NULL)
+    pl_space_free(h->to, h->cells);
   free(h->roots);
   free(h);
 }
@@ -603,12 +620,27 @@ static size_t pl_gc_target_cells(size_t live, size_t need, size_t minimum) {
   return want;
 }
 
-static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
+#include <time.h>
+
+static int pl_gc_trace_level(void) {
+  static int level = -1;
+  if (level < 0) {
+    const char* s = getenv("SHRINE_GC_TRACE");
+    level = (s && s[0] && s[0] != '0') ? atoi(s) : 0;
+  }
+  return level;
+}
+
+static uint64_t pl_gc_mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void pl_gc_resize(pl_thread* t, pl_heap* h, size_t want) {
   size_t old_cells = h->cells;
-  size_t want = pl_gc_target_cells(h->live_cells, need_cells, h->cells);
   pl_cell* nfrom = pl_space_alloc(want);
   pl_cell* nto = pl_space_alloc(want);
-  /* live data currently sits in h->from; evacuate it into nfrom */
   pl_cell* old_from = h->from;
   pl_cell* old_to = h->to;
   pl_collect_into(t, h, nfrom);
@@ -620,14 +652,341 @@ static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
   pl_space_free(old_to, old_cells);
 }
 
+static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
+  size_t want = pl_gc_target_cells(h->live_cells, need_cells, h->cells);
+  pl_gc_resize(t, h, want);
+}
+
+/* ── Generational minor collection (nursery -> non-moving old_heap) ────── */
+
+typedef struct pl_minor_ctx {
+  pl_heap* h;
+  struct pl_old_heap* old;
+  uintptr_t nursery_lo;
+  uintptr_t nursery_hi;
+  pl_old_promo_item** promo;
+  size_t promoted_cells;
+#ifdef PL_CACHE_STATS
+  pl_thread* thread;
+#endif
+} pl_minor_ctx;
+
+static pl_val pl_minor_forward(pl_minor_ctx* mc, pl_val v) {
+#ifdef PL_CACHE_STATS
+  mc->thread->cache_stats.gc_pointer_slots++;
+#endif
+  for (;;) {
+    if (pl_is_nat63(v))
+      return v;
+    uintptr_t addr = pl_addr(v);
+    if (addr < mc->nursery_lo || addr >= mc->nursery_hi) {
+      /* Store values and non-moving old-gen values are O(1) terminals. */
+#ifdef PL_CACHE_STATS
+      mc->thread->cache_stats.gc_store_terminals++;
+#endif
+      return v;
+    }
+    pl_cell* p = pl_ptr(v);
+    pl_cell hdr = p[0];
+    pl_kind kind = pl_hdr_kind(hdr);
+    assert(kind != PL_K_PAD);
+    if (kind == PL_K_FWD)
+      return (pl_val)p[1];
+    if (kind == PL_K_IND) {
+#ifdef PL_CACHE_STATS
+      mc->thread->cache_stats.gc_indirections++;
+#endif
+      v = (pl_val)p[1];
+      continue;
+    }
+    uint32_t cells = pl_hdr_cells(hdr);
+#ifndef NDEBUG
+    ax_assume(cells != 0 &&
+                  (size_t)cells <= (mc->nursery_hi - addr) / sizeof(pl_cell),
+              "minor collector observed invalid nursery object size");
+#endif
+    old_span* sp = NULL;
+    pl_cell* np = pl_old_alloc_locked(mc->old, cells, &sp);
+    mc->promoted_cells += cells;
+#ifdef PL_CACHE_STATS
+    mc->thread->cache_stats.gc_copied_objects++;
+    mc->thread->cache_stats.gc_copied_cells += cells;
+#endif
+    memcpy(np, p, cells * sizeof(pl_cell));
+    pl_val nv = pl_make(pl_tag_for_kind(kind), np);
+    p[0] = pl_hdr_make(PL_K_FWD, 0, 0, cells);
+    p[1] = nv;
+    ax_arrpush(*mc->promo, ((pl_old_promo_item){np, sp}));
+    return nv;
+  }
+}
+
+static void pl_minor_visit(pl_val* slot, void* gc_ctx) {
+  pl_minor_ctx* mc = gc_ctx;
+#ifdef PL_CACHE_STATS
+  mc->thread->cache_stats.gc_root_slots++;
+#endif
+  *slot = pl_minor_forward(mc, *slot);
+}
+
+static void pl_minor_scan_obj(pl_minor_ctx* mc, pl_cell* scan, old_span* sp,
+                              bool is_remset) {
+  pl_cell hdr = scan[0];
+  pl_kind kind = pl_hdr_kind(hdr);
+  uint32_t cells = pl_hdr_cells(hdr);
+  uint32_t first = 0, count = 0;
+  pl_store* store = mc->h->store;
+  switch (kind) {
+  case PL_K_PAD:
+  case PL_K_NAT:
+  case PL_K_WORMHOLE:
+    return;
+  case PL_K_APP:
+  case PL_K_ENV:
+    first = 1;
+    count = cells - 1;
+    break;
+  case PL_K_LAW:
+    first = 2;
+    count = 2;
+    break;
+  case PL_K_THUNK:
+    first = 1;
+    count = 2;
+    break;
+  case PL_K_THKE:
+    first = 2;
+    count = cells - 2;
+    break;
+  case PL_K_IND:
+  case PL_K_BH:
+    first = 1;
+    count = 1;
+    break;
+  case PL_K_PIN: {
+    ax_assume(pl_pin_is_proxy(scan) && pl_hdr_meta(hdr) == 0 &&
+                  cells == PL_PIN_CELLS(0),
+              "canonical PIN appeared in a moving heap");
+    /* Mark span so GC2 Pause 1 always sees this proxy even if resolved later.
+     */
+    if (sp)
+      pl_old_span_mark_store_ref(sp);
+    else
+      pl_old_mark_store_ref(mc->h, scan);
+    pl_val target = pl_pin_proxy_target(scan);
+    if (target == 0) {
+      pl_val nv = pl_minor_forward(mc, (pl_val)scan[5]);
+      if (is_remset)
+        __atomic_store_n(&scan[5], nv, __ATOMIC_RELEASE);
+      else
+        scan[5] = nv;
+    } else {
+      if (is_remset)
+        __atomic_store_n(&scan[5], (pl_cell)0, __ATOMIC_RELEASE);
+      else
+        scan[5] = 0;
+    }
+    return;
+  }
+  default:
+    ax_abort("minor_scan: bad kind %d", (int)kind);
+  }
+  for (uint32_t i = first; i < first + count; i++) {
+    pl_val nv = pl_minor_forward(mc, (pl_val)scan[i]);
+    if (is_remset)
+      __atomic_store_n(&scan[i], nv, __ATOMIC_RELEASE);
+    else
+      scan[i] = nv;
+    if (store != NULL && !pl_is_nat63(nv) && pl_store_owns(store, nv)) {
+      if (sp)
+        pl_old_span_mark_store_ref(sp);
+      else
+        pl_old_mark_store_ref(mc->h, scan);
+    }
+  }
+}
+
+static pl_val pl_minor_live_update_target(pl_minor_ctx* mc, pl_val value) {
+  if (value == 0)
+    return 0;
+  uintptr_t addr = pl_addr(value);
+  if (addr < mc->nursery_lo || addr >= mc->nursery_hi)
+    return value; /* store or old-gen */
+  pl_cell* p = pl_ptr(value);
+  return pl_hdr_kind(p[0]) == PL_K_FWD ? (pl_val)p[1] : 0;
+}
+
+static void pl_minor_collect_update_targets(pl_minor_ctx* mc, pl_thread* th) {
+  size_t out = 0;
+  for (size_t i = 0; i < th->fsp; i++) {
+    pl_frame* fr = &th->fstack[i];
+    if (fr->kind != PL_F_UPD)
+      continue;
+    uint32_t previous_count = fr->argc;
+    size_t previous_base = fr->argbase;
+    pl_val first = pl_minor_live_update_target(mc, fr->a);
+    uint32_t count = first != 0;
+    size_t start = out;
+    for (uint32_t j = 1; j < previous_count; j++) {
+      pl_val value =
+          pl_minor_live_update_target(mc, th->ustack[previous_base + j - 1]);
+      if (value == 0)
+        continue;
+      if (count == 0)
+        first = value;
+      else
+        th->ustack[out++] = value;
+      count++;
+    }
+    fr->a = first;
+    fr->argbase = (uint32_t)start;
+    fr->argc = count;
+  }
+  th->usp = out;
+}
+
+static void pl_minor_collect(pl_thread* t, pl_heap* h, size_t need_cells,
+                             bool force_major) {
+#ifndef PL_CACHE_STATS
+  (void)t;
+#endif
+#ifndef NDEBUG
+  ax_assume(h->forbid_depth == 0, "collection inside a no-collect window (I1)");
+#endif
+  int trace = pl_gc_trace_level();
+  uint64_t t0 = trace ? pl_gc_mono_ns() : 0;
+  size_t before_used = (size_t)(h->free - h->from);
+
+  struct pl_old_heap* old = h->old;
+  pl_old_lock(old);
+  pl_old_promo_item** promo = pl_old_promo_buf(old);
+  if (*promo)
+    ax_arrsetlen(*promo, 0);
+
+  pl_minor_ctx mc = {
+      .h = h,
+      .old = old,
+      .nursery_lo = (uintptr_t)h->from,
+      .nursery_hi = (uintptr_t)h->free,
+      .promo = promo,
+#ifdef PL_CACHE_STATS
+      .thread = t,
+#endif
+  };
+#ifdef PL_CACHE_STATS
+  t->cache_stats.gc_collections++;
+#endif
+
+  for (size_t i = 0; i < h->nroots; i++)
+    h->roots[i].fn(pl_minor_visit, &mc, h->roots[i].ctx);
+  for (pl_thread* th = h->threads; th; th = th->gc2_next)
+    memset(th->op_memo, 0, sizeof(th->op_memo));
+
+  for (size_t r = 0; r < h->remset_n; r++) {
+    pl_cell* rp = h->remset[r];
+    pl_old_clear_rem_bit(old, rp);
+    pl_minor_scan_obj(&mc, rp, NULL, true);
+  }
+  h->remset_n = 0;
+
+  for (ptrdiff_t idx = 0; idx < ax_arrlen(*promo); idx++) {
+    pl_old_promo_item it = (*promo)[idx];
+    pl_minor_scan_obj(&mc, it.ptr, it.span, false);
+  }
+
+  for (size_t i = 0; i < h->nroots; i++)
+    if (h->roots[i].fn == pl_thread_roots)
+      pl_minor_collect_update_targets(&mc, h->roots[i].ctx);
+
+  pl_old_unlock(old);
+
+  /* Nursery is now 100% empty. Reuse the hot nursery buffer without madvise
+   * unless resizing to/from PL_NURSERY_TARGET_CELLS. */
+  if (h->to != NULL) {
+    pl_space_free(h->to, h->cells);
+    h->to = NULL;
+  }
+  size_t want = PL_NURSERY_TARGET_CELLS;
+  while (want < need_cells + 4096)
+    want *= 2;
+  if (h->cells != want) {
+    pl_space_free(h->from, h->cells);
+    h->from = pl_space_alloc(want);
+    h->cells = want;
+  }
+  h->free = h->from;
+  h->limit = h->from + h->cells;
+  h->live_cells = 0;
+
+  /* Drive Old-Gen concurrent SATB mark / remark / sweep state machine now that
+   * the nursery and remset are completely empty. */
+  pl_old_maybe_step_major(t, h, force_major);
+
+  if (trace) {
+    uint64_t t1 = pl_gc_mono_ns();
+    double ms = (double)(t1 - t0) / 1e6;
+    if (ms >= 0.5 || trace >= 2) {
+      fprintf(stderr,
+              "[GC-minor] dt=%.2fms promo=%.2fMB used=%.2fMB old_alloc=%.2fMB "
+              "old_live=%.2fMB\n",
+              ms,
+              (double)(mc.promoted_cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
+              (double)(before_used * sizeof(pl_cell)) / (1024.0 * 1024.0),
+              (double)pl_old_allocated_bytes(old) / (1024.0 * 1024.0),
+              (double)pl_old_live_bytes(old) / (1024.0 * 1024.0));
+    }
+  }
+}
+
 static void pl_gc_collect(pl_thread* t, pl_heap* h, size_t need_cells) {
+  if (h->old != NULL) {
+    pl_minor_collect(t, h, need_cells, false);
+    return;
+  }
+  int trace = pl_gc_trace_level();
+  uint64_t t0 = trace ? pl_gc_mono_ns() : 0;
+  size_t before_used = (size_t)(h->free - h->from);
+  size_t before_cells = h->cells;
   pl_gc_scavenge(t, h);
+  /* Upgrade to generational nursery + non-moving buddy/slab old generation once
+   * live data crosses PL_OLD_ACTIVATE_LIVE_CELLS (2 MiB). Tiny short-lived
+   * actor heaps stay in classic semispace with zero mmap/thread overhead. */
+  if (h->live_cells >= PL_OLD_ACTIVATE_LIVE_CELLS) {
+    (void)pl_old_new(h);
+    pl_minor_collect(t, h, need_cells, false);
+    return;
+  }
+  int resized = 0;
   /* Copying a large live set for less than one live-set of new allocation
    * causes long, frequent pauses. Grow at ceil(cells/2), with slack so the
    * next collection cannot immediately grow again for the same survivors. */
   if (h->live_cells >= h->cells - h->cells / 2 ||
-      need_cells > (size_t)(h->limit - h->free))
+      need_cells > (size_t)(h->limit - h->free)) {
     pl_gc_grow(t, h, need_cells);
+    resized = 1;
+  } else if (h->cells * sizeof(pl_cell) > ((size_t)64 << 20) &&
+             h->live_cells <= h->cells / 8) {
+    size_t want = pl_gc_target_cells(h->live_cells, need_cells,
+                                     ((size_t)64 << 20) / sizeof(pl_cell));
+    if (want < h->cells) {
+      pl_gc_resize(t, h, want);
+      resized = -1;
+    }
+  }
+  if (trace) {
+    uint64_t t1 = pl_gc_mono_ns();
+    double ms = (double)(t1 - t0) / 1e6;
+    if (ms >= 0.5 || trace >= 2) {
+      fprintf(stderr,
+              "[GC-local] dt=%.2fms live=%.2fMB used=%.2fMB cap=%.2fMB->%.2fMB "
+              "resized=%d\n",
+              ms, (double)(h->live_cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
+              (double)(before_used * sizeof(pl_cell)) / (1024.0 * 1024.0),
+              (double)(before_cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
+              (double)(h->cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
+              resized);
+    }
+  }
 }
 
 void pl_invariant_failed(const char* file, int line, const char* func,
@@ -652,12 +1011,24 @@ size_t pl_gc_headroom(pl_thread* t) {
 }
 
 size_t pl_gc_live_cells(pl_heap* h) {
+  if (h->old != NULL) {
+    size_t old_b = pl_old_live_bytes(h->old);
+    if (old_b == 0)
+      old_b = pl_old_allocated_bytes(h->old);
+    return h->live_cells + old_b / sizeof(pl_cell);
+  }
   return h->live_cells;
 }
 
 bool pl_gc_collect_if_pressure(pl_thread* t, size_t allocation_floor_cells) {
   pl_heap* h = t->heap;
   size_t used_cells = (size_t)(h->free - h->from);
+  if (h->old != NULL) {
+    if (used_cells == 0 || used_cells < allocation_floor_cells)
+      return false;
+    pl_minor_collect(t, h, 0, false);
+    return true;
+  }
   ax_assume(used_cells >= h->live_cells,
             "heap frontier precedes last live-set size");
   size_t allocated_cells = used_cells - h->live_cells;
@@ -676,7 +1047,15 @@ void pl_gc_collect_now(pl_thread* t) {
 
 void pl_gc_trim(pl_thread* t) {
   pl_heap* h = t->heap;
+  if (h->old != NULL) {
+    pl_minor_collect(t, h, 0, true);
+    return;
+  }
   pl_gc_collect(t, h, 0);
+  if (h->old != NULL) {
+    pl_minor_collect(t, h, 0, true);
+    return;
+  }
   size_t want = pl_gc_target_cells(h->live_cells, 0, 4096);
   if (want >= h->cells)
     return;

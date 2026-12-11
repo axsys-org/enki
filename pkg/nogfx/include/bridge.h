@@ -28,6 +28,27 @@ size_t ng_handle_charge(const ng_handle* handle);
 /* UI owner only. Collection merely queues native releases. */
 void ng_poll(void);
 void ng_shutdown(uintptr_t session);
+/* Designates the calling thread as the nogfx Render/VM owner thread.
+ * When set, render-thread affinity checks match this thread instead of the
+ * OS main thread, enabling AppKit/UIKit/SDL windowing on the OS main thread
+ * while Metal + the VM root actor run on a dedicated render thread. */
+void ng_set_render_thread(void);
+void ng_clear_render_thread(void);
+bool ng_is_render_thread(void);
+/* True between a completed GfxAcquire and GfxSubmitAndPresent/GfxSubmit so the
+ * scheduler avoids triggering non-forced GC2 pauses while holding a drawable.
+ */
+bool ng_in_frame(void);
+/* macOS split-thread host API:
+ * 1. Call ng_os_main_prepare() on the OS main thread before spawning the
+ *    Render/VM thread (which calls ng_set_render_thread()).
+ * 2. Call ng_os_main_run() on the OS main thread to pump AppKit/SDL events
+ *    into active si_host queues (waking the executor via er_gfx_wake()) and
+ *    service SDL_RunOnMainThread requests until ng_os_main_stop() is called. */
+void ng_os_main_prepare(void);
+void ng_os_main_run(void);
+void ng_os_main_stop(void);
+void ng_set_wake_callback(void (*fn)(void));
 #ifdef __cplusplus
 }
 #endif

@@ -9,11 +9,14 @@
 
 #define BB_BAR_LIMIT ((size_t)16 << 20)
 static const char buffer_type;
-/* Lock order: buffer mutex, then graphics mutex. Graphics never calls back
- * into buffers. No PLAN allocation occurs while this mutex is held. */
-static pthread_mutex_t buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Lock order: per-session buffer mutex, then graphics mutex. Graphics never
+ * calls back into buffers. No PLAN allocation occurs while a session mutex is
+ * held. Every buffer belongs immutably to one thread's session, so distinct
+ * actors pack/build buffers concurrently with zero lock contention. */
+static _Thread_local pthread_mutex_t* borrowed_mu;
 typedef struct buffer buffer;
 typedef struct {
+  pthread_mutex_t mu;
   size_t limit, budget, used, refs;
   buffer* first;
 } session;
@@ -30,6 +33,10 @@ static session* get_session(pl_thread* t) {
     session* s = calloc(1, sizeof(*s));
     if (!s)
       return NULL;
+    if (pthread_mutex_init(&s->mu, NULL) != 0) {
+      free(s);
+      return NULL;
+    }
     s->limit = (size_t)64 << 20;
     s->budget = (size_t)256 << 20;
     s->refs = 1;
@@ -46,8 +53,8 @@ static void close_buffer(buffer* b) {
 }
 static void drop_buffer(void* ptr) {
   buffer* b = ptr;
-  pthread_mutex_lock(&buffer_mutex);
   session* s = b->owner;
+  pthread_mutex_lock(&s->mu);
   close_buffer(b);
   if (b->prev)
     b->prev->next = b->next;
@@ -56,31 +63,39 @@ static void drop_buffer(void* ptr) {
   if (b->next)
     b->next->prev = b->prev;
   free(b);
-  if (!--s->refs)
+  bool dead = (--s->refs == 0);
+  pthread_mutex_unlock(&s->mu);
+  if (dead) {
+    pthread_mutex_destroy(&s->mu);
     free(s);
-  pthread_mutex_unlock(&buffer_mutex);
+  }
 }
 void pl_buffer_shutdown(pl_thread* t) {
-  pthread_mutex_lock(&buffer_mutex);
   session* s = t->buffer_session;
   if (s) {
+    pthread_mutex_lock(&s->mu);
     for (buffer* b = s->first; b; b = b->next)
       close_buffer(b);
-    if (!--s->refs)
-      free(s);
+    bool dead = (--s->refs == 0);
     t->buffer_session = NULL;
+    pthread_mutex_unlock(&s->mu);
+    if (dead) {
+      pthread_mutex_destroy(&s->mu);
+      free(s);
+    }
   }
-  pthread_mutex_unlock(&buffer_mutex);
 }
 bool pl_buffer_set_limits(pl_thread* t, size_t per_buffer, size_t per_session) {
-  pthread_mutex_lock(&buffer_mutex);
   session* s = get_session(t);
-  bool ok = s && !s->first && per_buffer <= per_session;
+  if (!s)
+    return false;
+  pthread_mutex_lock(&s->mu);
+  bool ok = !s->first && per_buffer <= per_session;
   if (ok) {
     s->limit = per_buffer;
     s->budget = per_session;
   }
-  pthread_mutex_unlock(&buffer_mutex);
+  pthread_mutex_unlock(&s->mu);
   return ok;
 }
 static buffer* unwrap(pl_val v) {
@@ -105,32 +120,53 @@ static bool range(size_t length, size_t off, size_t n) {
 }
 const char* pl_buffer_borrow(pl_thread* t, pl_val v, size_t off, size_t n,
                              const uint8_t** bytes) {
-  pthread_mutex_lock(&buffer_mutex);
   buffer* b = unwrap(v);
-  const char* err = t->rplan_no_resources ? "unavailable" : check(t, b, false);
+  session* s = t->buffer_session;
+  if (t->rplan_no_resources)
+    return "unavailable";
+  if (!b)
+    return "argument";
+  if (!s || b->owner != s)
+    return "owner";
+  pthread_mutex_lock(&s->mu);
+  const char* err = check(t, b, false);
   if (!err && !range(b->length, off, n))
     err = "bounds";
-  if (err)
-    pthread_mutex_unlock(&buffer_mutex);
-  else
+  if (err) {
+    pthread_mutex_unlock(&s->mu);
+  } else {
+    borrowed_mu = &s->mu;
     *bytes = b->bytes ? b->bytes + off : NULL;
+  }
   return err;
 }
 const char* pl_buffer_borrow_all(pl_thread* t, pl_val v, const uint8_t** bytes,
                                  size_t* length) {
-  pthread_mutex_lock(&buffer_mutex);
   buffer* b = unwrap(v);
-  const char* err = t->rplan_no_resources ? "unavailable" : check(t, b, false);
-  if (err)
-    pthread_mutex_unlock(&buffer_mutex);
-  else {
+  session* s = t->buffer_session;
+  if (t->rplan_no_resources)
+    return "unavailable";
+  if (!b)
+    return "argument";
+  if (!s || b->owner != s)
+    return "owner";
+  pthread_mutex_lock(&s->mu);
+  const char* err = check(t, b, false);
+  if (err) {
+    pthread_mutex_unlock(&s->mu);
+  } else {
+    borrowed_mu = &s->mu;
     *bytes = b->bytes;
     *length = b->length;
   }
   return err;
 }
 void pl_buffer_release(void) {
-  pthread_mutex_unlock(&buffer_mutex);
+  if (borrowed_mu) {
+    pthread_mutex_t* mu = borrowed_mu;
+    borrowed_mu = NULL;
+    pthread_mutex_unlock(mu);
+  }
 }
 
 static bool row_size(pl_val v, size_t* n) {
@@ -530,13 +566,19 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
     pl_val bds = at(pr, 2);
     pl_val col = at(pr, 3);
     const char* err = NULL;
-    if (!err) err = bb_put_f32(s, dst + 48, at(m, 0)); /* a */
-    if (!err) err = bb_put_f32(s, dst + 52, at(m, 2)); /* c */
-    if (!err) err = bb_put_f32(s, dst + 56, at(m, 4)); /* tx */
+    if (!err)
+      err = bb_put_f32(s, dst + 48, at(m, 0)); /* a */
+    if (!err)
+      err = bb_put_f32(s, dst + 52, at(m, 2)); /* c */
+    if (!err)
+      err = bb_put_f32(s, dst + 56, at(m, 4)); /* tx */
     put_uint(dst + 60, 0, 4);
-    if (!err) err = bb_put_f32(s, dst + 64, at(m, 1)); /* b */
-    if (!err) err = bb_put_f32(s, dst + 68, at(m, 3)); /* d */
-    if (!err) err = bb_put_f32(s, dst + 72, at(m, 5)); /* ty */
+    if (!err)
+      err = bb_put_f32(s, dst + 64, at(m, 1)); /* b */
+    if (!err)
+      err = bb_put_f32(s, dst + 68, at(m, 3)); /* d */
+    if (!err)
+      err = bb_put_f32(s, dst + 72, at(m, 5)); /* ty */
     put_uint(dst + 76, 0, 4);
     for (size_t k = 0; k < 4 && !err; k++)
       err = bb_put_f32(s, dst + 80 + 4 * k, at(bds, k));
@@ -557,13 +599,19 @@ static const char* pack_primitives(buffer* b, pl_val d, uint64_t* out_end_off,
       pl_val inv = at(cl, 0);
       pl_val rect = at(cl, 1);
       uint8_t* cdst = dst + 128u + 48u * ci;
-      if (!err) err = bb_put_f32(s, cdst + 0, at(inv, 0));
-      if (!err) err = bb_put_f32(s, cdst + 4, at(inv, 2));
-      if (!err) err = bb_put_f32(s, cdst + 8, at(inv, 4));
+      if (!err)
+        err = bb_put_f32(s, cdst + 0, at(inv, 0));
+      if (!err)
+        err = bb_put_f32(s, cdst + 4, at(inv, 2));
+      if (!err)
+        err = bb_put_f32(s, cdst + 8, at(inv, 4));
       put_uint(cdst + 12, 0, 4);
-      if (!err) err = bb_put_f32(s, cdst + 16, at(inv, 1));
-      if (!err) err = bb_put_f32(s, cdst + 20, at(inv, 3));
-      if (!err) err = bb_put_f32(s, cdst + 24, at(inv, 5));
+      if (!err)
+        err = bb_put_f32(s, cdst + 16, at(inv, 1));
+      if (!err)
+        err = bb_put_f32(s, cdst + 20, at(inv, 3));
+      if (!err)
+        err = bb_put_f32(s, cdst + 24, at(inv, 5));
       put_uint(cdst + 28, 0, 4);
       if (app_arity(rect, 4)) {
         for (size_t k = 0; k < 4 && !err; k++)
@@ -766,7 +814,12 @@ pl_val pl_buffer_call(pl_thread* t, const char* name, pl_val h, pl_val d) {
   bool has_pack_offs = false;
   uint64_t pack_end_off = 0;
   const char* err = NULL;
-  pthread_mutex_lock(&buffer_mutex);
+  session* s = get_session(t);
+  if (!s) {
+    t->vsp = base;
+    return pl_buffer_failure(t, "allocation");
+  }
+  pthread_mutex_lock(&s->mu);
   size_t nh = 0, off = 0, count = 0, width = 0, source = 0;
   uint64_t value = 0;
   bool create = !strcmp(name, "BufferCreate"),
@@ -785,8 +838,6 @@ pl_val pl_buffer_call(pl_thread* t, const char* name, pl_val h, pl_val d) {
     REQUIRE(from ? bar_size(at(d, 0), &count) : size_value(at(d, 0), &count),
             "argument");
     REQUIRE(!from || count <= BB_BAR_LIMIT, "limit");
-    session* s = get_session(t);
-    REQUIRE(s, "allocation");
     created = calloc(1, sizeof(*created));
     REQUIRE(created, "allocation");
     created->owner = s;
@@ -912,9 +963,9 @@ pl_val pl_buffer_call(pl_thread* t, const char* name, pl_val h, pl_val d) {
     err = "argument";
 done:
   /* Only the live input resource is charged here, never an unrooted alias. */
-  if (b && b->owner == t->buffer_session)
+  if (b && b->owner == s)
     pl_store_gc_charge(pl_heap_store(t->heap), at(h, 0), b->capacity);
-  pthread_mutex_unlock(&buffer_mutex);
+  pthread_mutex_unlock(&s->mu);
   if (err) {
     free(pack_offs);
     t->vsp = base;
@@ -936,9 +987,9 @@ done:
   } else if (snapshot) {
     pl_vpush(t, pl_nat_from_bytes(t, snapshot, snap_len));
     free(snapshot);
-    pthread_mutex_lock(&buffer_mutex);
-    b->owner->used -= snap_len;
-    pthread_mutex_unlock(&buffer_mutex);
+    pthread_mutex_lock(&s->mu);
+    s->used -= snap_len;
+    pthread_mutex_unlock(&s->mu);
   } else if (numbers_n) {
     for (size_t i = 0; i < numbers_n; i++) {
       uint8_t raw[8];

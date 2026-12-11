@@ -1,4 +1,0 @@
-(#bind tests (#module runtime-compiler-tests))
-(#bind std (#module std))
-(#import std)
-(Print "CLIM runtime-compiler passed")

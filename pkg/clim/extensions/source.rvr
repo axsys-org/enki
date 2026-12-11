@@ -1,1 +1,0 @@
-[["source-summary" "Presenter" [source-type] ["Summary"] 0 (lambda (ref view) [(strcat ["LIVE: " (_3 (_0 ref))]) []])]]

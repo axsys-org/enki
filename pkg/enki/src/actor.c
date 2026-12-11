@@ -21,6 +21,18 @@
 #include "plan/nat.h"
 #include "plan/rplan.h"
 #include "plan/nogfx.h"
+#ifdef PL_NOGFX
+extern void ng_set_wake_callback(void (*fn)(void));
+extern bool ng_in_frame(void);
+#endif
+
+static inline void er_gc2_poll(pl_store* s) {
+#ifdef PL_NOGFX
+  if (ng_in_frame())
+    return;
+#endif
+  (void)pl_store_gc_poll(s);
+}
 
 /* Defined with the event-log helpers below; ReadFolder service appears in
  * the scheduler section above that implementation. */
@@ -822,6 +834,7 @@ void er_gfx_wake(void) {
   er_mt_executor* ex = er_gfx_wake_ex;
   if (ex != NULL) {
     pthread_mutex_lock(&ex->sys->mu);
+    ex->gfx_wake_gen++;
     pthread_cond_signal(&ex->controller_cv);
     pthread_mutex_unlock(&ex->sys->mu);
   }
@@ -926,7 +939,7 @@ er_run_reason er_scheduler_run(er_scheduler* sys) {
   pl_store_mutator_enter(sys->store);
   for (;;) {
     pl_store_mutator_leave(sys->store);
-    (void)pl_store_gc_poll(sys->store);
+    er_gc2_poll(sys->store);
     pl_store_mutator_enter(sys->store);
     er_gfx_pump(sys, false);
     er_http_pump(sys);
@@ -1123,7 +1136,7 @@ static void* er_mt_worker_main(void* arg) {
         bool pumped = er_http_mt_pump(sys);
         pthread_mutex_unlock(&sys->mu);
         pl_store_mutator_leave(sys->store);
-        (void)pl_store_gc_poll(sys->store);
+        er_gc2_poll(sys->store);
         pthread_mutex_lock(&sys->mu);
         w->holds_mu = true;
         ex->busy_workers--;
@@ -1158,7 +1171,7 @@ static void* er_mt_worker_main(void* arg) {
     w->holds_mu = false;
     pthread_mutex_unlock(&sys->mu);
     pl_store_mutator_leave(sys->store);
-    (void)pl_store_gc_poll(sys->store);
+    er_gc2_poll(sys->store);
     pthread_mutex_lock(&sys->mu);
     w->holds_mu = true;
     ex->busy_workers--;
@@ -1264,10 +1277,14 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   er_mt_wake_all_locked(ex);
   er_mt_maybe_complete_locked(ex);
   while (ex->running) {
+    uint64_t wake_gen = ex->gfx_wake_gen;
     er_gfx_pump(sys, true);
     er_mt_maybe_complete_locked(ex);
-    if (ex->running)
+    if (ex->running) {
+      if (ex->gfx_wake_gen != wake_gen)
+        continue;
       er_controller_wait(ex);
+    }
   }
   er_run_reason out = ex->reason;
   ex->entered = false;
@@ -1291,7 +1308,7 @@ er_drive_status er_scheduler_drive(er_scheduler* sys, er_actor* root) {
   pl_store_mutator_enter(sys->store);
   for (;;) {
     pl_store_mutator_leave(sys->store);
-    (void)pl_store_gc_poll(sys->store);
+    er_gc2_poll(sys->store);
     pl_store_mutator_enter(sys->store);
     er_gfx_pump(sys, false);
     er_http_pump(sys);
@@ -1356,15 +1373,24 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
   pthread_mutex_lock(&er_gfx_wake_mu);
   er_gfx_wake_ex = ex;
   pthread_mutex_unlock(&er_gfx_wake_mu);
+#ifdef PL_NOGFX
+  ng_set_wake_callback(er_gfx_wake);
+#endif
   pthread_mutex_lock(&sys->mu);
   (void)er_remove_from_queue(sys, root);
   root->status = ER_ACTOR_RUNNABLE;
   er_mt_wake_all_locked(ex);
+  uint32_t gfx_pump_skip = 0;
   for (;;) {
-    er_gfx_pump(sys, true);
+    uint64_t wake_gen = ex->gfx_wake_gen;
+    if (sys->gfx_pending_n > 0 || root->status != ER_ACTOR_RUNNABLE ||
+        ++gfx_pump_skip >= 256) {
+      gfx_pump_skip = 0;
+      er_gfx_pump(sys, true);
+    }
     if (root->status == ER_ACTOR_RUNNABLE) {
       pthread_mutex_unlock(&sys->mu);
-      (void)pl_store_gc_poll(sys->store);
+      er_gc2_poll(sys->store);
       pl_store_mutator_enter(sys->store);
       gc2_active = true;
       pl_run_status s = pl_thread_run(root->t, sys->cfg.root_quantum);
@@ -1376,12 +1402,24 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       case PL_RUN_DONE:
         out = ER_DRIVE_DONE;
         goto done;
-      case PL_RUN_EXN:
+      case PL_RUN_EXN: {
+        size_t dn = 0;
+        char* ds = pl_show(ax_allocator_system(), root->t->exn, &dn);
+        fprintf(stderr, "[enki] root actor exception: %s (%.*s)\n",
+                root->t->exn_msg ? root->t->exn_msg : "PLAN exception",
+                (int)(dn > 512 ? 512 : dn), ds ? ds : "");
+        fflush(stderr);
+        if (ds)
+          ax_free(ax_allocator_system(), ds);
         out = ER_DRIVE_EXN;
         goto done;
+      }
       case PL_RUN_BLOCKED:
         er_service(sys, root, true);
         if (root->status == ER_ACTOR_CRASHED) {
+          fprintf(stderr, "[enki] root actor crashed: %s\n",
+                  root->t->exn_msg ? root->t->exn_msg : "actor crash");
+          fflush(stderr);
           er_root_unwind(root);
           out = ER_DRIVE_EXN;
           goto done;
@@ -1418,6 +1456,8 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       continue;
     }
 
+    if (ex->gfx_wake_gen != wake_gen)
+      continue;
     er_controller_wait(ex);
   }
 

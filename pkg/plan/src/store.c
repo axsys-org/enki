@@ -643,6 +643,8 @@ pl_val pl_store_intern_get(pl_store* s, const uint8_t hash[32]) {
   memcpy(k.b, hash, 32);
   ptrdiff_t i = ax_hmgeti(s->intern, k);
   pl_val value = i < 0 ? 0 : s->intern[i].value;
+  if (value)
+    pl_gc2_satb_keep(s, value);
   pl_store_unlock(s);
   return value;
 }
@@ -1428,6 +1430,7 @@ void pl_store_register_canonical(pl_store* s, pl_val pin) {
               "register_canonical: intern table retained a moving PIN");
     ax_assume(existing == pin,
               "register_canonical: duplicate canonical PIN for one hash");
+    pl_gc2_satb_keep(s, existing);
     pl_store_unlock(s);
     return; /* idempotent registration of the same representative */
   }
@@ -1577,10 +1580,37 @@ void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
     }
   }
   /* Native images are terminals, but their process-local code slots aren't. */
-  for (ptrdiff_t i = 0; i < ax_arrlen(s->pins); i++) {
-    uintptr_t p = pl_addr(s->pins[i]);
-    if (p >= s->native_lo && p < s->native_hi)
-      visit_code(pl_pin_code(pl_ptr(s->pins[i])), ctx);
+  if (s->native_lo < s->native_hi) {
+    for (ptrdiff_t i = 0; i < ax_arrlen(s->pins); i++) {
+      uintptr_t p = pl_addr(s->pins[i]);
+      if (p >= s->native_lo && p < s->native_hi)
+        visit_code(pl_pin_code(pl_ptr(s->pins[i])), ctx);
+    }
+  }
+}
+
+void pl_store_gc_roots_delta(pl_store* s, ptrdiff_t codes_from,
+                             pl_root_visit visit,
+                             void (*visit_code)(const pl_code*, void*),
+                             void* ctx) {
+  visit(&s->ix0_expr, ctx);
+  visit(&s->ix1_expr, ctx);
+  for (ptrdiff_t i = codes_from; i < ax_arrlen(s->codes); i++)
+    visit_code(s->codes[i], ctx);
+  if (s->lawblk) {
+    for (size_t k = 0; k < s->lawblk->cap; k++) {
+      if (!s->lawblk->slots[k].law)
+        continue;
+      visit(&s->lawblk->slots[k].law, ctx);
+      visit_code(s->lawblk->slots[k].code, ctx);
+    }
+  }
+  if (s->native_lo < s->native_hi) {
+    for (ptrdiff_t i = 0; i < ax_arrlen(s->pins); i++) {
+      uintptr_t p = pl_addr(s->pins[i]);
+      if (p >= s->native_lo && p < s->native_hi)
+        visit_code(pl_pin_code(pl_ptr(s->pins[i])), ctx);
+    }
   }
 }
 
@@ -1646,6 +1676,7 @@ void pl_store_free(pl_store* s) {
     pl_thread_free(s->compiler_t);
   if (s->compiler_h != NULL)
     pl_heap_free(s->compiler_h);
+  pl_store_gc_wait(s);
   pl_store_invalidate_code_locked(s);
   pl_store_free_code(s);
   for (ptrdiff_t i = 0; i < ax_arrlen(s->lawblk_retired); i++)

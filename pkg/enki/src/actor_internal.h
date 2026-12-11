@@ -131,6 +131,7 @@ struct er_mt_executor {
   bool entered;        /* a run/drive API call is in progress */
   bool running;        /* workers may execute this generation */
   bool shutdown;
+  uint64_t gfx_wake_gen; /* bumped by er_gfx_wake under sys->mu */
   er_run_reason reason;
 };
 
