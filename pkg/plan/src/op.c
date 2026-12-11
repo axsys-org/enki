@@ -361,10 +361,14 @@ static int nat_cmp_args(pl_thread* t, size_t ab) {
   return pl_nat_cmp(ARG(0), ARG(1));
 }
 static pl_val op_eq(pl_thread* t, size_t ab) {
-  return nat_cmp_args(t, ab) == 0 ? 1 : 0;
+  COERCE(0);
+  COERCE(1);
+  return pl_nat_eq(ARG(0), ARG(1)) ? 1 : 0;
 }
 static pl_val op_ne(pl_thread* t, size_t ab) {
-  return nat_cmp_args(t, ab) != 0 ? 1 : 0;
+  COERCE(0);
+  COERCE(1);
+  return pl_nat_eq(ARG(0), ARG(1)) ? 0 : 1;
 }
 static pl_val op_lt(pl_thread* t, size_t ab) {
   return nat_cmp_args(t, ab) < 0 ? 1 : 0;
@@ -2089,6 +2093,10 @@ const pl_opdesc pl_ops[] = {
                pl_op83_bip340_tweak_secret_key),
     OP83_LOCAL("Bip340TweakPublicKey", 2, 0b11,
                pl_op83_bip340_tweak_public_key),
+    /* Ed25519 scalar addition (scap / scas): indices 165 and 166, before the
+     * Mesa range. */
+    OP83_LOCAL("Ed25519AddScalarPub", 2, 0b11, pl_op83_ed25519_add_scalar_pub),
+    OP83_LOCAL("Ed25519AddScalarSec", 2, 0b11, pl_op83_ed25519_add_scalar_sec),
 /* Mesa: handle row elements use host observation; data is normal. */
 #define MESA_OP(name)                                                          \
   {83, 0, name, 2, 0, 0b10, 0, 0b1, true, false, pl_op83_mesa},
@@ -2195,8 +2203,8 @@ static const uint16_t pl_op82_argc3[] = {120, 123};
 static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,
                                          136, 142, 144, 147, 148, 149,
                                          150, 151, 157, 158, 159, 160};
-static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140,
-                                         143, 152, 154, 163, 164};
+static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140, 143,
+                                         152, 154, 163, 164, 165, 166};
 static const uint16_t pl_op83_argc3[] = {138, 161, 162};
 static const uint16_t pl_op83_argc4[] = {131, 153, 155, 156};
 

@@ -60,6 +60,7 @@ typedef struct er_config {
   /* MT adopted-root fuel per slice (>= 2).  Zero reads ENKI_ROOT_QUANTUM,
    * then conservatively inherits quantum when the variable is unset. */
   uint64_t root_quantum;
+  pl_file_mounts file_mounts; /* shared with spawned actors */
 } er_config;
 
 er_scheduler* er_scheduler_new(pl_store* store, er_config cfg);

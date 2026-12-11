@@ -158,27 +158,74 @@ static bool rp_path_under_root(const char* root, const char* path) {
   return strncmp(path, root, rn) == 0 && (path[rn] == '\0' || path[rn] == '/');
 }
 
-static bool rp_resolve_read_path(pl_thread* t, const char* arg_path,
+/* Canonical virtual names have one leading slash. Never walk through ".."
+ * when selecting a mount, even if the resulting path would be inside it. */
+static char* rp_virtual_path(const char* path) {
+  char* name = malloc(strlen(path) + 2);
+  ax_assume(name != NULL, "oom");
+  size_t n = 0;
+  while (*path) {
+    if (*path == '/') {
+      path++;
+      continue;
+    }
+    size_t len = strcspn(path, "/");
+    if (len == 2 && memcmp(path, "..", 2) == 0) {
+      free(name);
+      return NULL;
+    }
+    if (len != 1 || *path != '.') {
+      name[n++] = '/';
+      memcpy(name + n, path, len);
+      n += len;
+    }
+    path += len;
+  }
+  if (!n)
+    name[n++] = '/';
+  name[n] = 0;
+  return name;
+}
+
+bool pl_rplan_mount_allowed(pl_file_mounts mounts, const char* prefix) {
+  char* name = rp_virtual_path(prefix);
+  bool valid = name && strcmp(prefix, name) == 0;
+  free(name);
+  for (size_t i = 0; valid && i < mounts.count; i++) {
+    const char* other = mounts.entries[i].prefix;
+    valid = !rp_path_under_root(other, prefix) &&
+            !rp_path_under_root(prefix, other);
+  }
+  return valid;
+}
+
+/* name is canonical. The suffix is relative to the selected physical root. */
+static const pl_file_mount*
+rp_find_mount(pl_file_mounts mounts, const char* name, const char** suffix) {
+  for (size_t i = mounts.count; i > 0; i--) {
+    const pl_file_mount* m = &mounts.entries[i - 1];
+    if (rp_path_under_root(m->prefix, name)) {
+      const char* rest = name + strlen(m->prefix);
+      *suffix = *rest == '/' ? rest + 1 : rest;
+      return m;
+    }
+  }
+  return NULL;
+}
+
+static bool rp_resolve_read_path(const char* root, const char* arg_path,
                                  char** out_path) {
-  if (t->rplan_file_root_c == NULL || t->rplan_file_root_c[0] == '\0') {
+  if (!root) {
     *out_path = rp_strdup(arg_path);
     return true;
   }
-
-  char* root = realpath(t->rplan_file_root_c, NULL);
-  if (root == NULL)
-    return false;
-
   char* joined = rp_join_path(root, arg_path);
   char* resolved = realpath(joined, NULL);
   free(joined);
-  if (resolved == NULL || !rp_path_under_root(root, resolved)) {
-    free(root);
+  if (!resolved || !rp_path_under_root(root, resolved)) {
     free(resolved);
     return false;
   }
-
-  free(root);
   *out_path = resolved;
   return true;
 }
@@ -200,33 +247,28 @@ static bool rp_split_write_path(const char* arg_path, char** out_dir,
   return ok;
 }
 
-static bool rp_resolve_write_path(pl_thread* t, const char* arg_path,
+static bool rp_resolve_write_path(const char* root, const char* arg_path,
                                   char** out_path) {
   char* dir_path = NULL;
   char* base_path = NULL;
   char* resolved_dir = NULL;
   char* candidate = NULL;
   char* resolved_target = NULL;
-  char* root = NULL;
   bool res = false;
 
   if (!rp_split_write_path(arg_path, &dir_path, &base_path))
     goto cleanup;
 
-  if (!rp_resolve_read_path(t, dir_path, &resolved_dir))
+  if (!rp_resolve_read_path(root, dir_path, &resolved_dir))
     goto cleanup;
 
   candidate = rp_join_path(resolved_dir, base_path);
-  if (t->rplan_file_root_c == NULL || t->rplan_file_root_c[0] == '\0') {
+  if (!root) {
     *out_path = candidate;
     candidate = NULL;
     res = true;
     goto cleanup;
   }
-
-  root = realpath(t->rplan_file_root_c, NULL);
-  if (root == NULL)
-    goto cleanup;
 
   errno = 0;
   resolved_target = realpath(candidate, NULL);
@@ -254,14 +296,32 @@ cleanup:
   free(resolved_dir);
   free(candidate);
   free(resolved_target);
-  free(root);
   return res;
 }
 
 bool pl_rplan_resolve_path(pl_thread* t, const char* path, bool writing,
                            char** out) {
-  return writing ? rp_resolve_write_path(t, path, out)
-                 : rp_resolve_read_path(t, path, out);
+  char* owned = NULL;
+  const char* root = NULL;
+  if (t->rplan_file_mounts.count) {
+    owned = rp_virtual_path(path);
+    const pl_file_mount* m =
+        owned ? rp_find_mount(t->rplan_file_mounts, owned, &path) : NULL;
+    if (!m || (writing && !*path)) {
+      free(owned);
+      return false;
+    }
+    root = m->root;
+  } else if (t->rplan_file_root_c && *t->rplan_file_root_c) {
+    owned = realpath(t->rplan_file_root_c, NULL);
+    if (!owned)
+      return false;
+    root = owned;
+  }
+  bool ok = writing ? rp_resolve_write_path(root, path, out)
+                    : rp_resolve_read_path(root, path, out);
+  free(owned);
+  return ok;
 }
 
 /* bytesBar: the data bytes followed by a 0x01 terminator. */
@@ -361,7 +421,7 @@ pl_val pl_op82_print(pl_thread* t, size_t ab) {
 pl_val pl_op82_read_file(pl_thread* t, size_t ab) {
   char* arg_path = rp_nat_path(rp_want_nat(t, ARG(0)));
   char* path = NULL;
-  if (!rp_resolve_read_path(t, arg_path, &path)) {
+  if (!pl_rplan_resolve_path(t, arg_path, false, &path)) {
     free(arg_path);
     return 0;
   }
@@ -394,7 +454,7 @@ pl_val pl_op82_read_file(pl_thread* t, size_t ab) {
 pl_val pl_rplan_read_bat(pl_thread* t, pl_val path_v) {
   char* arg = rp_nat_path(rp_want_nat(t, path_v));
   char* path = NULL;
-  bool resolved = rp_resolve_read_path(t, arg, &path);
+  bool resolved = pl_rplan_resolve_path(t, arg, false, &path);
   free(arg);
   if (!resolved)
     return 0;
@@ -538,12 +598,48 @@ static pl_val rp_folder_row(pl_thread* t, const rp_folder_item* items,
   return row;
 }
 
-pl_val pl_rplan_read_folder(pl_thread* t, pl_val path_v) {
+/* List the next component of each descendant mount. Sibling mounts such as
+ * /src/app and /src/lib contribute a single "src" entry to /. */
+static bool rp_virtual_folder(pl_thread* t, const char* path, pl_val* out) {
+  pl_file_mounts mounts = t->rplan_file_mounts;
+  char* name = rp_virtual_path(path);
+  if (!name)
+    return false;
+  rp_folder_item* items = calloc(mounts.count, sizeof(*items));
+  ax_assume(items != NULL, "oom");
+  size_t n = 0;
+  for (size_t i = mounts.count; i > 0; i--) {
+    const char* prefix = mounts.entries[i - 1].prefix;
+    if (!rp_path_under_root(name, prefix) || strcmp(name, prefix) == 0)
+      continue;
+    const char* child = prefix + strlen(name);
+    if (*child == '/')
+      child++;
+    size_t len = strcspn(child, "/");
+    size_t j = 0;
+    while (j < n && (strlen(items[j].name) != len ||
+                     memcmp(items[j].name, child, len) != 0))
+      j++;
+    if (j == n) {
+      items[n].name = strndup(child, len);
+      ax_assume(items[n].name != NULL, "oom");
+      items[n++].is_folder = true;
+    }
+  }
+  free(name);
+  if (n > 0)
+    *out = rp_folder_row(t, items, (uint32_t)n);
+  rp_folder_items_free(items, n);
+  return n > 0;
+}
+
+bool pl_rplan_read_folder(pl_thread* t, pl_val path_v, pl_val* out) {
   char* arg_path = rp_nat_path(rp_want_nat(t, path_v));
   char* path = NULL;
-  if (!rp_resolve_read_path(t, arg_path, &path)) {
+  if (!pl_rplan_resolve_path(t, arg_path, false, &path)) {
+    bool ok = t->rplan_file_mounts.count && rp_virtual_folder(t, arg_path, out);
     free(arg_path);
-    return 0;
+    return ok;
   }
   free(arg_path);
 
@@ -552,16 +648,16 @@ pl_val pl_rplan_read_folder(pl_thread* t, pl_val path_v) {
   bool ok = rp_folder_items_read(path, &items, &n);
   free(path);
   if (!ok)
-    return 0;
-  pl_val out = rp_folder_row(t, items, (uint32_t)n);
+    return false;
+  *out = rp_folder_row(t, items, (uint32_t)n);
   rp_folder_items_free(items, n);
-  return out;
+  return true;
 }
 
 pl_val pl_op82_write_file(pl_thread* t, size_t ab) {
   char* arg_path = rp_nat_path(rp_want_nat(t, ARG(0)));
   char* path = NULL;
-  bool res = rp_resolve_write_path(t, arg_path, &path);
+  bool res = pl_rplan_resolve_path(t, arg_path, true, &path);
   if (!res) {
     fprintf(stderr, "Failed to canonise %s\n", arg_path);
     free(arg_path);
@@ -590,7 +686,7 @@ pl_val pl_op82_write_file(pl_thread* t, size_t ab) {
 pl_val pl_op82_stamp(pl_thread* t, size_t ab) {
   char* arg_path = rp_nat_path(rp_want_nat(t, ARG(0)));
   char* path;
-  bool resolved = rp_resolve_read_path(t, arg_path, &path);
+  bool resolved = pl_rplan_resolve_path(t, arg_path, false, &path);
   free(arg_path);
   if (!resolved) {
     return 0;
@@ -1372,6 +1468,126 @@ pl_val pl_op83_ed25519_verify(pl_thread* t, size_t ab) {
   return rc == 0 ? 1 : 0;
 }
 
+/* RFC 8032 section 5.1.3 canonical compressed point check: reject y >= p
+ * (p = 2^255 - 19) and reject x == 0 with negative sign bit (y == 1 or
+ * y == p - 1 with bit 255 set). */
+static bool rp_ed25519_point_is_canonical(const uint8_t pk[32]) {
+  uint8_t top = pk[31] & 0x7f;
+  bool mid_all_ff = true;
+  bool mid_all_00 = true;
+  for (size_t i = 1; i < 31; i++) {
+    if (pk[i] != 0xff)
+      mid_all_ff = false;
+    if (pk[i] != 0x00)
+      mid_all_00 = false;
+  }
+  if (top == 0x7f && mid_all_ff && pk[0] >= 0xed)
+    return false;
+  if ((pk[31] & 0x80) != 0) {
+    if (top == 0x00 && mid_all_00 && pk[0] == 0x01)
+      return false;
+    if (top == 0x7f && mid_all_ff && pk[0] == 0xec)
+      return false;
+  }
+  return true;
+}
+
+/* Ed25519AddScalarPub pubkey scalar -> 32-byte tweaked public key bar.
+ * Clears bit 255 of scalar (matching zuse.hoon ++scap / orlp/ed25519) and
+ * computes pubkey + (n mod L) * B on Ed25519. */
+pl_val pl_op83_ed25519_add_scalar_pub(pl_thread* t, size_t ab) {
+  size_t pk_n, sca_n;
+  if (!rp_crypto_bar_size(ARG(0), &pk_n) || pk_n != crypto_core_ed25519_BYTES ||
+      !rp_crypto_bar_size(ARG(1), &sca_n) ||
+      sca_n != crypto_core_ed25519_SCALARBYTES)
+    rp_crypto_raise(t, "Ed25519AddScalarPub: expected a 32-byte public key bar "
+                       "and 32-byte scalar bar");
+  rp_crypto_init(t);
+  uint8_t pk[crypto_core_ed25519_BYTES];
+  uint8_t n64[crypto_core_ed25519_NONREDUCEDSCALARBYTES] = {0};
+  rp_crypto_copy(ARG(0), pk, sizeof(pk));
+  if (!rp_ed25519_point_is_canonical(pk))
+    rp_crypto_raise(t, "Ed25519AddScalarPub: invalid public key");
+  rp_crypto_copy(ARG(1), n64, crypto_core_ed25519_SCALARBYTES);
+  n64[31] &= 0x7f;
+
+  uint8_t n[crypto_core_ed25519_SCALARBYTES];
+  crypto_core_ed25519_scalar_reduce(n, n64);
+  sodium_memzero(n64, sizeof(n64));
+
+  uint8_t out_pk[crypto_core_ed25519_BYTES];
+  if (sodium_is_zero(n, sizeof(n))) {
+    static const uint8_t id[crypto_core_ed25519_BYTES] = {1};
+    int rc = crypto_core_ed25519_add(out_pk, pk, id);
+    sodium_memzero(n, sizeof(n));
+    if (rc != 0)
+      rp_crypto_raise(t, "Ed25519AddScalarPub: invalid public key");
+    return rp_crypto_bar(t, out_pk, sizeof(out_pk));
+  }
+
+  uint8_t nB[crypto_core_ed25519_BYTES];
+  int mul_rc = crypto_scalarmult_ed25519_base_noclamp(nB, n);
+  sodium_memzero(n, sizeof(n));
+  if (mul_rc != 0)
+    rp_crypto_raise(t, "Ed25519AddScalarPub: scalar multiplication failed");
+
+  int add_rc = crypto_core_ed25519_add(out_pk, pk, nB);
+  if (add_rc != 0)
+    rp_crypto_raise(t, "Ed25519AddScalarPub: invalid public key");
+  return rp_crypto_bar(t, out_pk, sizeof(out_pk));
+}
+
+/* Ed25519AddScalarSec seckey scalar -> 64-byte tweaked expanded secret key bar.
+ * Matches zuse.hoon ++scas / orlp/ed25519: clears bit 255 of scalar, computes
+ * ns0 = (s0 + n) mod L and ns1 = SHA-512(s1 || scalar)[0..31], returning
+ * ns0 || ns1. */
+pl_val pl_op83_ed25519_add_scalar_sec(pl_thread* t, size_t ab) {
+  size_t sek_n, sca_n;
+  if (!rp_crypto_bar_size(ARG(0), &sek_n) || sek_n != 64 ||
+      !rp_crypto_bar_size(ARG(1), &sca_n) ||
+      sca_n != crypto_core_ed25519_SCALARBYTES)
+    rp_crypto_raise(t, "Ed25519AddScalarSec: expected a 64-byte secret key bar "
+                       "and 32-byte scalar bar");
+  rp_crypto_init(t);
+  uint8_t sek[64];
+  uint8_t sca[crypto_core_ed25519_SCALARBYTES];
+  rp_crypto_copy(ARG(0), sek, sizeof(sek));
+  rp_crypto_copy(ARG(1), sca, sizeof(sca));
+
+  uint8_t s0_64[crypto_core_ed25519_NONREDUCEDSCALARBYTES] = {0};
+  memcpy(s0_64, sek, crypto_core_ed25519_SCALARBYTES);
+  uint8_t s0_red[crypto_core_ed25519_SCALARBYTES];
+  crypto_core_ed25519_scalar_reduce(s0_red, s0_64);
+
+  uint8_t n_64[crypto_core_ed25519_NONREDUCEDSCALARBYTES] = {0};
+  memcpy(n_64, sca, crypto_core_ed25519_SCALARBYTES);
+  n_64[31] &= 0x7f;
+  uint8_t n_red[crypto_core_ed25519_SCALARBYTES];
+  crypto_core_ed25519_scalar_reduce(n_red, n_64);
+
+  uint8_t out_sek[64];
+  crypto_core_ed25519_scalar_add(out_sek, s0_red, n_red);
+
+  uint8_t hash_in[64];
+  memcpy(hash_in, sek + 32, 32);
+  memcpy(hash_in + 32, sca, 32);
+  uint8_t hash_out[crypto_hash_sha512_BYTES];
+  (void)crypto_hash_sha512(hash_out, hash_in, sizeof(hash_in));
+  memcpy(out_sek + 32, hash_out, 32);
+
+  pl_val out = rp_crypto_bar(t, out_sek, sizeof(out_sek));
+  sodium_memzero(sek, sizeof(sek));
+  sodium_memzero(sca, sizeof(sca));
+  sodium_memzero(s0_64, sizeof(s0_64));
+  sodium_memzero(s0_red, sizeof(s0_red));
+  sodium_memzero(n_64, sizeof(n_64));
+  sodium_memzero(n_red, sizeof(n_red));
+  sodium_memzero(hash_in, sizeof(hash_in));
+  sodium_memzero(hash_out, sizeof(hash_out));
+  sodium_memzero(out_sek, sizeof(out_sek));
+  return out;
+}
+
 /* BoxKey seed peer -> the 32-byte key two worlds share: X25519 between this
  * world's Ed25519 seed and a peer's Ed25519 public key, each in its
  * Curve25519 form, hashed as crypto_box does.  Both sides derive the same
@@ -1514,15 +1730,9 @@ static bool host_plain_path(const char* path) {
  * file root: 1 when it is there afterwards, else 0. The path is relative,
  * each part a plain name, and no link on the way is followed. A path that is
  * not plain makes nothing at all. A process with no file root makes none. */
-pl_val pl_op83_folder(pl_thread* t, size_t ab) {
-  t->effect_epoch++;
-  char* path = pl_nat_to_cstr(ax_allocator_system(), rp_want_nat(t, ARG(0)));
-  const char* root_c = t->rplan_file_root_c;
-  int at = host_plain_path(path) && root_c != NULL && root_c[0] != '\0'
-               ? open(root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-               : -1;
+static bool rp_make_folder(const char* root, char* part, int flags) {
+  int at = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | flags);
   bool ok = at >= 0;
-  char* part = path;
   while (ok && part != NULL && part[0] != '\0') {
     char* slash = strchr(part, '/');
     if (slash != NULL)
@@ -1540,8 +1750,36 @@ pl_val pl_op83_folder(pl_thread* t, size_t ab) {
   }
   if (at >= 0)
     (void)close(at);
-  if (path != NULL)
-    ax_free(ax_allocator_system(), path);
+  return ok;
+}
+
+pl_val pl_op83_folder(pl_thread* t, size_t ab) {
+  t->effect_epoch++;
+  char* path = pl_nat_to_cstr(ax_allocator_system(), rp_want_nat(t, ARG(0)));
+  if (!path)
+    return 0;
+  bool ok = false;
+  if (t->rplan_file_mounts.count) {
+    /* Folder accepts plain components only, also under a named mount. */
+    const char* relative = path + (*path == '/');
+    if (host_plain_path(relative) || strcmp(path, "/") == 0) {
+      char* name = rp_virtual_path(path);
+      const char* suffix;
+      const pl_file_mount* m =
+          rp_find_mount(t->rplan_file_mounts, name, &suffix);
+      if (m) {
+        ok = rp_make_folder(m->root, (char*)suffix, O_NOFOLLOW);
+      } else {
+        for (size_t i = 0; i < t->rplan_file_mounts.count && !ok; i++)
+          ok = rp_path_under_root(name, t->rplan_file_mounts.entries[i].prefix);
+      }
+      free(name);
+    }
+  } else if (host_plain_path(path) && t->rplan_file_root_c &&
+             *t->rplan_file_root_c) {
+    ok = rp_make_folder(t->rplan_file_root_c, path, 0);
+  }
+  ax_free(ax_allocator_system(), path);
   return ok ? 1 : 0;
 }
 
