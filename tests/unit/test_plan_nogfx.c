@@ -219,12 +219,12 @@ TEST(nogfx, worker_requests_are_serviced_on_controller) {
     pl_thread* t = er_actor_thread(actors[i]);
     size_t base = t->vsp;
     bool text = i % 2 != 0;
-    pl_vpush(t, text ? nr(t, 4, (pl_val)0x161, (pl_val)0x16e65,
-                         (pl_val)0, (pl_val)0)
-                    : nr(t, 1, (pl_val)0));
+    pl_vpush(
+        t, text ? nr(t, 4, (pl_val)0x161, (pl_val)0x16e65, (pl_val)0, (pl_val)0)
+                : nr(t, 1, (pl_val)0));
     const char* operation = text ? "TextAnalyze" : "InputSdlCreate";
-    pl_vpush(t, pl_nat_from_bytes(t, (const uint8_t*)operation,
-                                 strlen(operation)));
+    pl_vpush(
+        t, pl_nat_from_bytes(t, (const uint8_t*)operation, strlen(operation)));
     pl_val args[] = {0, t->vstack[base]};
     pl_vpush(t, test_app(t, t->vstack[base + 1], 2, args));
     pl_vpush(t, test_app1(t, 0, t->vstack[base + 2]));

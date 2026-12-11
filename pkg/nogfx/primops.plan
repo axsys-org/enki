@@ -157,3 +157,4 @@
 (#bind TextAnalyze (#pin (#law "TextAnalyze" (TextAnalyze handles data) (NogfxOps ("TextAnalyze" handles data)))))
 (#bind GfxUploadBuffer (#pin (#law "GfxUploadBuffer" (GfxUploadBuffer handles data) (NogfxOps ("GfxUploadBuffer" handles data)))))
 (#bind GfxUploadBufferRelocated (#pin (#law "GfxUploadBufferRelocated" (GfxUploadBufferRelocated handles data) (NogfxOps ("GfxUploadBufferRelocated" handles data)))))
+(#bind GfxUploadBufferBatch (#pin (#law "GfxUploadBufferBatch" (GfxUploadBufferBatch handles data) (NogfxOps ("GfxUploadBufferBatch" handles data)))))

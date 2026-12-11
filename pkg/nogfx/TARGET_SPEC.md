@@ -633,6 +633,7 @@ in `include/buffer_ops.def`, preserving all existing operation indices.
 | --- | --- | --- | --- |
 | `GfxUploadBuffer` | [CpuGpuRange, ByteBuffer] | [destination_offset, source_offset, count] | unit |
 | `GfxUploadBufferRelocated` | [CpuGpuRange, ByteBuffer, refs...] | [destination_offset, source_offset, count, relocations] | unit |
+| `GfxUploadBufferBatch` | [CpuGpuRange, ByteBuffer] | \[\[[destination_offset, source_offset, count], ...\]\] | unit |
 
 Source bytes are borrowed until completion of the call, copied directly to the
 CPU-visible GPU allocation, and never encoded through the bar bridge protocol.

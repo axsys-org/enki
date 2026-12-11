@@ -9,7 +9,7 @@ enforced dependency direction:
 | `pkg/plan` | `pl_` | The PLAN core: value representation, semispace Cheney heap with safepoint+reserve discipline, the explicit-frame reduction machine (whnf/nf), primops, pins, and the content-addressed store (native arena, Silo, LMDB, or memory). |
 | `pkg/enki` | `en_` | Everything above the core: the wisp PLAN-assembly front end (parser, macro expander, module loader) and the `wisp` / `assembler` apps. |
 
-## GC Discipline
+## Cooperative Timeouts (`TryTimed`)
 
 `TryTimed milliseconds function argument` is a provisional op-83 evaluator
 primitive. It deeply evaluates `function argument` and returns `(0 value)` or
@@ -23,9 +23,10 @@ Checks occur at interpreter/JIT fuel checkpoints (at most 8192 reductions while
 timed) and on return from the timed barrier. This is cooperative containment:
 it does not interrupt a running native call or wake a blocked mailbox. A blocked
 computation observes expiry after it resumes. Effects are not rolled back, and
-the operation is not a memory quota. Live CLIM extensions use closed pure
-environments as well as `TryTimed`. The timer invalidates surrounding `Memo`
+the operation is not a memory quota. The timer invalidates surrounding `Memo`
 eligibility because its outcome depends on elapsed time.
+
+## GC Discipline
 
 The collector runs only inside `pl_gc_reserve`; allocation (`pl_bump` and
 every constructor) never collects and hard-asserts previously reserved

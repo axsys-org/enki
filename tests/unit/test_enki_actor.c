@@ -348,8 +348,8 @@ TEST(actor, try_recv_empty_and_queued) {
       pl_thread* t = er_actor_thread(a);
       size_t base = t->vsp;
       pl_val args[1] = {0};
-      pl_vpush(t, code_effect83(t, ax_s7('T', 'r', 'y', 'R', 'e', 'c', 'v'),
-                               1, args));
+      pl_vpush(t, code_effect83(t, ax_s7('T', 'r', 'y', 'R', 'e', 'c', 'v'), 1,
+                                args));
       if (queued) {
         pl_val send_args[2] = {0, 42};
         pl_vpush(t, code_effect(t, ax_s4('S', 'e', 'n', 'd'), 2, send_args));
@@ -359,7 +359,8 @@ TEST(actor, try_recv_empty_and_queued) {
       t->vsp = base;
       er_actor_start(a, actor_fn(t, body));
       if (mt) {
-        er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 2});
+        er_mt_executor* ex =
+            er_mt_executor_new(sys, (er_mt_config){.workers = 2});
         ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_IDLE);
         er_mt_executor_free(ex);
       } else {
