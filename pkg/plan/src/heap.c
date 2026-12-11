@@ -861,7 +861,7 @@ static void pl_minor_collect(pl_thread* t, pl_heap* h, size_t need_cells,
   pl_old_lock(old);
   pl_old_promo_item** promo = pl_old_promo_buf(old);
   if (*promo)
-    ax_arrsetlen(*promo, 0);
+    ax_arrclear(*promo);
 
   pl_minor_ctx mc = {
       .h = h,

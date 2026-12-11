@@ -1404,11 +1404,16 @@ TEST(op83, gc_collect_manual_and_threshold) {
   pl_vpush(t, 0);
   pl_val live_bytes = test_crypto(t, "GCCollect", 1, base);
   ASSERT(pl_is_nat63(live_bytes) && live_bytes > 0);
+#ifndef PL_GC_STRESS
   size_t used_after = (size_t)(t->heap->free - t->heap->from) * sizeof(pl_cell);
   ASSERT(used_after < used_before);
+#endif
   t->vsp = base;
 
-  /* Threshold <= used_bytes triggers collection too. */
+#ifndef PL_GC_STRESS
+  /* Threshold <= used_bytes triggers collection too. Under PL_GC_STRESS,
+   * intermediate reserves in test_app2/test_crypto already collect before
+   * GCCollect runs, leaving alloc_cells below used_again. */
   for (int i = 0; i < 64; i++)
     (void)test_app2(t, 0, (pl_val)i, (pl_val)(i + 1));
   size_t used_again = (size_t)(t->heap->free - t->heap->from) * sizeof(pl_cell);
@@ -1418,6 +1423,7 @@ TEST(op83, gc_collect_manual_and_threshold) {
   ASSERT((size_t)(t->heap->free - t->heap->from) * sizeof(pl_cell) <
          used_again);
   t->vsp = base;
+#endif
 
   test_rt_free(&rt);
 }

@@ -1165,6 +1165,7 @@ TEST(actor, gc2_collections_during_message_slices) {
       pl_val payload = pl_app_args(pl_ptr(er_actor_result(actors[i])))[0];
       ASSERT_EQ(pl_app_args(pl_ptr(payload))[0], 100 + i);
     }
+    pl_store_gc_wait(rt.store);
     ASSERT(pl_store_gc_stats(rt.store).collections > 0);
     er_mt_executor_free(ex);
     er_scheduler_free(sys);

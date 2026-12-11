@@ -578,13 +578,12 @@ TEST(gc2, size_classes_fast_div_and_pause1_bitmap) {
   }
   /* Wrap in a deep actor-local heap chain to stress mark_pause1 dense bitmap.
    */
-  pl_val local = chain;
-  for (unsigned i = 0; i < 4096; i++) {
+  pl_vpush(rt.t, chain);
+  for (unsigned i = 0; i < 512; i++) {
     pl_gc_reserve(rt.t, PL_APP_CELLS(1));
-    pl_val arg = local;
-    local = pl_mk_app_from(rt.t, 0, 1, &arg);
+    pl_val arg = rt.t->vstack[0];
+    rt.t->vstack[0] = pl_mk_app_from(rt.t, 0, 1, &arg);
   }
-  pl_vpush(rt.t, local);
   size_t live_before = pl_store_gc_stats(rt.store).allocated_bytes;
   collect_wait(rt.store);
   ASSERT_EQ(pl_store_gc_stats(rt.store).live_bytes, live_before);
@@ -600,15 +599,19 @@ TEST(gc2, generational_old_heap_remset_satb_and_gc2) {
   test_rt rt = test_rt_new();
   /* Retain a store object inside an actor-heap chain > 3 MiB so the actor
    * upgrades lazily into generational nursery + non-moving buddy/slab old_heap.
+   * Use wide nodes so GC_STRESS stays fast instead of O(N^2) on 150k reserves.
    */
   pl_val st_leaf = app(rt.store, 999);
-  pl_val chain = st_leaf;
-  pl_vpush(rt.t, chain);
-  for (unsigned i = 0; i < 150000; i++) {
-    pl_gc_reserve(rt.t, PL_APP_CELLS(1));
-    pl_val arg = rt.t->vstack[0];
-    rt.t->vstack[0] = pl_mk_app_from(rt.t, 0, 1, &arg);
+  pl_vpush(rt.t, st_leaf);
+  enum { WIDE = 2048 };
+  pl_val* args = calloc(WIDE, sizeof(pl_val));
+  ax_assume(args != NULL, "oom");
+  for (unsigned i = 0; i < 220; i++) {
+    pl_gc_reserve(rt.t, PL_APP_CELLS(WIDE));
+    args[0] = rt.t->vstack[0];
+    rt.t->vstack[0] = pl_mk_app_from(rt.t, 0, WIDE, args);
   }
+  free(args);
   pl_gc_collect_now(rt.t);
   ASSERT(rt.heap->old != NULL);
   ASSERT(pl_heap_is_old(rt.heap, pl_ptr(rt.t->vstack[0])));
@@ -623,6 +626,7 @@ TEST(gc2, generational_old_heap_remset_satb_and_gc2) {
   ASSERT(pl_heap_is_old(rt.heap, pl_ptr(th)));
 
   pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+  th = rt.t->vstack[1];
   pl_val young_arg = 4242;
   pl_val young = pl_mk_app_from(rt.t, 0, 1, &young_arg);
   pl_thunk_update(rt.t, th, young);

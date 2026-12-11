@@ -726,10 +726,8 @@ static void old_start_pause1(pl_heap* h) {
     memset(sp->mark_bits, 0, sp->mark_words * sizeof(uint64_t));
   old->mark_live = 0;
   old->mark_alloc_live = 0;
-  if (old->mark_todo)
-    ax_arrsetlen(old->mark_todo, 0);
-  if (old->satb_buf)
-    ax_arrsetlen(old->satb_buf, 0);
+  ax_arrclear(old->mark_todo);
+  ax_arrclear(old->satb_buf);
   __atomic_store_n(&old->gc_requested, false, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&old->mu);
 
@@ -754,8 +752,7 @@ static void old_finish_pause2(pl_heap* h) {
   ptrdiff_t satb_n = ax_arrlen(old->satb_buf);
   for (ptrdiff_t i = 0; i < satb_n; i++)
     old_trace_val(old, old->satb_buf[i]);
-  if (old->satb_buf)
-    ax_arrsetlen(old->satb_buf, 0);
+  ax_arrclear(old->satb_buf);
   old_trace_drain(old);
 
   old_prune_update_targets(old, h);

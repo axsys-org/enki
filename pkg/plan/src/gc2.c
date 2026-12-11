@@ -993,8 +993,7 @@ static uint64_t gc2_mono_ns(void) {
  * into g->mark_todo for lock-free concurrent marking. */
 static void mark_pause1(pl_store* s, bool exact_old) {
   struct pl_gc2* g = s->gc2;
-  if (g->pause1_todo)
-    ax_arrsetlen(g->pause1_todo, 0);
+  ax_arrclear(g->pause1_todo);
   gc2_trace tr = {
       .store = s,
       .todo = g->pause1_todo,
