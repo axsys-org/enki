@@ -2,10 +2,22 @@
 #include "plan/bytebuffer.h"
 #include "plan/nat.h"
 #include "plan/store.h"
+#ifndef ENKI_WASM
 #include <gmp.h>
 #include <pthread.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef ENKI_WASM
+#define BB_LOCK(m)    ((void)0)
+#define BB_UNLOCK(m)  ((void)0)
+#define BB_DESTROY(m) ((void)0)
+#else
+#define BB_LOCK(m)    pthread_mutex_lock(m)
+#define BB_UNLOCK(m)  pthread_mutex_unlock(m)
+#define BB_DESTROY(m) pthread_mutex_destroy(m)
+#endif
 
 #define BB_BAR_LIMIT ((size_t)16 << 20)
 static const char buffer_type;
@@ -13,10 +25,14 @@ static const char buffer_type;
  * calls back into buffers. No PLAN allocation occurs while a session mutex is
  * held. Every buffer belongs immutably to one thread's session, so distinct
  * actors pack/build buffers concurrently with zero lock contention. */
+#ifndef ENKI_WASM
 static _Thread_local pthread_mutex_t* borrowed_mu;
+#endif
 typedef struct buffer buffer;
 typedef struct {
+#ifndef ENKI_WASM
   pthread_mutex_t mu;
+#endif
   size_t limit, budget, used, refs;
   buffer* first;
 } session;
@@ -33,10 +49,12 @@ static session* get_session(pl_thread* t) {
     session* s = calloc(1, sizeof(*s));
     if (!s)
       return NULL;
+#ifndef ENKI_WASM
     if (pthread_mutex_init(&s->mu, NULL) != 0) {
       free(s);
       return NULL;
     }
+#endif
     s->limit = (size_t)64 << 20;
     s->budget = (size_t)256 << 20;
     s->refs = 1;
@@ -54,7 +72,7 @@ static void close_buffer(buffer* b) {
 static void drop_buffer(void* ptr) {
   buffer* b = ptr;
   session* s = b->owner;
-  pthread_mutex_lock(&s->mu);
+  BB_LOCK(&s->mu);
   close_buffer(b);
   if (b->prev)
     b->prev->next = b->next;
@@ -64,23 +82,23 @@ static void drop_buffer(void* ptr) {
     b->next->prev = b->prev;
   free(b);
   bool dead = (--s->refs == 0);
-  pthread_mutex_unlock(&s->mu);
+  BB_UNLOCK(&s->mu);
   if (dead) {
-    pthread_mutex_destroy(&s->mu);
+    BB_DESTROY(&s->mu);
     free(s);
   }
 }
 void pl_buffer_shutdown(pl_thread* t) {
   session* s = t->buffer_session;
   if (s) {
-    pthread_mutex_lock(&s->mu);
+    BB_LOCK(&s->mu);
     for (buffer* b = s->first; b; b = b->next)
       close_buffer(b);
     bool dead = (--s->refs == 0);
     t->buffer_session = NULL;
-    pthread_mutex_unlock(&s->mu);
+    BB_UNLOCK(&s->mu);
     if (dead) {
-      pthread_mutex_destroy(&s->mu);
+      BB_DESTROY(&s->mu);
       free(s);
     }
   }
@@ -89,13 +107,13 @@ bool pl_buffer_set_limits(pl_thread* t, size_t per_buffer, size_t per_session) {
   session* s = get_session(t);
   if (!s)
     return false;
-  pthread_mutex_lock(&s->mu);
+  BB_LOCK(&s->mu);
   bool ok = !s->first && per_buffer <= per_session;
   if (ok) {
     s->limit = per_buffer;
     s->budget = per_session;
   }
-  pthread_mutex_unlock(&s->mu);
+  BB_UNLOCK(&s->mu);
   return ok;
 }
 static buffer* unwrap(pl_val v) {
@@ -128,14 +146,16 @@ const char* pl_buffer_borrow(pl_thread* t, pl_val v, size_t off, size_t n,
     return "argument";
   if (!s || b->owner != s)
     return "owner";
-  pthread_mutex_lock(&s->mu);
+  BB_LOCK(&s->mu);
   const char* err = check(t, b, false);
   if (!err && !range(b->length, off, n))
     err = "bounds";
   if (err) {
-    pthread_mutex_unlock(&s->mu);
+    BB_UNLOCK(&s->mu);
   } else {
+#ifndef ENKI_WASM
     borrowed_mu = &s->mu;
+#endif
     *bytes = b->bytes ? b->bytes + off : NULL;
   }
   return err;
@@ -150,23 +170,27 @@ const char* pl_buffer_borrow_all(pl_thread* t, pl_val v, const uint8_t** bytes,
     return "argument";
   if (!s || b->owner != s)
     return "owner";
-  pthread_mutex_lock(&s->mu);
+  BB_LOCK(&s->mu);
   const char* err = check(t, b, false);
   if (err) {
-    pthread_mutex_unlock(&s->mu);
+    BB_UNLOCK(&s->mu);
   } else {
+#ifndef ENKI_WASM
     borrowed_mu = &s->mu;
+#endif
     *bytes = b->bytes;
     *length = b->length;
   }
   return err;
 }
 void pl_buffer_release(void) {
+#ifndef ENKI_WASM
   if (borrowed_mu) {
     pthread_mutex_t* mu = borrowed_mu;
     borrowed_mu = NULL;
     pthread_mutex_unlock(mu);
   }
+#endif
 }
 
 static bool row_size(pl_val v, size_t* n) {
@@ -322,6 +346,61 @@ static const char* float_bits(session* s, pl_val value, uint32_t* out) {
   size_t an = (na + sa + 63) / 64, bn = (nb + sb + 63) / 64;
   /* Reserve four arrays with room for normalization and twice-remainder. */
   size_t limbs = an > bn ? an + 2 : bn + 2;
+#ifdef ENKI_WASM
+  if (limbs > BB_BAR_LIMIT / (2 * sizeof(uint64_t)))
+    return "limit";
+  size_t bytes = limbs * 2 * sizeof(uint64_t);
+  if (bytes > s->budget - s->used)
+    return "limit";
+  uint64_t* mem = calloc(1, bytes);
+  if (!mem)
+    return "allocation";
+  uint64_t *r = mem, *bp = mem + limbs;
+  for (size_t i = 0; i < an; i++)
+    r[i] = shifted_limb(a, sa, i);
+  for (size_t i = 0; i < bn; i++)
+    bp[i] = shifted_limb(b, sb, i);
+  uint32_t q0 = 0;
+  for (int k = 23; k >= 0; k--) {
+    int ge = 1;
+    for (size_t i = limbs; i-- > 0;) {
+      uint64_t bi = (i < bn ? (bp[i] << k) : 0) |
+                    (k && i > 0 && i <= bn ? (bp[i - 1] >> (64 - k)) : 0);
+      if (r[i] != bi) {
+        ge = r[i] > bi;
+        break;
+      }
+    }
+    if (ge) {
+      uint64_t borrow = 0;
+      for (size_t i = 0; i < limbs; i++) {
+        uint64_t bi = (i < bn ? (bp[i] << k) : 0) |
+                      (k && i > 0 && i <= bn ? (bp[i - 1] >> (64 - k)) : 0);
+        uint64_t sub = bi + borrow;
+        borrow = (sub < bi || r[i] < sub) ? 1 : 0;
+        r[i] -= sub;
+      }
+      q0 |= (1u << k);
+    }
+  }
+  uint64_t carry = 0;
+  for (size_t i = 0; i < bn; i++) {
+    uint64_t next = r[i] >> 63;
+    r[i] = (r[i] << 1) | carry;
+    carry = next;
+  }
+  int cmp = carry ? 1 : 0;
+  if (!cmp) {
+    for (size_t i = bn; i-- > 0;) {
+      if (r[i] != bp[i]) {
+        cmp = r[i] > bp[i] ? 1 : -1;
+        break;
+      }
+    }
+  }
+  uint32_t m = q0 + (uint32_t)(cmp > 0 || (cmp == 0 && (q0 & 1)));
+  free(mem);
+#else
   if (limbs > BB_BAR_LIMIT / (4 * sizeof(mp_limb_t)))
     return "limit";
   size_t bytes = limbs * 4 * sizeof(mp_limb_t);
@@ -344,6 +423,7 @@ static const char* float_bits(session* s, pl_val value, uint32_t* out) {
   int cmp = carry ? 1 : mpn_cmp(r, bp, (mp_size_t)bn);
   uint32_t m = (uint32_t)q[0] + (uint32_t)(cmp > 0 || (cmp == 0 && (q[0] & 1)));
   free(mem);
+#endif
   if (e < -126)
     *out |= m;
   else {
@@ -819,7 +899,7 @@ pl_val pl_buffer_call(pl_thread* t, const char* name, pl_val h, pl_val d) {
     t->vsp = base;
     return pl_buffer_failure(t, "allocation");
   }
-  pthread_mutex_lock(&s->mu);
+  BB_LOCK(&s->mu);
   size_t nh = 0, off = 0, count = 0, width = 0, source = 0;
   uint64_t value = 0;
   bool create = !strcmp(name, "BufferCreate"),
@@ -965,7 +1045,7 @@ done:
   /* Only the live input resource is charged here, never an unrooted alias. */
   if (b && b->owner == s)
     pl_store_gc_charge(pl_heap_store(t->heap), at(h, 0), b->capacity);
-  pthread_mutex_unlock(&s->mu);
+  BB_UNLOCK(&s->mu);
   if (err) {
     free(pack_offs);
     t->vsp = base;
@@ -987,9 +1067,9 @@ done:
   } else if (snapshot) {
     pl_vpush(t, pl_nat_from_bytes(t, snapshot, snap_len));
     free(snapshot);
-    pthread_mutex_lock(&s->mu);
+    BB_LOCK(&s->mu);
     s->used -= snap_len;
-    pthread_mutex_unlock(&s->mu);
+    BB_UNLOCK(&s->mu);
   } else if (numbers_n) {
     for (size_t i = 0; i < numbers_n; i++) {
       uint8_t raw[8];

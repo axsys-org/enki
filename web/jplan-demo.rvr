@@ -1,0 +1,40 @@
+;;;; JPLAN browser entries.
+;;;;
+;;;; Both exported functions perform exactly one Eval.  The JavaScript
+;;;; environment owns persistent UI state, DOM references, and the audio graph;
+;;;; PLAN only authorizes a single synchronous capability crossing per action.
+
+(#bind std (#module std))
+(#import std)
+
+;; Keep the compiler input self-contained until this binding lands in Reaver's
+;; pinned standard library.
+(#bind J (#pin "J"))
+
+(#macro jplan-demo-op
+  (#fun pin noinline "jplan-demo-op" (jplan-demo-op _ u g _ _ x)
+    (#let ((sig (Ix 1 x)))
+      (#let ((nam (Ix 0 (Ix 0 sig))))
+        (0 u g
+          (0 "#bind" nam
+            (0 "#fun" "pin" "noinline" (1 nam) (Up 0 nam sig)
+              (0 (1 J) sig))))))))
+
+(jplan-demo-op ("Eval" environment objects source))
+
+;; Used by web/compile-jplan-demo.mjs to snapshot both browser entries.
+(bplan ("Save" x))
+
+(define dispatch-source
+"if (typeof environment.handleAction !== 'function') throw new Error('JPLAN UI environment is not installed'); environment.handleAction(environment.pendingAction, environment.pendingPayload); return environment;")
+
+(define (dispatch environment action payload)
+  (Eval environment [] dispatch-source))
+
+(define (main environment objects source)
+  (Eval environment objects
+    (strcat [
+      "let result; try { result = (function () { "
+      source
+      " }).call(environment); } catch (error) { result = error; } environment.acceptResult(result); return result;"
+    ])))

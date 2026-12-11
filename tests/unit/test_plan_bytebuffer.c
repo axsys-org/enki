@@ -4,10 +4,12 @@
 #include "enki/actor.h"
 #include "../../pkg/plan/src/internal.h"
 #include <stdarg.h>
+#ifndef ENKI_WASM
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <time.h>
+#endif
 
 static pl_val field(pl_val v, size_t i) {
   ASSERT_EQ(pl_tag(v), PL_TAG_APP);
@@ -324,6 +326,7 @@ TEST(bytebuffer, descriptors_and_evaluator_calls) {
   test_rt_free(&rt);
 }
 
+#ifndef ENKI_WASM
 typedef struct {
   pl_thread* t;
   pl_val handle, handles, reply;
@@ -372,3 +375,4 @@ TEST(bytebuffer, close_waits_for_native_borrow) {
   BAD("BufferInfo", b, 0, "closed");
   test_rt_free(&rt);
 }
+#endif

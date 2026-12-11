@@ -6,7 +6,9 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#ifndef ENKI_WASM
 #include <pthread.h>
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>

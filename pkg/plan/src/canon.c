@@ -1,6 +1,5 @@
 #include "plan/canon.h"
 
-#include <gmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +10,7 @@
 #include "axsys/base58.h"
 #include "axsys/sb.h"
 #include "axsys/ds.h"
+#include "internal.h"
 #include "plan/nat.h"
 #include "plan/store.h"
 #include "plan/xtract.h"
@@ -110,7 +110,11 @@ typedef struct cn {
 } cn;
 
 #ifndef CN_ARENA_CAP
+#ifdef ENKI_WASM
+#define CN_ARENA_CAP ((size_t)1 << 27)
+#else
 #define CN_ARENA_CAP ((size_t)1 << 31)
+#endif
 #endif
 
 static void* cn_alloc(cn* c, size_t n) {
@@ -218,28 +222,16 @@ static const char* cn_nl(cn* c, int col) {
 
 /* ── Nat rendering helpers ─────────────────────────────────────────────── */
 
-static void cn_gmp_free(void* ptr, size_t size_s) {
-  if (ptr == NULL)
-    return;
-  void (*free_fn)(void*, size_t) = NULL;
-  mp_get_memory_functions(NULL, NULL, &free_fn);
-  free_fn(ptr, size_s);
-}
-
 static const char* cn_num_str(cn* c, pl_val v) {
   if (pl_is_nat63(v)) {
     char buf[24];
     int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
     return cn_strdup_n(c, buf, (size_t)n);
   }
-  mpz_t z;
-  mpz_init(z);
-  size_t limbs = pl_nat_limb_len(v);
-  mpz_import(z, limbs, -1, sizeof(uint64_t), 0, 0, pl_nat_limb_ptr(pl_ptr(v)));
-  char* dec = mpz_get_str(NULL, 10, z);
-  const char* out = cn_strdup_n(c, dec, strlen(dec));
-  cn_gmp_free(dec, strlen(dec) + 1);
-  mpz_clear(z);
+  size_t len = 0;
+  char* dec = pl_nat_decimal(ax_allocator_system(), v, &len);
+  const char* out = cn_strdup_n(c, dec, len);
+  ax_free(ax_allocator_system(), dec);
   return out;
 }
 

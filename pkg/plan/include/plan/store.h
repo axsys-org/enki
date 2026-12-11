@@ -69,10 +69,12 @@ typedef struct pl_code_cache_entry {
 } pl_code_cache_entry;
 
 typedef struct pl_store {
+#ifndef ENKI_WASM
   /* Serializes persistence transactions and Save publication.  Always acquire
    * this before `mu` on paths that need both locks. */
   pthread_mutex_t save_mu;
   pthread_mutex_t mu;
+#endif
   struct pl_gc2* gc2;
   pl_heap* heaps; /* registered gc1 heaps; protected by mu */
   uint8_t* lo;
@@ -94,6 +96,7 @@ typedef struct pl_store {
   struct pl_lawblk_table** lawblk_retired;
   pl_hash* loading; /* active Silo loads; cycle detection */
   pl_store_backend be;
+  struct pl_silo_backend_ops* silo;
   pl_store_format format;
   pl_val ix0_expr, ix1_expr;
   uint8_t compiler[32];
@@ -123,6 +126,10 @@ pl_store* pl_store_new_lmdb(const char* path, size_t map_size);
 /* Canonical Silo streams in pins.pack. Ice stages index entries locally;
  * Save publishes them in LMDB. Unsaved entries are lost on store close. */
 pl_store* pl_store_new_silo(const char* path, size_t map_size);
+#ifdef ENKI_WASM
+pl_store* pl_store_new_silo_wasm(void);
+#endif
+pl_store_format pl_store_get_format(const pl_store* s);
 /* Inspector open: MDB_RDONLY environment, pins.pack O_RDONLY.  Coexists
  * with a live writer; every mutating store operation fails cleanly. */
 pl_store* pl_store_new_silo_ro(const char* path, size_t map_size);

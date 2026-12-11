@@ -14,12 +14,15 @@
  */
 
 #include <setjmp.h>
+#ifndef ENKI_WASM
 #include <pthread.h>
+#endif
 #include <stddef.h>
 #include <assert.h>
 
 #include "axsys/perf.h"
 #include "axsys/profile.h"
+#include "plan/host.h"
 #include "plan/value.h"
 #include "plan/bytecode.h"
 
@@ -259,6 +262,10 @@ struct pl_thread {
    * the pl_io_hook can attribute effects); never touched by the plan
    * layer. */
   void* host;
+  /* Per-thread host scope and optional direct-effect interceptor. */
+  void* host_scope;
+  pl_effect_interceptor effect_interceptor;
+  void* effect_interceptor_ctx;
 
   /* Direct-mapped memo of pl_op_lookup for interpreted primop rows: the
    * name of a `(#pin "B") ("Name" args…)` row is the same literal on every

@@ -3,11 +3,14 @@
 
 /* Shared between store.c (region, backends) and pin.c (canonize, copy). */
 
+#ifndef ENKI_WASM
 #include <lmdb.h>
+#endif
 
 #include "plan/store.h"
 #include "plan/value.h"
 #include "silo_internal.h"
+#include "store_silo_backend.h"
 
 typedef struct pl_store_profile_scope {
   uint64_t lane;
@@ -30,8 +33,27 @@ void pl_store_profile_end(pl_store_profile_scope* scope);
  * slots of dead processes (call it after every mdb_env_open);
  * pl_lmdb_read_begin begins a read-only transaction, reaping and retrying
  * once when the table is full. */
+#ifndef ENKI_WASM
 void pl_lmdb_reap(MDB_env* env);
 int pl_lmdb_read_begin(MDB_env* env, MDB_txn** txn);
+#endif
+
+typedef struct pl_silo_batch pl_silo_batch;
+
+pl_store* pl_store_new_silo_backend(pl_silo_backend_ops* backend);
+bool pl_silo_common_batch_begin(pl_store* s, pl_silo_batch** out, char* err,
+                                size_t err_cap);
+bool pl_silo_common_batch_contains(pl_silo_batch* batch, const uint8_t hash[32],
+                                   bool* out, char* err, size_t err_cap);
+bool pl_silo_common_batch_put(pl_silo_batch* batch, const uint8_t hash[32],
+                              const uint8_t* bytes, size_t len, char* err,
+                              size_t err_cap);
+bool pl_silo_common_batch_commit(pl_silo_batch* batch,
+                                 const uint8_t root_hash[32], char* err,
+                                 size_t err_cap);
+void pl_silo_common_batch_abort(pl_silo_batch* batch);
+bool pl_silo_common_open(pl_store* s, const uint8_t hash[32],
+                         pl_silo_reader* out, char* err, size_t err_cap);
 
 /* The machine-wide code cache's key/value layer (PL_CODECACHE_DIR), exposed
  * for tests: a lookup (staged rows first), a staged write (flushed with
@@ -60,8 +82,6 @@ bool pl_store_backend_put(pl_store* s, const uint8_t hash[32], const uint8_t* b,
                           size_t n);
 bool pl_store_backend_get(pl_store* s, const uint8_t hash[32], uint8_t** out_b,
                           size_t* out_s);
-
-typedef struct pl_silo_batch pl_silo_batch;
 
 /* Store-local (or separately locked global-cache) writes awaiting Save. */
 typedef struct pl_staged_blob {

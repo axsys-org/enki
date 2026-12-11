@@ -5,15 +5,19 @@
 #include <stdatomic.h>
 #include <assert.h>
 #include <errno.h>
+#ifndef ENKI_WASM
 #include <lmdb.h>
 #include <pthread.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
+#ifndef ENKI_WASM
 #include <sys/file.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -33,7 +37,11 @@
 
 /* Default reserved (overcommitted) size of the store region. */
 #ifndef PL_STORE_REGION_BYTES
+#ifdef ENKI_WASM
+#define PL_STORE_REGION_BYTES (((size_t)1) << 26)
+#else
 #define PL_STORE_REGION_BYTES (((size_t)1) << 38)
+#endif
 #endif
 
 /* Store spans use the active logical PLAN lane when called by an executor.
@@ -147,6 +155,7 @@ void pl_staged_clear(pl_staged_blob** staged) {
 
 /* ── LMDB reader slots ─────────────────────────────────────────────────── */
 
+#ifndef ENKI_WASM
 void pl_lmdb_reap(MDB_env* env) {
   int dead = 0;
   (void)mdb_reader_check(env, &dead);
@@ -160,6 +169,7 @@ int pl_lmdb_read_begin(MDB_env* env, MDB_txn** txn) {
   }
   return rc;
 }
+#endif
 
 /* ── Global compile cache ──────────────────────────────────────────────
  *
@@ -184,6 +194,47 @@ int pl_lmdb_read_begin(MDB_env* env, MDB_txn** txn) {
  * busy lock is a miss for a reader and a deferred flush for a writer, never
  * a hang.  The data lives in plgc.mdb beside the LMDB-locked data.mdb that
  * older binaries use, so the two protocols never share a file. */
+#ifdef ENKI_WASM
+static pl_staged_blob* plgc_staged;
+
+static bool plgc_get(const uint8_t key[32], uint8_t** out_b, size_t* out_n) {
+  return pl_staged_get(plgc_staged, key, out_b, out_n);
+}
+
+static void plgc_put(const uint8_t key[32], const uint8_t* b, size_t n) {
+  (void)pl_staged_put(&plgc_staged, key, b, n);
+}
+
+static bool plgc_configured(void) {
+  return false;
+}
+
+static bool pl_code_stats_on(void) {
+  return false;
+}
+
+static uint64_t plgc_min_ns(void) {
+  return 0;
+}
+
+static _Atomic uint64_t code_compiled, code_compile_ns, code_from_snap,
+    code_from_machine;
+static int code_compile_depth;
+
+void pl_store_cache_checkpoint(void) {}
+
+bool pl_codecache_get(const uint8_t key[32], uint8_t** out_b, size_t* out_n) {
+  return plgc_get(key, out_b, out_n);
+}
+
+void pl_codecache_put(const uint8_t key[32], const uint8_t* b, size_t n) {
+  plgc_put(key, b, n);
+}
+
+void pl_codecache_reset(void) {
+  pl_staged_clear(&plgc_staged);
+}
+#else
 static pthread_mutex_t plgc_mu = PTHREAD_MUTEX_INITIALIZER;
 static MDB_env* plgc_env;
 static MDB_dbi plgc_dbi;
@@ -201,7 +252,7 @@ static bool plgc_configured(void) {
 }
 
 /* Take the cache lock (LOCK_SH or LOCK_EX), waiting at most ~250 ms. */
-#define PLGC_LOCK_TRIES 250
+#define PLGC_LOCK_TRIES  250
 static bool plgc_lock(int op) {
   for (int i = 0; i < PLGC_LOCK_TRIES; i++) {
     if (flock(plgc_lock_fd, op | LOCK_NB) == 0)
@@ -411,6 +462,7 @@ void pl_codecache_reset(void) {
   pl_staged_clear(&plgc_staged);
   pthread_mutex_unlock(&plgc_mu);
 }
+#endif
 
 /* ── Memoised-application cache (op 66 Memo) ───────────────────────────
  *
@@ -431,7 +483,14 @@ typedef struct {
   uint64_t value;
 } pl_memo_ent;
 
+#ifdef ENKI_WASM
+#define MEMO_LOCK()   ((void)0)
+#define MEMO_UNLOCK() ((void)0)
+#else
 static pthread_mutex_t memo_mu = PTHREAD_MUTEX_INITIALIZER;
+#define MEMO_LOCK()   pthread_mutex_lock(&memo_mu)
+#define MEMO_UNLOCK() pthread_mutex_unlock(&memo_mu)
+#endif
 static pl_memo_ent* memo_map; /* stb_ds hashmap, keyed on the 32 bytes */
 static uint64_t memo_probes, memo_hits, memo_recorded;
 
@@ -476,7 +535,7 @@ bool pl_memo_probe(const uint8_t f_hash[32], const uint8_t x_hash[32],
                    uint64_t* out) {
   pl_memo_key key = memo_raw_key(f_hash, x_hash);
   bool ok = false;
-  pthread_mutex_lock(&memo_mu);
+  MEMO_LOCK();
   (void)memo_stats_wanted();
   memo_probes++;
   ptrdiff_t at = ax_hmgeti(memo_map, key);
@@ -485,7 +544,7 @@ bool pl_memo_probe(const uint8_t f_hash[32], const uint8_t x_hash[32],
     memo_hits++;
     ok = true;
   }
-  pthread_mutex_unlock(&memo_mu);
+  MEMO_UNLOCK();
   if (ok)
     return true;
   uint8_t pkey[32];
@@ -501,11 +560,11 @@ bool pl_memo_probe(const uint8_t f_hash[32], const uint8_t x_hash[32],
     if (pl_is_nat63(v)) {
       *out = v;
       ok = true;
-      pthread_mutex_lock(&memo_mu);
+      MEMO_LOCK();
       memo_hits++;
       if (ax_hmgeti(memo_map, key) < 0)
         ax_hmput(memo_map, key, v); /* backfill: later probes skip LMDB */
-      pthread_mutex_unlock(&memo_mu);
+      MEMO_UNLOCK();
     }
   }
   free(b);
@@ -517,11 +576,11 @@ void pl_memo_record(const uint8_t f_hash[32], const uint8_t x_hash[32],
   if (!pl_is_nat63(value))
     return;
   pl_memo_key key = memo_raw_key(f_hash, x_hash);
-  pthread_mutex_lock(&memo_mu);
+  MEMO_LOCK();
   memo_recorded++;
   if (ax_hmgeti(memo_map, key) < 0)
     ax_hmput(memo_map, key, value);
-  pthread_mutex_unlock(&memo_mu);
+  MEMO_UNLOCK();
   uint8_t b[8];
   for (int i = 0; i < 8; i++)
     b[i] = (uint8_t)(value >> (8 * i));
@@ -531,34 +590,50 @@ void pl_memo_record(const uint8_t f_hash[32], const uint8_t x_hash[32],
 }
 
 void pl_memo_stats(uint64_t* probes, uint64_t* hits, uint64_t* records) {
-  pthread_mutex_lock(&memo_mu);
+  MEMO_LOCK();
   if (probes != NULL)
     *probes = memo_probes;
   if (hits != NULL)
     *hits = memo_hits;
   if (records != NULL)
     *records = memo_recorded;
-  pthread_mutex_unlock(&memo_mu);
+  MEMO_UNLOCK();
 }
 
 /* Lock order is save_mu -> mu.  save_mu serializes persistence operations and
  * the compiler machine; mu protects the arena and in-memory registries. */
 
 void pl_store_lock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
   ax_assume(pthread_mutex_lock(&s->mu) == 0, "pthread_mutex_lock");
+#endif
 }
 
 void pl_store_unlock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
   ax_assume(pthread_mutex_unlock(&s->mu) == 0, "pthread_mutex_unlock");
+#endif
 }
 
 void pl_store_save_lock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
   ax_assume(pthread_mutex_lock(&s->save_mu) == 0, "save pthread_mutex_lock");
+#endif
 }
 
 void pl_store_save_unlock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
   ax_assume(pthread_mutex_unlock(&s->save_mu) == 0,
             "save pthread_mutex_unlock");
+#endif
 }
 
 /* ── Region allocation ─────────────────────────────────────────────────── */
@@ -1644,10 +1719,15 @@ void pl_store_gc_weak(pl_store* s) {
 
 /* ── Store lifecycle ───────────────────────────────────────────────────── */
 
+pl_store_format pl_store_get_format(const pl_store* s) {
+  return s != NULL ? s->format : PL_STORE_FORMAT_LEGACY_V1;
+}
+
 pl_store* pl_store_new(pl_store_backend backend) {
   PL_STORE_PROFILE("store.open");
   pl_store* s = calloc(1, sizeof(*s));
   ax_assume(s != NULL, "oom");
+#ifndef ENKI_WASM
   pthread_mutexattr_t attr;
   ax_assume(pthread_mutexattr_init(&attr) == 0, "pthread_mutexattr_init");
   ax_assume(pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) == 0,
@@ -1656,6 +1736,7 @@ pl_store* pl_store_new(pl_store_backend backend) {
             "save pthread_mutex_init");
   ax_assume(pthread_mutex_init(&s->mu, &attr) == 0, "pthread_mutex_init");
   pthread_mutexattr_destroy(&attr);
+#endif
   pl_gc2_init(s, PL_STORE_REGION_BYTES);
   ax_assume(((uintptr_t)s->hi & ~PL_ADDR_MASK) == 0,
             "store address exceeds 56 bits");
@@ -1691,8 +1772,10 @@ void pl_store_free(pl_store* s) {
   if (s->be.close != NULL)
     s->be.close(s->be.ctx);
   pl_gc2_destroy(s);
+#ifndef ENKI_WASM
   pthread_mutex_destroy(&s->mu);
   pthread_mutex_destroy(&s->save_mu);
+#endif
   free(s);
 }
 
@@ -1787,6 +1870,13 @@ pl_store* pl_store_new_mem(void) {
 
 /* ── LMDB backend ──────────────────────────────────────────────────────── */
 
+#ifdef ENKI_WASM
+pl_store* pl_store_new_lmdb(const char* path, size_t map_size) {
+  AX_UNUSED(path);
+  AX_UNUSED(map_size);
+  return NULL;
+}
+#else
 typedef struct lmdb_backend {
   MDB_env* env;
   MDB_dbi dbi;
@@ -1919,3 +2009,4 @@ pl_store* pl_store_new_lmdb(const char* path, size_t map_size) {
       .close = lmdb_close,
   });
 }
+#endif

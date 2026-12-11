@@ -69,6 +69,10 @@ void pl_thread_start_nf(pl_thread* t, pl_val v);
 /* Arm a deep normalization of (f x) — the actor boot shape, the
  * reference `force (fn % N 0)`. */
 void pl_thread_start_call_nf(pl_thread* t, pl_val f, pl_val x);
+/* Arm a direct n-ary application (f args[0] ... args[argc-1]) under a host
+ * result boundary so wormhole return values (such as JPLAN Eval) succeed. */
+void pl_thread_start_apply(pl_thread* t, pl_val f, size_t argc,
+                           const pl_val* args);
 
 /*
  * Run until done, exception, or fuel exhaustion.  The only public

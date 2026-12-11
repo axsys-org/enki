@@ -5,7 +5,9 @@
  * http.c.  Everything here is internal to pkg/enki/src; embedders see
  * only enki/actor.h. */
 
+#ifndef ENKI_WASM
 #include <pthread.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -76,8 +78,10 @@ typedef enum { ER_MODE_LIVE = 0, ER_MODE_RECORD, ER_MODE_REPLAY } er_mode;
 struct er_scheduler {
   pl_store* store;
   er_config cfg;
+#ifndef ENKI_WASM
   pthread_mutex_t mu;
   pthread_cond_t cv;
+#endif
   er_actor* qhead; /* run queue */
   er_actor* qtail;
   er_actor* all_head; /* every actor, creation order */
@@ -110,8 +114,10 @@ typedef enum {
 
 struct er_mt_worker {
   er_mt_executor* ex;
+#ifndef ENKI_WASM
   pthread_t thread;
   pthread_cond_t cv;
+#endif
   er_mt_worker_role role;
   er_actor* actor;
   bool ready;    /* bound actor is runnable but not in an active slice */
@@ -122,8 +128,10 @@ struct er_mt_worker {
 struct er_mt_executor {
   er_scheduler* sys;
   er_actor* root;
-  uint32_t workers;             /* target number of GENERAL workers */
+  uint32_t workers; /* target number of GENERAL workers */
+#ifndef ENKI_WASM
   pthread_cond_t controller_cv; /* run/drive caller; never a pool worker */
+#endif
   er_mt_worker* worker_head;
   size_t general_workers;
   size_t ready_bound;  /* runnable actors on private worker queues */

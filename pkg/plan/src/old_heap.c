@@ -1,5 +1,107 @@
 #include "old_heap.h"
 
+#ifdef ENKI_WASM
+#include "axsys/assume.h"
+
+struct pl_old_heap* pl_old_new(pl_heap* h) {
+  (void)h;
+  return NULL;
+}
+void pl_old_free(pl_heap* h) {
+  (void)h;
+}
+void pl_old_lock(struct pl_old_heap* old) {
+  (void)old;
+}
+void pl_old_unlock(struct pl_old_heap* old) {
+  (void)old;
+}
+pl_cell* pl_old_alloc_locked(struct pl_old_heap* old, size_t cells,
+                             old_span** out_span) {
+  (void)old;
+  (void)cells;
+  (void)out_span;
+  ax_abort("pl_old_alloc_locked on WASM");
+}
+void pl_old_span_mark_store_ref(old_span* sp) {
+  (void)sp;
+}
+void pl_old_clear_rem_bit(struct pl_old_heap* old, pl_cell* p) {
+  (void)old;
+  (void)p;
+}
+bool pl_old_is_marked(struct pl_old_heap* old, pl_val v) {
+  (void)old;
+  (void)v;
+  return false;
+}
+bool pl_old_owns_addr(const struct pl_old_heap* old, uintptr_t addr) {
+  (void)old;
+  (void)addr;
+  return false;
+}
+size_t pl_old_live_bytes(const struct pl_old_heap* old) {
+  (void)old;
+  return 0;
+}
+size_t pl_old_allocated_bytes(const struct pl_old_heap* old) {
+  (void)old;
+  return 0;
+}
+pl_old_promo_item** pl_old_promo_buf(struct pl_old_heap* old) {
+  (void)old;
+  ax_abort("pl_old_promo_buf on WASM");
+}
+void pl_old_maybe_step_major(pl_thread* t, pl_heap* h, bool force_sync) {
+  (void)t;
+  (void)h;
+  (void)force_sync;
+}
+void pl_old_request_gc(struct pl_old_heap* old) {
+  (void)old;
+}
+void pl_old_gc2_scan_store_refs(struct pl_old_heap* old, pl_store* s,
+                                pl_root_visit visit, void* ctx) {
+  (void)old;
+  (void)s;
+  (void)visit;
+  (void)ctx;
+}
+void pl_old_gc2_exact_begin(struct pl_old_heap* old) {
+  (void)old;
+}
+bool pl_old_gc2_exact_mark(struct pl_old_heap* old, uintptr_t addr) {
+  (void)old;
+  (void)addr;
+  return false;
+}
+void pl_old_gc2_exact_end(struct pl_old_heap* old) {
+  (void)old;
+}
+void pl_old_barrier_thunk_update(pl_heap* h, pl_cell* p, pl_kind old_kind,
+                                 pl_val result) {
+  (void)h;
+  (void)p;
+  (void)old_kind;
+  (void)result;
+}
+void pl_old_barrier_thke_update(pl_heap* h, pl_cell* p, pl_val result) {
+  (void)h;
+  (void)p;
+  (void)result;
+}
+void pl_old_barrier_edge(pl_heap* h, pl_cell* p, pl_val old_v, pl_val new_v) {
+  (void)h;
+  (void)p;
+  (void)old_v;
+  (void)new_v;
+}
+void pl_old_mark_store_ref(pl_heap* h, const pl_cell* p) {
+  (void)h;
+  (void)p;
+}
+#else
+
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -41,7 +143,7 @@ static const old_class_meta old_classes[] = {
     {384, 7, true},  {512, 9, false},   {768, 8, true},    {1024, 10, false},
     {1536, 9, true}, {2048, 11, false}, {4096, 12, false},
 };
-#define OLD_CLASSES (sizeof(old_classes) / sizeof(old_classes[0]))
+#define OLD_CLASSES    (sizeof(old_classes) / sizeof(old_classes[0]))
 
 struct old_span {
   struct old_span *next, *prev, *avail_next, *avail_prev, *sweep_next;
@@ -951,3 +1053,4 @@ void pl_old_gc2_exact_end(struct pl_old_heap* old) {
     sp->gc2_bits = NULL;
   }
 }
+#endif

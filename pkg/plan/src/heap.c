@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef ENKI_WASM
 #include <sys/mman.h>
+#endif
 
 #include "axsys/assume.h"
 #include "axsys/ds.h"
@@ -15,6 +17,7 @@
 #include "old_heap.h"
 #include "plan/nogfx.h"
 #include "plan/store.h"
+#include "store_internal.h"
 
 #ifdef PL_CACHE_STATS
 static pthread_mutex_t pl_cache_stats_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -216,6 +219,12 @@ static void pl_cache_stats_merge(const pl_cache_stats* s) {
 /* ── Heap lifecycle ────────────────────────────────────────────────────── */
 
 static pl_cell* pl_space_alloc(size_t cells) {
+#ifdef ENKI_WASM
+  pl_cell* p = calloc(cells, sizeof(pl_cell));
+  ax_assume(p != NULL, "heap semispace allocation failed (%zu cells)", cells);
+  ax_assume(((uintptr_t)p & 7u) == 0, "semispace not 8-aligned");
+  return p;
+#else
   pl_cell* p = mmap(NULL, cells * sizeof(pl_cell), PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANON, -1, 0);
   ax_assume(p != MAP_FAILED, "heap semispace allocation failed (%zu cells)",
@@ -242,20 +251,29 @@ static pl_cell* pl_space_alloc(size_t cells) {
     (void)madvise(p, cells * sizeof(pl_cell), MADV_HUGEPAGE);
 #endif
   return p;
+#endif
 }
 
 static void pl_space_free(pl_cell* space, size_t cells) {
+#ifdef ENKI_WASM
+  (void)cells;
+  free(space);
+#else
   (void)munmap(space, cells * sizeof(pl_cell));
+#endif
 }
 static void pl_space_discard(pl_cell* space, size_t cells) {
-#if defined(__APPLE__)
+#ifdef ENKI_WASM
+  (void)space;
+  (void)cells;
+#elif defined(__APPLE__)
   (void)madvise(space, cells * sizeof(pl_cell), MADV_FREE_REUSABLE);
 #else
   (void)madvise(space, cells * sizeof(pl_cell), MADV_DONTNEED);
 #endif
 }
 static void pl_space_reuse(pl_cell* space, size_t cells) {
-#if defined(__APPLE__)
+#if !defined(ENKI_WASM) && defined(__APPLE__)
   (void)madvise(space, cells * sizeof(pl_cell), MADV_FREE_REUSE);
 #else
   (void)space;
@@ -275,10 +293,10 @@ pl_heap* pl_heap_new(size_t cells, pl_store* store) {
   h->limit = h->from + cells;
   h->store = store;
   if (store != NULL) {
-    pthread_mutex_lock(&store->mu);
+    pl_store_lock(store);
     h->gc2_next = store->heaps;
     store->heaps = h;
-    pthread_mutex_unlock(&store->mu);
+    pl_store_unlock(store);
   }
   return h;
 }
@@ -288,14 +306,14 @@ void pl_heap_free(pl_heap* h) {
     return;
   ax_assume(h->threads == NULL, "free heap before its threads");
   if (h->store != NULL) {
-    pthread_mutex_lock(&h->store->mu);
+    pl_store_lock(h->store);
     pl_heap** at = &h->store->heaps;
     while (*at != h) {
       ax_assume(*at != NULL, "unregistered heap");
       at = &(*at)->gc2_next;
     }
     *at = h->gc2_next;
-    pthread_mutex_unlock(&h->store->mu);
+    pl_store_unlock(h->store);
   }
   pl_old_free(h);
   free(h->remset);
@@ -951,11 +969,14 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h, size_t need_cells) {
   /* Upgrade to generational nursery + non-moving buddy/slab old generation once
    * live data crosses PL_OLD_ACTIVATE_LIVE_CELLS (2 MiB). Tiny short-lived
    * actor heaps stay in classic semispace with zero mmap/thread overhead. */
+#ifndef ENKI_WASM
   if (h->live_cells >= PL_OLD_ACTIVATE_LIVE_CELLS) {
-    (void)pl_old_new(h);
-    pl_minor_collect(t, h, need_cells, false);
-    return;
+    if (pl_old_new(h) != NULL) {
+      pl_minor_collect(t, h, need_cells, false);
+      return;
+    }
   }
+#endif
   int resized = 0;
   /* Copying a large live set for less than one live-set of new allocation
    * causes long, frequent pauses. Grow at ceil(cells/2), with slack so the
@@ -1121,12 +1142,12 @@ pl_thread* pl_thread_new(pl_heap* h) {
       atomic_fetch_add_explicit(&pl_next_profile_lane, 1, memory_order_relaxed);
   ax_assume(t->profile_lane != 0, "profile lane id exhausted");
   if (h->store != NULL)
-    pthread_mutex_lock(&h->store->mu);
+    pl_store_lock(h->store);
   pl_gc_add_root_source(h, pl_thread_roots, t);
   t->gc2_next = h->threads;
   h->threads = t;
   if (h->store != NULL)
-    pthread_mutex_unlock(&h->store->mu);
+    pl_store_unlock(h->store);
   return t;
 }
 
@@ -1141,7 +1162,7 @@ void pl_thread_free(pl_thread* t) {
 #endif
   pl_store* store = t->heap->store;
   if (store != NULL)
-    pthread_mutex_lock(&store->mu);
+    pl_store_lock(store);
   pl_gc_del_root_source(t->heap, pl_thread_roots, t);
   pl_thread** at = &t->heap->threads;
   while (*at != t) {
@@ -1150,7 +1171,7 @@ void pl_thread_free(pl_thread* t) {
   }
   *at = t->gc2_next;
   if (store != NULL)
-    pthread_mutex_unlock(&store->mu);
+    pl_store_unlock(store);
   free(t->vstack);
   free(t->fstack);
   free(t->ustack);

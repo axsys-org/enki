@@ -3,7 +3,9 @@
 #include "axsys/ds.h"
 #include "enki/actor.h"
 #include "../../pkg/plan/src/store_internal.h"
+#ifndef ENKI_WASM
 #include <pthread.h>
+#endif
 #include <stdatomic.h>
 #include <time.h>
 
@@ -231,6 +233,7 @@ TEST(gc2, allocations_after_mark_survive_concurrent_sweep) {
   test_rt_free(&rt);
 }
 
+#ifndef ENKI_WASM
 typedef struct handshake {
   pl_store* s;
   pthread_mutex_t mu;
@@ -296,6 +299,7 @@ TEST(gc2, handshake_waits_for_publication) {
   pthread_mutex_destroy(&h.mu);
   test_rt_free(&rt);
 }
+#endif
 
 TEST(gc2, threshold_requests_only_at_safe_poll) {
   test_rt rt = test_rt_new();
@@ -310,6 +314,7 @@ TEST(gc2, threshold_requests_only_at_safe_poll) {
   test_rt_free(&rt);
 }
 
+#ifndef ENKI_WASM
 static void* blocking_mutator(void* arg) {
   handshake* h = arg;
   pl_store_mutator_enter(h->s);
@@ -654,3 +659,4 @@ TEST(gc2, generational_old_heap_remset_satb_and_gc2) {
   ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0u);
   test_rt_free(&rt);
 }
+#endif

@@ -5,7 +5,11 @@
 #include <string.h>
 
 enum { BATCH_STEPS = 64, BATCH_CELLS = 4096 };
+#ifndef ENKI_WASM
 static pthread_once_t config_once = PTHREAD_ONCE_INIT;
+#else
+static bool config_done;
+#endif
 static bool enabled;
 static void configure(void) {
   const char* v = getenv("PL_BATCH");
@@ -48,7 +52,14 @@ size_t pl_bytecode_width(const pl_op_t* o) {
 }
 
 void pl_batch_prepare(pl_code* c, const uint8_t* targets) {
+#ifndef ENKI_WASM
   (void)pthread_once(&config_once, configure);
+#else
+  if (!config_done) {
+    configure();
+    config_done = true;
+  }
+#endif
   if (!enabled || c->nops > 8192)
     return;
   for (size_t pc = 0; pc < c->nops;) {

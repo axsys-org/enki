@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "axsys/assume.h"
+#include "internal.h"
 #include "plan/build.h"
 #include "plan/eval.h"
 
@@ -39,6 +40,23 @@ static pl_limbs pl_limb_view(const pl_val* v, mp_limb_t* tmp) {
   pl_cell* p = pl_ptr(*v);
   ax_assume(pl_hdr_kind(p[0]) == PL_K_NAT, "limb view of non-nat");
   return (pl_limbs){(const mp_limb_t*)pl_nat_limb_ptr(p), pl_nat_limbs(p)};
+}
+
+char* pl_nat_decimal(const ax_allocator* a, pl_val v, size_t* out_len) {
+  mp_limb_t tmp;
+  pl_limbs limbs = pl_limb_view(&v, &tmp);
+  mpz_t z;
+  mpz_init(z);
+  mpz_import(z, limbs.n, -1, sizeof(mp_limb_t), 0, 0, limbs.p);
+  size_t cap = mpz_sizeinbase(z, 10) + 2;
+  char* out = ax_calloc(a, char, cap);
+  ax_assume(out != NULL, "oom");
+  (void)mpz_get_str(out, 10, z);
+  size_t len = strlen(out);
+  mpz_clear(z);
+  if (out_len != NULL)
+    *out_len = len;
+  return out;
 }
 
 size_t pl_nat_limb_len(pl_val v) {

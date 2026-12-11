@@ -1,21 +1,13 @@
 #include "plan/debug.h"
 
 #include <ctype.h>
-#include <gmp.h>
 #include <string.h>
 
 #include "axsys/sb.h"
+#include "internal.h"
 #include "plan/nat.h"
 #include "plan/store.h"
 #include "plan/value.h"
-
-static void pl_gmp_free(void* ptr, size_t size_s) {
-  if (ptr == NULL)
-    return;
-  void (*free_fn)(void*, size_t) = NULL;
-  mp_get_memory_functions(NULL, NULL, &free_fn);
-  free_fn(ptr, size_s);
-}
 
 static bool pl_nat_printable(pl_val v) {
   size_t n = pl_nat_byte_len(v);
@@ -41,18 +33,14 @@ static void pl_show_nat(ax_sb* sb, pl_val v) {
     ax_sb_append_u64(sb, v);
     return;
   }
-  mpz_t z;
-  mpz_init(z);
-  size_t limbs = pl_nat_limb_len(v);
-  mpz_import(z, limbs, -1, sizeof(uint64_t), 0, 0, pl_nat_limb_ptr(pl_ptr(v)));
-  char* dec = mpz_get_str(NULL, 10, z);
+  size_t len = 0;
+  char* dec = pl_nat_decimal(sb->allocator, v, &len);
   /* ax_sb defers: appended strings are referenced until materialization,
    * so the digits must be copied in — appending dec and then freeing it
    * reads freed memory at build time. */
-  for (const char* q = dec; *q != '\0'; q++)
-    ax_sb_append_char(sb, *q);
-  pl_gmp_free(dec, strlen(dec) + 1);
-  mpz_clear(z);
+  for (size_t i = 0; i < len; i++)
+    ax_sb_append_char(sb, dec[i]);
+  ax_free(sb->allocator, dec);
 }
 
 static bool pl_show_name_raw(ax_sb* sb, pl_val name) {

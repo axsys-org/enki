@@ -66,6 +66,7 @@
             ./pkg
             ./tests
             ./tools
+            ./web
           ];
         };
 
@@ -94,7 +95,7 @@
               "transport"
               "urbit"
               "wire"
-            ]) (_: "sha256-V/VO1NBGbhX/VDQdA6EqrtD8ptYTEpZd5cSqohwFOn0=");
+            ]) (_: "sha256-+KFKUM/6++JeNpGzjAgOKicP6qyLP0KOKnp6Yh2cT2s=");
           };
           __darwinAllowLocalNetworking = true;
           installPhase = ''
@@ -183,6 +184,29 @@
         enkiRelease = mkenki "pgo";
         enkiReleaseNoPGO = mkenki "release";
 
+        jplanDemo = stdenv.mkDerivation {
+          pname = "enki-jplan-demo";
+          version = "0.1.0";
+          inherit src;
+
+          nativeBuildInputs = [pkgs.nodejs];
+
+          dontConfigure = true;
+
+          buildPhase = ''
+            runHook preBuild
+            node web/compile-jplan-demo.mjs ${enkiReleaseNoPGO}/bin/wisp ${reaver}/src build/jplan-demo
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out
+            cp -R build/jplan-demo/. $out/
+            runHook postInstall
+          '';
+        };
+
         mkBinPackage = name: extraInstall:
           pkgs.runCommand "enki-${name}-0.1.0" {
             meta = {
@@ -202,6 +226,103 @@
           cp -R ${reaver}/src $out/share/enki/reaver/src
         '';
         assemblerPackage = mkBinPackage "assembler" "";
+
+        wasmPkgs = pkgs.pkgsCross.wasi32;
+        enkiWasm = wasmPkgs.stdenv.mkDerivation {
+          pname = "enki-wasm";
+          version = "0.1.0";
+          inherit src;
+
+          nativeBuildInputs = [
+            pkgs.gnumake
+            pkgs.nodejs
+            pkgs.python3
+          ];
+
+          dontConfigure = true;
+          enableParallelBuilding = true;
+          hardeningDisable = ["fortify" "fortify3"];
+
+          buildPhase = ''
+            runHook preBuild
+            make BUILD_TYPE=wasm REAVER_SRC=${reaver}/src JPLAN_DEMO_DIR=${jplanDemo} lib wasm-browser
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            install -d $out/lib $out/include/axsys $out/include/plan $out/include/enki $out/share/enki/browser
+            install -m 0644 build/wasm/lib/*.a $out/lib/
+            install -m 0644 pkg/axsys/include/axsys/*.h $out/include/axsys/
+            install -m 0644 pkg/plan/include/plan/*.h $out/include/plan/
+            install -m 0644 pkg/enki/include/enki/*.h $out/include/enki/
+            install -m 0644 build/wasm/browser/wisp.wasm $out/share/enki/browser/wisp.wasm
+            install -m 0644 build/wasm/browser/reaver-src.json $out/share/enki/browser/reaver-src.json
+            install -m 0644 web/wisp.html $out/share/enki/browser/wisp.html
+            install -m 0644 web/wisp.js $out/share/enki/browser/wisp.js
+            install -m 0644 web/jplan.html $out/share/enki/browser/jplan.html
+            install -m 0644 web/jplan.js $out/share/enki/browser/jplan.js
+            install -m 0644 web/jplan-host.mjs $out/share/enki/browser/jplan-host.mjs
+            install -m 0644 web/wormhole-table.mjs $out/share/enki/browser/wormhole-table.mjs
+            install -m 0644 web/silo-storage.mjs $out/share/enki/browser/silo-storage.mjs
+            install -m 0644 web/silo-worker.mjs $out/share/enki/browser/silo-worker.mjs
+            install -m 0644 web/silo-smoke.html $out/share/enki/browser/silo-smoke.html
+            install -m 0644 web/silo-browser-smoke.mjs $out/share/enki/browser/silo-browser-smoke.mjs
+            install -m 0755 web/reaver-bundle.mjs $out/share/enki/browser/reaver-bundle.mjs
+            install -m 0755 web/wisp-devserver.mjs $out/share/enki/browser/wisp-devserver.mjs
+            runHook postInstall
+          '';
+
+          meta = {
+            description = "enki libraries and browser Wisp harness cross-compiled to wasm32-wasi modules";
+            license = lib.licenses.mit;
+            platforms = ["wasm32-wasi"];
+          };
+        };
+
+        enkiWasmCheck = wasmPkgs.stdenv.mkDerivation {
+          pname = "enki-wasm-check";
+          version = "0.1.0";
+          inherit src;
+
+          nativeBuildInputs =
+            [
+              pkgs.gnumake
+              pkgs.nodejs
+              pkgs.python3
+            ]
+            ++ lib.optionals stdenv.isLinux [
+              pkgs.playwright-driver.browsers
+              pkgs.playwright-test
+            ];
+
+          PLAYWRIGHT_BROWSERS_PATH = lib.optionalString stdenv.isLinux "${pkgs.playwright-driver.browsers}";
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+          ENKI_PLAYWRIGHT_MODULE = lib.optionalString stdenv.isLinux "${pkgs.playwright-test}/lib/node_modules/playwright/index.mjs";
+
+          dontConfigure = true;
+          enableParallelBuilding = true;
+          hardeningDisable = ["fortify" "fortify3"];
+
+          buildPhase = ''
+            runHook preBuild
+            node web/silo-storage-test.mjs
+            make BUILD_TYPE=wasm REAVER_SRC=${reaver}/src JPLAN_DEMO_DIR=${jplanDemo} lib wasm-test-binaries wasm-browser
+            node web/run-wasm-tests.mjs build/wasm/tests/unit build/wasm/tests/property
+            node web/wisp-smoke.mjs build/wasm/browser/wisp.wasm .
+            ${lib.optionalString stdenv.isLinux ''
+              ENKI_WASM_BROWSER=build/wasm/browser/wisp.wasm node web/silo-browser-test.mjs
+            ''}
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out
+            touch $out/passed
+            runHook postInstall
+          '';
+        };
 
         mkCheckArgs = buildType: suffix: makeArgs:
           (mkWithCompiler buildType {
@@ -351,6 +472,8 @@
             enki-release = enkiReleaseNoPGO;
             wisp = wispPackage;
             assembler = assemblerPackage;
+            jplan-demo = jplanDemo;
+            enki-wasm = enkiWasm;
             mesa = mesaBridge;
             enki-debug = mkenki "debug";
             enki-asan = mkenki "asan";
@@ -367,6 +490,7 @@
         checks =
           testChecks
           // {
+            wasm = enkiWasmCheck;
             format = treefmtEval.config.build.check self;
             plangrm-generated =
               pkgs.runCommand "enki-plangrm-generated" {

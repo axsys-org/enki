@@ -69,6 +69,7 @@ TEST(bat, validation_and_virtual_runs) {
   test_rt_free(&rt);
 }
 
+#ifndef ENKI_WASM
 TEST(bat, read_file_above_nat_limit_and_jail) {
   char dir[] = "/tmp/enki-bat-XXXXXX";
   ASSERT_NOT_NULL(mkdtemp(dir));
@@ -99,3 +100,4 @@ TEST(bat, read_file_above_nat_limit_and_jail) {
   rmdir(dir);
   test_rt_free(&rt);
 }
+#endif
