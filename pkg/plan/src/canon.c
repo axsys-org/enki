@@ -109,10 +109,12 @@ typedef struct cn {
   int nc;             /* nameVars fresh counter, threads whole doc */
 } cn;
 
+#ifndef CN_ARENA_CAP
 #ifdef ENKI_WASM
 #define CN_ARENA_CAP ((size_t)1 << 27)
 #else
 #define CN_ARENA_CAP ((size_t)1 << 31)
+#endif
 #endif
 
 static void* cn_alloc(cn* c, size_t n) {

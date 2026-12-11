@@ -11,6 +11,7 @@
 #include <string.h>
 #ifndef ENKI_WASM
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -28,6 +29,7 @@
 #include "plan/build.h"
 #include "plan/eval.h"
 #include "plan/nat.h"
+#include "plan/nogfx.h"
 #include "plan/heap.h"
 #ifndef ENKI_WASM
 #include "plan/host_native.h"
@@ -36,7 +38,7 @@
 #include "plan/rplan.h"
 
 /*
- * wisp [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...]
+ * wisp [--gui] [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...]
  * [--profile-json FILE] DIR MODULE [FUNCTION ARGS...]
  *
  * Loads MODULE (and its @includes) from DIR, then optionally applies the
@@ -649,12 +651,12 @@ static bool boot_parse_double(const char* s, double* out) {
 }
 
 static void boot_usage(const char* argv0_c) {
-  fprintf(
-      stderr,
-      "usage: %s [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...] "
-      "[--wait-for-tracy[=SECONDS]] "
-      "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
-      argv0_c);
+  fprintf(stderr,
+          "usage: %s [--gui] [--text-hash] "
+          "[--file-root DIR | --file-mount /PATH=DIR ...] "
+          "[--wait-for-tracy[=SECONDS]] "
+          "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
+          argv0_c);
 }
 
 static const char* boot_env_file_root(void) {
@@ -832,185 +834,14 @@ static int boot_bundle_run(int argc, char** argv, const en_bundle* bundle) {
   en_wisp_free(w);
   pl_heap_free(heap);
   pl_store_free(store);
+  pl_nogfx_poll();
   return status;
 }
 
-static int boot_from_files(int argc, char** argv, pl_file_mount* mounts);
-
-int main(int argc, char** argv) {
-  en_bundle bundle;
-  char bundle_err[256];
-  int found = en_bundle_locate(&bundle, bundle_err, sizeof(bundle_err));
-  if (found < 0) {
-    fprintf(stderr, "enki: %s\n", bundle_err);
-    return 126;
-  }
-  const char* mode = getenv("ENKI_BUNDLE_MODE");
-  bool rebundle = found > 0 && mode != NULL && strcmp(mode, "1") == 0;
-  if (found > 0 || (argc > 1 && strcmp(argv[1], "bundle") == 0)) {
-    /* Neither the bundle writer nor a bundled program opens a global cache. */
-    if (setenv("PL_CODECACHE", "0", 1) != 0) {
-      fprintf(stderr, "enki: cannot disable persistent cache\n");
-      en_bundle_close(&bundle);
-      return 126;
-    }
-    int status;
-    if (found > 0 && !rebundle) {
-      struct sigaction action = {.sa_handler = SIG_DFL};
-      sigemptyset(&action.sa_mask);
-      if (sigaction(SIGPIPE, &action, NULL) != 0) {
-        fprintf(stderr, "enki: cannot restore SIGPIPE\n");
-        en_bundle_close(&bundle);
-        return 126;
-      }
-      pl_rplan_unix_tool();
-      status = boot_bundle_run(argc, argv, &bundle);
-    } else if (argc > 1 && strcmp(argv[1], "bundle") == 0) {
-      status = boot_bundle_command(argc, argv, &bundle);
-    } else {
-      fprintf(stderr, "enki: ENKI_BUNDLE_MODE=1 requires the bundle command\n");
-      status = 2;
-    }
-    en_bundle_close(&bundle);
-    return status;
-  }
-
-  pl_file_mount* mounts = calloc((size_t)argc + 1, sizeof(*mounts));
-  ax_assume(mounts != NULL, "oom");
-  int status = boot_from_files(argc, argv, mounts);
-  for (size_t i = 0; mounts[i].root; i++)
-    free((void*)mounts[i].root);
-  free(mounts);
-  return status;
-}
-
-static bool boot_add_mount(pl_file_mount* entries, size_t count, char* spec) {
-  char* eq = strchr(spec, '=');
-  if (eq == NULL || !eq[1]) {
-    fprintf(stderr, "wisp: expected --file-mount /PATH=DIR\n");
-    return false;
-  }
-  *eq = 0;
-  if (!pl_rplan_mount_allowed((pl_file_mounts){entries, count}, spec)) {
-    fprintf(stderr, "wisp: invalid or overlapping file mount: %s\n", spec);
-    return false;
-  }
-  char* root = realpath(eq + 1, NULL);
-  struct stat st;
-  if (!root || stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
-    fprintf(stderr, "wisp: file mount is not a directory: %s\n", eq + 1);
-    free(root);
-    return false;
-  }
-  entries[count] = (pl_file_mount){.prefix = spec, .root = root};
-  return true;
-}
-
-static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
-  boot_default_codecache();
-  if (!boot_configure_tracy_quantum()) {
-    fprintf(stderr, "wisp: cannot configure Tracy quantum: %s\n",
-            strerror(errno));
-    return 1;
-  }
-  const char* file_root_c = NULL;
-  size_t mount_count = 0;
-  const char* profile_json_c = NULL;
-  double tracy_wait_s = 0.0;
-  bool text_hash_f = false;
-  volatile int argi = 1;
-  while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
-    if (strcmp(argv[argi], "--") == 0) {
-      argi++;
-      break;
-    }
-    if (strcmp(argv[argi], "--text-hash") == 0) {
-      text_hash_f = true;
-      argi++;
-      continue;
-    }
-    bool mount =
-        strcmp(argv[argi], "--file-mount") == 0 ||
-        strncmp(argv[argi], "--file-mount=", sizeof("--file-mount=") - 1) == 0;
-    if (mount || strcmp(argv[argi], "--file-root") == 0 ||
-        strncmp(argv[argi], "--file-root=", sizeof("--file-root=") - 1) == 0) {
-      char* value = strchr(argv[argi++], '=');
-      if (value) {
-        value++;
-      } else if (argi < argc) {
-        value = argv[argi++];
-      }
-      if (!value || !*value) {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      if (mount) {
-        if (!boot_add_mount(mounts, mount_count, value))
-          return 2;
-        mount_count++;
-      } else {
-        file_root_c = value;
-      }
-      continue;
-    }
-    if (strcmp(argv[argi], "--profile-json") == 0) {
-      if (argi + 1 >= argc || argv[argi + 1][0] == '\0') {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      profile_json_c = argv[argi + 1];
-      argi += 2;
-      continue;
-    }
-    const char json_prefix_c[] = "--profile-json=";
-    size_t json_prefix_s = sizeof(json_prefix_c) - 1;
-    if (strncmp(argv[argi], json_prefix_c, json_prefix_s) == 0) {
-      profile_json_c = argv[argi] + json_prefix_s;
-      if (profile_json_c[0] == '\0') {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      argi++;
-      continue;
-    }
-    if (strcmp(argv[argi], "--wait-for-tracy") == 0) {
-      tracy_wait_s = 10.0;
-      if (argi + 1 < argc && strncmp(argv[argi + 1], "--", 2) != 0) {
-        double parsed_s;
-        if (boot_parse_double(argv[argi + 1], &parsed_s)) {
-          tracy_wait_s = parsed_s;
-          argi++;
-        }
-      }
-      argi++;
-      continue;
-    }
-    const char tracy_prefix_c[] = "--wait-for-tracy=";
-    size_t tracy_prefix_s = sizeof(tracy_prefix_c) - 1;
-    if (strncmp(argv[argi], tracy_prefix_c, tracy_prefix_s) == 0) {
-      if (!boot_parse_double(argv[argi] + tracy_prefix_s, &tracy_wait_s)) {
-        boot_usage(argv[0]);
-        return 2;
-      }
-      argi++;
-      continue;
-    }
-    boot_usage(argv[0]);
-    return 2;
-  }
-
-  if (argc - argi < 2) {
-    boot_usage(argv[0]);
-    return 2;
-  }
-  if (mount_count && file_root_c) {
-    fprintf(stderr, "wisp: --file-root and --file-mount overlap at /\n");
-    return 2;
-  }
-
-  if (!mount_count && !file_root_c)
-    file_root_c = boot_env_file_root();
-
+static int wisp_run_body(int argc, char** argv, int argi,
+                         const char* file_root_c, pl_file_mount* mounts,
+                         size_t mount_count, const char* profile_json_c,
+                         double tracy_wait_s, bool text_hash_f) {
   if (profile_json_c != NULL && !ax_profile_json_start(profile_json_c)) {
     fprintf(stderr, "wisp: cannot open profile JSON `%s`: %s\n", profile_json_c,
             strerror(errno));
@@ -1118,10 +949,264 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
   en_wisp_free(w);
   pl_heap_free(heap);
   pl_store_free(store);
+  pl_nogfx_poll();
   if (!ax_profile_json_finish()) {
     fprintf(stderr, "wisp: failed to finalize profile JSON\n");
     exit_code = 1;
   }
   return exit_code;
+}
+
+#if defined(PL_NOGFX) && defined(__APPLE__)
+typedef struct wisp_gui_args {
+  int argc;
+  char** argv;
+  int argi;
+  const char* file_root_c;
+  pl_file_mount* mounts;
+  size_t mount_count;
+  const char* profile_json_c;
+  double tracy_wait_s;
+  bool text_hash_f;
+  int rc;
+} wisp_gui_args;
+
+static void* wisp_gui_render_thread(void* raw) {
+  wisp_gui_args* a = raw;
+  pl_nogfx_set_render_thread();
+  a->rc = wisp_run_body(a->argc, a->argv, a->argi, a->file_root_c, a->mounts,
+                        a->mount_count, a->profile_json_c, a->tracy_wait_s,
+                        a->text_hash_f);
+  pl_nogfx_clear_render_thread();
+  pl_nogfx_os_main_stop();
+  return NULL;
+}
+#endif
+
+static bool boot_add_mount(pl_file_mount* entries, size_t count, char* spec) {
+  char* eq = strchr(spec, '=');
+  if (eq == NULL || !eq[1]) {
+    fprintf(stderr, "wisp: expected --file-mount /PATH=DIR\n");
+    return false;
+  }
+  *eq = 0;
+  if (!pl_rplan_mount_allowed((pl_file_mounts){entries, count}, spec)) {
+    fprintf(stderr, "wisp: invalid or overlapping file mount: %s\n", spec);
+    return false;
+  }
+  char* root = realpath(eq + 1, NULL);
+  struct stat st;
+  if (!root || stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    fprintf(stderr, "wisp: file mount is not a directory: %s\n", eq + 1);
+    free(root);
+    return false;
+  }
+  entries[count] = (pl_file_mount){.prefix = spec, .root = root};
+  return true;
+}
+
+static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
+  boot_default_codecache();
+  if (!boot_configure_tracy_quantum()) {
+    fprintf(stderr, "wisp: cannot configure Tracy quantum: %s\n",
+            strerror(errno));
+    return 1;
+  }
+  const char* file_root_c = NULL;
+  size_t mount_count = 0;
+  const char* profile_json_c = NULL;
+  double tracy_wait_s = 0.0;
+  bool text_hash_f = false;
+  bool gui_split_f = false;
+  int argi = 1;
+  while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
+    if (strcmp(argv[argi], "--") == 0) {
+      argi++;
+      break;
+    }
+    if (strcmp(argv[argi], "--gui") == 0) {
+      gui_split_f = true;
+      argi++;
+      continue;
+    }
+    if (strcmp(argv[argi], "--text-hash") == 0) {
+      text_hash_f = true;
+      argi++;
+      continue;
+    }
+    bool mount =
+        strcmp(argv[argi], "--file-mount") == 0 ||
+        strncmp(argv[argi], "--file-mount=", sizeof("--file-mount=") - 1) == 0;
+    if (mount || strcmp(argv[argi], "--file-root") == 0 ||
+        strncmp(argv[argi], "--file-root=", sizeof("--file-root=") - 1) == 0) {
+      char* value = strchr(argv[argi++], '=');
+      if (value) {
+        value++;
+      } else if (argi < argc) {
+        value = argv[argi++];
+      }
+      if (!value || !*value) {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      if (mount) {
+        if (!boot_add_mount(mounts, mount_count, value))
+          return 2;
+        mount_count++;
+      } else {
+        file_root_c = value;
+      }
+      continue;
+    }
+    if (strcmp(argv[argi], "--profile-json") == 0) {
+      if (argi + 1 >= argc || argv[argi + 1][0] == '\0') {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      profile_json_c = argv[argi + 1];
+      argi += 2;
+      continue;
+    }
+    const char json_prefix_c[] = "--profile-json=";
+    size_t json_prefix_s = sizeof(json_prefix_c) - 1;
+    if (strncmp(argv[argi], json_prefix_c, json_prefix_s) == 0) {
+      profile_json_c = argv[argi] + json_prefix_s;
+      if (profile_json_c[0] == '\0') {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      argi++;
+      continue;
+    }
+    if (strcmp(argv[argi], "--wait-for-tracy") == 0) {
+      tracy_wait_s = 10.0;
+      if (argi + 1 < argc && strncmp(argv[argi + 1], "--", 2) != 0) {
+        double parsed_s;
+        if (boot_parse_double(argv[argi + 1], &parsed_s)) {
+          tracy_wait_s = parsed_s;
+          argi++;
+        }
+      }
+      argi++;
+      continue;
+    }
+    const char tracy_prefix_c[] = "--wait-for-tracy=";
+    size_t tracy_prefix_s = sizeof(tracy_prefix_c) - 1;
+    if (strncmp(argv[argi], tracy_prefix_c, tracy_prefix_s) == 0) {
+      if (!boot_parse_double(argv[argi] + tracy_prefix_s, &tracy_wait_s)) {
+        boot_usage(argv[0]);
+        return 2;
+      }
+      argi++;
+      continue;
+    }
+    boot_usage(argv[0]);
+    return 2;
+  }
+
+  if (argc - argi < 2) {
+    boot_usage(argv[0]);
+    return 2;
+  }
+  if (mount_count && file_root_c) {
+    fprintf(stderr, "wisp: --file-root and --file-mount overlap at /\n");
+    return 2;
+  }
+  if (!mount_count && !file_root_c)
+    file_root_c = boot_env_file_root();
+
+#if defined(PL_NOGFX) && defined(__APPLE__)
+  if (gui_split_f) {
+    pl_nogfx_os_main_prepare();
+    wisp_gui_args ga = {
+        .argc = argc,
+        .argv = argv,
+        .argi = argi,
+        .file_root_c = file_root_c,
+        .mounts = mounts,
+        .mount_count = mount_count,
+        .profile_json_c = profile_json_c,
+        .tracy_wait_s = tracy_wait_s,
+        .text_hash_f = text_hash_f,
+        .rc = 1,
+    };
+    pthread_t tid;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+      fprintf(stderr, "wisp: failed to init GUI render thread attributes\n");
+      return 1;
+    }
+    if (pthread_attr_setstacksize(&attr, (size_t)16 * 1024 * 1024) != 0) {
+      pthread_attr_destroy(&attr);
+      fprintf(stderr, "wisp: failed to set GUI render thread stack size\n");
+      return 1;
+    }
+    if (pthread_create(&tid, &attr, wisp_gui_render_thread, &ga) != 0) {
+      pthread_attr_destroy(&attr);
+      fprintf(stderr, "wisp: failed to spawn GUI render thread\n");
+      return 1;
+    }
+    pthread_attr_destroy(&attr);
+    pl_nogfx_os_main_run();
+    ax_assume(pthread_join(tid, NULL) == 0, "wisp GUI render thread join");
+    return ga.rc;
+  }
+#else
+  if (gui_split_f) {
+#ifndef PL_NOGFX
+    fprintf(stderr, "wisp: --gui requested on build without NOGFX support\n");
+#endif
+  }
+#endif
+
+  return wisp_run_body(argc, argv, argi, file_root_c, mounts, mount_count,
+                       profile_json_c, tracy_wait_s, text_hash_f);
+}
+
+int main(int argc, char** argv) {
+  en_bundle bundle;
+  char bundle_err[256];
+  int found = en_bundle_locate(&bundle, bundle_err, sizeof(bundle_err));
+  if (found < 0) {
+    fprintf(stderr, "enki: %s\n", bundle_err);
+    return 126;
+  }
+  const char* mode = getenv("ENKI_BUNDLE_MODE");
+  bool rebundle = found > 0 && mode != NULL && strcmp(mode, "1") == 0;
+  if (found > 0 || (argc > 1 && strcmp(argv[1], "bundle") == 0)) {
+    /* Neither the bundle writer nor a bundled program opens a global cache. */
+    if (setenv("PL_CODECACHE", "0", 1) != 0) {
+      fprintf(stderr, "enki: cannot disable persistent cache\n");
+      en_bundle_close(&bundle);
+      return 126;
+    }
+    int status;
+    if (found > 0 && !rebundle) {
+      struct sigaction action = {.sa_handler = SIG_DFL};
+      sigemptyset(&action.sa_mask);
+      if (sigaction(SIGPIPE, &action, NULL) != 0) {
+        fprintf(stderr, "enki: cannot restore SIGPIPE\n");
+        en_bundle_close(&bundle);
+        return 126;
+      }
+      pl_rplan_unix_tool();
+      status = boot_bundle_run(argc, argv, &bundle);
+    } else if (argc > 1 && strcmp(argv[1], "bundle") == 0) {
+      status = boot_bundle_command(argc, argv, &bundle);
+    } else {
+      fprintf(stderr, "enki: ENKI_BUNDLE_MODE=1 requires the bundle command\n");
+      status = 2;
+    }
+    en_bundle_close(&bundle);
+    return status;
+  }
+
+  pl_file_mount* mounts = calloc((size_t)argc + 1, sizeof(*mounts));
+  ax_assume(mounts != NULL, "oom");
+  int status = boot_from_files(argc, argv, mounts);
+  for (size_t i = 0; mounts[i].root; i++)
+    free((void*)mounts[i].root);
+  free(mounts);
+  return status;
 }
 #endif

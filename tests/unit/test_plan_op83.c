@@ -1381,6 +1381,53 @@ TEST(op83, bip340_rejects_malformed_and_invalid_inputs) {
   test_rt_free(&rt);
 }
 
+TEST(op83, gc_collect_manual_and_threshold) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  size_t base = t->vsp;
+
+  /* Allocate transient garbage on the local semispace without rooting it. */
+  for (int i = 0; i < 64; i++)
+    (void)test_app2(t, 0, (pl_val)i, (pl_val)(i + 1));
+
+  /* Threshold far above current heap usage skips collection and returns 0. */
+  size_t used_before =
+      (size_t)(t->heap->free - t->heap->from) * sizeof(pl_cell);
+  ASSERT(used_before > 0);
+  pl_vpush(t, (pl_val)(1ULL << 30));
+  pl_val skipped = test_crypto(t, "GCCollect", 1, base);
+  ASSERT_EQ(skipped, 0u);
+  t->vsp = base;
+
+  /* Threshold == 0 forces collection, reclaims garbage, returns live > 0. */
+  pl_vpush(t, 0);
+  pl_val live_bytes = test_crypto(t, "GCCollect", 1, base);
+  ASSERT(pl_is_nat63(live_bytes) && live_bytes > 0);
+#ifndef PL_GC_STRESS
+  size_t used_after = (size_t)(t->heap->free - t->heap->from) * sizeof(pl_cell);
+  ASSERT(used_after < used_before);
+#endif
+  t->vsp = base;
+
+#ifndef PL_GC_STRESS
+  /* Threshold <= used_bytes triggers collection too. Under PL_GC_STRESS,
+   * intermediate reserves in test_app2/test_crypto already collect before
+   * GCCollect runs, leaving alloc_cells below used_again. */
+  for (int i = 0; i < 64; i++)
+    (void)test_app2(t, 0, (pl_val)i, (pl_val)(i + 1));
+  size_t used_again = (size_t)(t->heap->free - t->heap->from) * sizeof(pl_cell);
+  pl_vpush(t, (pl_val)used_again);
+  pl_val live2 = test_crypto(t, "GCCollect", 1, base);
+  ASSERT(pl_is_nat63(live2) && live2 > 0);
+  ASSERT((size_t)(t->heap->free - t->heap->from) * sizeof(pl_cell) <
+         used_again);
+  t->vsp = base;
+#endif
+
+  test_rt_free(&rt);
+}
+
 TEST(op83, ed25519_add_scalar_vectors_and_verify) {
   /* Independent vectors computed from zuse.hoon ++scap / ++scas on RFC 8032
    * test 1 keypair (seed 9d61b19d...).  Covers zero scalar, scalar=1,

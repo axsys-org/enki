@@ -75,6 +75,7 @@ typedef enum {
   PL_F_OPHOST,     /* host arguments, including capability rows */
   PL_F_CAPS,       /* force the capability row spine */
   PL_F_CAPITEM,    /* a: copied row, k: host-evaluated element */
+  PL_F_TRY_TIMED,  /* a: monotonic deadline (us), b: previous timed fsp */
   PL_F_KIND_COUNT, /* sentinel: sizes pl_run's RETURN dispatch table    */
 } pl_frame_kind;
 
@@ -213,6 +214,8 @@ struct pl_thread {
    * stack, and these slots.  All pl_val fields here are root slots.
    */
   uint64_t fuel;         /* reductions remaining this quantum */
+  size_t timed_top;      /* 1-based frame index; no timed evaluation when 0 */
+  size_t timed_expired;  /* target barrier; bypass inner exception handlers */
   uint32_t centry_depth; /* >0: native frames below us — suspension deferred */
   bool suspendable;      /* true only while pl_thread_run drives this thread */
   bool pending_yield;    /* fuel hit 0 inside a C-entry region */
@@ -240,6 +243,8 @@ struct pl_thread {
 
   /* The reference vMode: op 82 (rplan I/O) is callable only in RPLAN
    * mode (REPL / snapshot execution), never while assembling modules. */
+  uint64_t nogfx_session;  /* unique native-resource scope, allocated lazily */
+  void* buffer_session;    /* independent CPU buffer scope, allocated lazily */
   bool rplan_no_resources; /* record/replay cannot encode native handles */
   bool rplan_f;
 
@@ -389,11 +394,13 @@ typedef struct pl_root_entry {
   void* ctx;
 } pl_root_entry;
 
+struct pl_old_heap;
+
 /* Exposed so the reserve fast path and bump allocation inline into the
  * evaluator; only heap.c mutates anything but `free`. */
 struct pl_heap {
-  pl_cell* from; /* active semispace; bump frontier lives here */
-  pl_cell* to;
+  pl_cell* from; /* active semispace / nursery; bump frontier lives here */
+  pl_cell* to;   /* NULL once promoted to generational mode (old != NULL) */
   pl_cell* free;
   pl_cell* limit;
   size_t cells; /* per-space size */
@@ -403,10 +410,28 @@ struct pl_heap {
   pl_thread* threads;
   pl_root_entry* roots;
   size_t nroots, rootcap;
+  /* Non-moving buddy+slab old generation (lazily created when live >= 2 MiB):
+   */
+  uintptr_t old_lo;
+  size_t old_cap; /* 0 when inactive -> single-instruction range check */
+  struct pl_old_heap* old;
+  pl_cell** remset;
+  size_t remset_n, remset_cap;
 #ifndef NDEBUG
   int forbid_depth;
 #endif
 };
+
+static inline ax_always_inline bool pl_heap_is_old(const pl_heap* h,
+                                                   const pl_cell* p) {
+  return (((uintptr_t)p & PL_ADDR_MASK) - h->old_lo) < h->old_cap;
+}
+
+void pl_old_barrier_thunk_update(pl_heap* h, pl_cell* p, pl_kind old_kind,
+                                 pl_val result);
+void pl_old_barrier_thke_update(pl_heap* h, pl_cell* p, pl_val result);
+void pl_old_barrier_edge(pl_heap* h, pl_cell* p, pl_val old_v, pl_val new_v);
+void pl_old_mark_store_ref(pl_heap* h, const pl_cell* p);
 
 /* The ONLY collecting path (out of line); postcondition: headroom >= cells. */
 void pl_gc_reserve_slow(pl_thread* t, size_t cells);
@@ -450,6 +475,8 @@ static inline ax_always_inline pl_cell* pl_bump(pl_thread* t, size_t cells) {
 size_t pl_gc_headroom(pl_thread* t);
 /* Cells of live data after the last collection (diagnostics). */
 size_t pl_gc_live_cells(pl_heap* h);
+/* Collections grow at 50% survival. Growth/trim reserve at least another
+ * live-set worth of space plus the pending allocation and a small reserve. */
 /*
  * Collect at a safe host boundary only after enough allocation has happened
  * to amortize copying the current live set.  The allocation floor prevents

@@ -38,6 +38,7 @@ struct er_actor {
   er_msg* mbox_tail;
   pl_val self_handle;  /* rooted wormhole; 0 remains a legacy self alias */
   er_http_xfer* http;  /* non-NULL: parked on a Fetch, not on Recv */
+  bool gfx_pending;    /* rooted request remains in t->blocked_on */
   bool effectful;      /* has initiated a descriptor-marked host effect */
   er_mt_worker* owner; /* dedicated MT worker after the first effect */
   bool reaped;         /* halted: thread, heap, mailbox and self handle freed */
@@ -99,6 +100,7 @@ struct er_scheduler {
   size_t http_inflight_n;
   er_http_xfer* http_done_head; /* completion FIFO, DONE-read order */
   er_http_xfer* http_done_tail;
+  size_t gfx_pending_n; /* UI-owner requests, including timeline waits */
   size_t http_parked_n; /* actors awaiting a fetch (incl. replay) */
   bool http_pumping;    /* MT executors: single CURLM owner */
   er_mt_executor* mt;   /* at most one persistent MT executor */
@@ -137,6 +139,7 @@ struct er_mt_executor {
   bool entered;        /* a run/drive API call is in progress */
   bool running;        /* workers may execute this generation */
   bool shutdown;
+  uint64_t gfx_wake_gen; /* bumped by er_gfx_wake under sys->mu */
   er_run_reason reason;
 };
 

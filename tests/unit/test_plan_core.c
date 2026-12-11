@@ -393,6 +393,87 @@ TEST(nat, from_decimal_roundtrip) {
 
 /* ── Heap / collector ──────────────────────────────────────────────────── */
 
+/* Fill one reservation with a rooted cyclic row and unreachable garbage.
+ * No intervening reserve: exact occupancy also works under GC stress. */
+static void gc_fill_live_row(pl_thread* t, size_t live_cells) {
+  size_t argc = live_cells - PL_APP_CELLS(0);
+  pl_val* args = calloc(argc, sizeof(*args));
+  ASSERT_NOT_NULL(args);
+  for (size_t i = 0; i < argc; i++)
+    args[i] = 42;
+  pl_gc_reserve(t, t->heap->cells);
+  pl_val row = pl_mk_app_from(t, 0, (uint32_t)argc, args);
+  pl_app_args(pl_ptr(row))[0] = row;
+  pl_vpush(t, row);
+  free(args);
+  (void)pl_bump(t, pl_gc_headroom(t));
+}
+
+TEST(gc, grows_at_half_survival) {
+  const size_t capacities[] = {4096, 4097};
+  for (size_t c = 0; c < sizeof(capacities) / sizeof(capacities[0]); c++) {
+    size_t capacity = capacities[c];
+    size_t threshold = capacity - capacity / 2;
+    for (size_t live = threshold - 1; live <= threshold + 1; live++) {
+      pl_heap* heap = pl_heap_new(capacity, NULL);
+      pl_thread* t = pl_thread_new(heap);
+      pl_thread* other = pl_thread_new(heap);
+      gc_fill_live_row(t, live);
+      pl_vpush(other, t->vstack[0]);
+      pl_gc_collect_now(t);
+      ASSERT_EQ(heap->cells > capacity, live >= threshold);
+      ASSERT_EQ(pl_gc_live_cells(heap), live);
+      ASSERT_EQ(t->vstack[0], other->vstack[0]);
+      pl_cell* row = pl_ptr(t->vstack[0]);
+      ASSERT_EQ(pl_hdr_cells(row[0]), live);
+      ASSERT_EQ(pl_app_args(row)[0], t->vstack[0]);
+      ASSERT_EQ(pl_app_args(row)[pl_app_n(row) - 1], 42);
+      size_t grown = heap->cells;
+      pl_gc_collect_now(t);
+      ASSERT_EQ(heap->cells, grown);
+      ASSERT_EQ(t->vstack[0], other->vstack[0]);
+      ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], t->vstack[0]);
+      pl_thread_free(other);
+      pl_thread_free(t);
+      pl_heap_free(heap);
+    }
+  }
+}
+
+TEST(gc, pressure_and_reserve_collections_grow_live_heaps) {
+  for (size_t mode = 0; mode < 3; mode++) {
+    pl_heap* heap = pl_heap_new(65536, NULL);
+    pl_thread* t = pl_thread_new(heap);
+    gc_fill_live_row(t, 32768);
+    size_t need = mode == 2 ? 3 * heap->cells : 1;
+    if (mode == 0)
+      ASSERT(pl_gc_collect_if_pressure(t, 1));
+    else
+      pl_gc_reserve(t, need);
+    ASSERT(heap->cells > 65536);
+    ASSERT(pl_gc_headroom(t) >= need + pl_gc_live_cells(heap));
+    ASSERT_EQ(pl_gc_live_cells(heap), 32768);
+    ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], t->vstack[0]);
+    pl_thread_free(t);
+    pl_heap_free(heap);
+  }
+}
+
+TEST(gc, trim_preserves_growth_headroom) {
+  pl_heap* heap = pl_heap_new(262144, NULL);
+  pl_thread* t = pl_thread_new(heap);
+  gc_fill_live_row(t, 53248);
+  pl_gc_trim(t);
+  ASSERT(heap->cells < 262144);
+  ASSERT(pl_gc_live_cells(heap) < heap->cells - heap->cells / 2);
+  size_t trimmed = heap->cells;
+  pl_gc_collect_now(t);
+  ASSERT_EQ(heap->cells, trimmed);
+  ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], t->vstack[0]);
+  pl_thread_free(t);
+  pl_heap_free(heap);
+}
+
 static pl_val test_pin_proxy(pl_thread* t, pl_val body) {
   size_t base = t->vsp;
   pl_vpush(t, body);
@@ -667,5 +748,83 @@ TEST(value, show_big_nat_decimal_owns_its_digits) {
   ASSERT_STR_EQ(s, "18446744073709551616");
   ax_free(ax_allocator_system(), s);
 
+  test_rt_free(&rt);
+}
+
+static pl_val call_op66(pl_thread* t, pl_val name, size_t n,
+                        const pl_val* args) {
+  size_t base = t->vsp;
+  pl_vpush(t, test_app(t, name, n, args));
+  pl_vpush(t, test_p66(t));
+  pl_val out = pl_apply(t, t->vstack[base + 1], t->vstack[base]);
+  t->vsp = base;
+  return out;
+}
+
+static pl_val mk_rat(pl_thread* t, pl_val neg, pl_val mag, pl_val den) {
+  pl_val f[3] = {neg, mag, den};
+  return test_app(t, 0, 3, f);
+}
+
+TEST(value, f32_rat_gcd_matmul_primops) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+
+  /* F32Rat(0, 3, 2) == 1.5f (0x3FC00000) and F32Add(1.5, 1.5) == 3.0f. */
+  pl_val f32_args[3] = {0, 3, 2};
+  pl_val f15 = call_op66(t, ax_s6('F', '3', '2', 'R', 'a', 't'), 3, f32_args);
+  ASSERT_EQ(f15, 0x3fc00000u);
+  pl_val add_args[2] = {f15, f15};
+  pl_val f30 = call_op66(t, ax_s6('F', '3', '2', 'A', 'd', 'd'), 2, add_args);
+  ASSERT_EQ(f30, 0x40400000u);
+  pl_val ton = call_op66(t, ax_s6('F', '3', '2', 'T', 'o', 'N'), 1, &f30);
+  ASSERT_EQ(ton, 3u);
+
+  /* Big-nat F32Rat: (3 * 2^80) / (2 * 2^80) == 1.5f on both GMP and WASM. */
+  size_t base = t->vsp;
+  pl_gc_reserve(t, PL_NAT_CELLS(2));
+  uint64_t* limbs;
+  pl_val big3 = pl_mk_nat_limbs(t, 2, &limbs);
+  limbs[0] = 0;
+  limbs[1] = 3u << 16;
+  pl_vpush(t, pl_nat_trim(t, big3));
+  pl_gc_reserve(t, PL_NAT_CELLS(2));
+  pl_val big2 = pl_mk_nat_limbs(t, 2, &limbs);
+  limbs[0] = 0;
+  limbs[1] = 2u << 16;
+  pl_vpush(t, pl_nat_trim(t, big2));
+  pl_val big_f32[3] = {0, t->vstack[base], t->vstack[base + 1]};
+  ASSERT_EQ(call_op66(t, ax_s6('F', '3', '2', 'R', 'a', 't'), 3, big_f32),
+            0x3fc00000u);
+
+  /* Gcd on big nats: gcd(3 * 2^80, 2 * 2^80) == 2^80. */
+  pl_val gcd_args[2] = {t->vstack[base], t->vstack[base + 1]};
+  pl_val g = call_op66(t, ax_s3('G', 'c', 'd'), 2, gcd_args);
+  ASSERT_EQ(pl_nat_limb_len(g), 2u);
+  ASSERT_EQ(pl_nat_limb_at(g, 0), 0u);
+  ASSERT_EQ(pl_nat_limb_at(g, 1), 1u << 16);
+
+  /* RatMul must reduce unreduced 63-bit inputs: (2/4) * (3/5) == 3/10. */
+  pl_vpush(t, mk_rat(t, 0, 2, 4));
+  pl_vpush(t, mk_rat(t, 0, 3, 5));
+  pl_val rm_args[2] = {t->vstack[base + 2], t->vstack[base + 3]};
+  pl_val rm = call_op66(t, ax_s6('R', 'a', 't', 'M', 'u', 'l'), 2, rm_args);
+  pl_cell* rmp = pl_ptr(rm);
+  ASSERT_EQ(pl_app_args(rmp)[0], 0u);
+  ASSERT_EQ(pl_app_args(rmp)[1], 3u);
+  ASSERT_EQ(pl_app_args(rmp)[2], 10u);
+
+  /* RatAdd must normalize negative zero with non-1 denominator: (-0/5) + 0/1 ==
+   * 0/1. */
+  pl_vpush(t, mk_rat(t, 1, 0, 5));
+  pl_vpush(t, mk_rat(t, 0, 0, 1));
+  pl_val ra_args[2] = {t->vstack[base + 4], t->vstack[base + 5]};
+  pl_val ra = call_op66(t, ax_s6('R', 'a', 't', 'A', 'd', 'd'), 2, ra_args);
+  pl_cell* rap = pl_ptr(ra);
+  ASSERT_EQ(pl_app_args(rap)[0], 0u);
+  ASSERT_EQ(pl_app_args(rap)[1], 0u);
+  ASSERT_EQ(pl_app_args(rap)[2], 1u);
+
+  t->vsp = base;
   test_rt_free(&rt);
 }

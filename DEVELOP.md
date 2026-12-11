@@ -5,9 +5,28 @@ enforced dependency direction:
 
 | package | prefix | contents |
 | ----------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pkg/axsys` | `ax_` | GC-oblivious systems substrate: arena, vector, string builder, allocator, sha256. Knows nothing about the heap or value representation. |
-| `pkg/plan` | `pl_` | The PLAN core: value representation, semispace Cheney heap with safepoint+reserve discipline, the explicit-frame reduction machine (whnf/nf), primops, pins, and the content-addressed store (native arena, Silo, LMDB, or memory). |
-| `pkg/enki` | `en_` | Everything above the core: the wisp PLAN-assembly front end (parser, macro expander, module loader) and the `wisp` / `assembler` apps. |
+| `pkg/axsys` | `ax_` | GC-oblivious systems substrate: arena, buddy allocator, vector, string builder, allocator, sha256. Knows nothing about the heap or value representation. |
+| `pkg/plan` | `pl_` | The PLAN core: value representation, generational actor heap (Cheney nursery with lazy non-moving buddy/slab old generation), safepoint+reserve discipline, explicit-frame reduction machine (whnf/nf), primops, byte buffers, pins, and the content-addressed store (native arena, Silo, LMDB, or memory). |
+| `pkg/nogfx` | `ng_` | Optional C++20 native graphics, SDL3 input, HarfBuzz/FreeType font, and ICU Unicode bridge compiled into `libplan.a` when `NOGFX=1`; never includes `plan/` or `enki/` headers. |
+| `pkg/mesa` | `enki_mesa` | Pinned Rust cryptographic/networking bridge linked into `libplan` when `MESA=1`. |
+| `pkg/enki` | `en_` | Everything above the core: the wisp PLAN-assembly front end (parser, macro expander, module loader), multi-threaded actor scheduler, and the `wisp` / `assembler` apps (`wisp --gui` enables split OS-main/render threading on macOS). |
+
+## Cooperative Timeouts (`TryTimed`)
+
+`TryTimed milliseconds function argument` is a provisional op-83 evaluator
+primitive. It deeply evaluates `function argument` and returns `(0 value)` or
+`(1 exception)`, like `Try`; expiry returns `(1 "timeout")`. Zero expires before
+entering the function. Deadlines use monotonic wall time and survive evaluator
+suspension. An expired enclosing deadline bypasses inner `Try` barriers, so an
+inner handler cannot suppress it. Timeout unwinding restores lazy blackholes
+and profiler state through the ordinary exception machinery.
+
+Checks occur at interpreter/JIT fuel checkpoints (at most 8192 reductions while
+timed) and on return from the timed barrier. This is cooperative containment:
+it does not interrupt a running native call or wake a blocked mailbox. A blocked
+computation observes expiry after it resumes. Effects are not rolled back, and
+the operation is not a memory quota. The timer invalidates surrounding `Memo`
+eligibility because its outcome depends on elapsed time.
 
 ## GC Discipline
 
@@ -32,12 +51,17 @@ backed by 64 KiB buddy blocks; objects larger than 4096 bytes receive their
 own buddy extent. Empty spans are discarded and coalesced. Live objects never
 move. Actor semispaces continue to use their existing mappings.
 
-GC2 marks while store mutators are stopped, removes dead weak index entries,
-then resumes execution and sweeps in a background thread. Allocators can help
-sweep when they need a span. Unswept spans are excluded from allocation lists;
-new allocations use fresh or already-swept spans and cannot be reclaimed by
-that cycle. The next mark waits for the previous sweep to complete. Slab
-metadata and buddy splitting/coalescing are serialized by the GC2 mutex.
+GC2 uses two-pause concurrent SATB marking on native targets (and synchronous
+mark-and-sweep on single-threaded WASM). Pause 1 stops store mutators, clears
+per-span mark bitmaps, clears thread `op_memo` caches, traces actor-local
+nurseries (plus remembered sets and `has_store_ref` old-gen spans on non-forced
+collections), and captures the store boundary. Mutators then resume while the
+background worker concurrently drains the store mark graph; new store
+allocations allocate black, and weak-table/proxy mutations record SATB barriers.
+Pause 2 remarks the SATB delta and new code roots, prunes dead weak index
+entries, and hands spans to concurrent sweep. Allocators can help sweep when
+they need a span. Unswept spans are excluded from allocation lists, and slab
+metadata / buddy splitting are serialized by the GC2 mutex.
 
 Roots include every registered gc1 heap's root sources, actor mailboxes,
 registered host root sources, runtime singletons, and code dependencies. The
@@ -139,8 +163,12 @@ direnv allow
 ```
 
 The Makefile also works without Nix when the required tools are installed
-(Clang, matching llvm-profdata, Git, GMP, LMDB, OpenSSL, curl, libsodium, and
-BLAKE3). Plain `make` builds PGO with SLJIT under `build/pgo-sljit`; its first
+(Clang, matching llvm-profdata, Git, GMP, LMDB, OpenSSL, curl, libsodium,
+BLAKE3, and secp256k1; plus C++20 and the six `pkg-config` graphics modules
+`nogfx`, `shrine-input-sdl`, `shrine-font-hb`, `freetype2`, `icu-uc`,
+`icu-i18n` for `NOGFX=1`, or pass `NOGFX=0` to disable graphics; macOS `NOGFX=1`
+builds target macOS 26+). Plain `make` builds PGO with SLJIT under
+`build/pgo-sljit`; its first
 build fetches the pinned SLJIT source and runs PGO training. In `nix develop`,
 the pinned source and profiling tools are supplied by Nix.
 
@@ -304,7 +332,8 @@ nix fmt
 
 `make tidy` consumes `compile_commands.json` (generate with Bear) and runs
 clang-tidy with checks from `.clang-tidy`. `nix fmt` uses treefmt-nix with
-clang-format for C and headers, alejandra for Nix, and mdformat for Markdown.
+clang-format for C, C++ (`*.cpp`/`*.inc`), and headers, alejandra for Nix, and
+mdformat for Markdown.
 
 ## Debugging Linux builds with Docker
 

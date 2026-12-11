@@ -118,8 +118,11 @@ static inline ax_always_inline uint64_t pl_arity(pl_val v) {
       return pl_law_arity(pl_ptr(body));
     return 1; /* pinned nat: 1; pinned app/pin: 1, error at exec */
   }
-  case PL_TAG_APP:
-    return pl_app_need(pl_ptr(v));
+  case PL_TAG_APP: {
+    pl_cell* p = pl_ptr(v);
+    pl_check(p != NULL, "null app pointer");
+    return pl_app_need(p);
+  }
   default:
     pl_invariant_failed(__FILE__, __LINE__, __func__,
                         "pl_arity on a non-WHNF value");
@@ -208,10 +211,16 @@ static inline ax_always_inline pl_val pl_mk_thke_known(pl_thread* t,
 
 static inline ax_always_inline void
 pl_thunk_update(pl_thread* t, pl_val thunk_or_bh, pl_val result) {
-  (void)t;
   pl_cell* p = pl_ptr(thunk_or_bh);
   pl_kind k = pl_hdr_kind(p[0]);
   pl_check(k == PL_K_THUNK || k == PL_K_BH, "thunk_update on a non-thunk");
+  if (ax_unlikely(pl_heap_is_old(t->heap, p))) {
+    pl_old_barrier_thunk_update(t->heap, p, k, result);
+    __atomic_store_n(&p[1], result, __ATOMIC_RELEASE);
+    __atomic_store_n(&p[0], pl_hdr_make(PL_K_IND, 0, 0, pl_hdr_cells(p[0])),
+                     __ATOMIC_RELEASE);
+    return;
+  }
   /* keep the original cell count so the collector copies correctly */
   p[0] = pl_hdr_make(PL_K_IND, 0, 0, pl_hdr_cells(p[0]));
   p[1] = result;
@@ -219,17 +228,23 @@ pl_thunk_update(pl_thread* t, pl_val thunk_or_bh, pl_val result) {
 
 static inline ax_always_inline void pl_thke_update(pl_thread* t, pl_val thke,
                                                    pl_val result) {
-  (void)t;
   pl_cell* p = pl_ptr(thke);
   pl_kind k = pl_hdr_kind(p[0]);
   pl_check(k == PL_K_THKE, "thke_update on a non-thke");
+  if (ax_unlikely(pl_heap_is_old(t->heap, p))) {
+    pl_old_barrier_thke_update(t->heap, p, result);
+    __atomic_store_n(&p[1], result, __ATOMIC_RELEASE);
+    __atomic_store_n(&p[0], pl_hdr_make(PL_K_IND, 0, 0, pl_hdr_cells(p[0])),
+                     __ATOMIC_RELEASE);
+    return;
+  }
   /* keep the original cell count so the collector copies correctly */
   p[0] = pl_hdr_make(PL_K_IND, 0, 0, pl_hdr_cells(p[0]));
   p[1] = result;
 }
 
 /* Snap a normalized child into pointer field `field` of `parent`. */
-void pl_nf_writeback(pl_val parent, uint32_t field, pl_val child);
+void pl_nf_writeback(pl_thread* t, pl_val parent, uint32_t field, pl_val child);
 
 /* Pointer-field map used by nf and the collector: number of pointer
  * fields of a WHNF object and access to field i (APP: head+args;
