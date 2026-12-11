@@ -844,4 +844,116 @@ assert(
 );
 globalThis.fetch = realFetch;
 
+// Verify >63-bit timestamps in Now/Stamp box cleanly without corrupting pl_val tags.
+{
+  instance.exports.wisp_clear_files();
+  setFileRoot("files");
+  const bigTs = (1n << 63n) + 42n;
+  mount("files/hi.txt", "x", bigTs);
+  mount(
+    "src/bigts.plan",
+    `(#bind main (#pin (#law "main" (main args)\n` +
+      `  ((#pin "R") ("Print"\n` +
+      `    ((#pin "B") ("If"\n` +
+      `      ((#pin "B") ("Eq" ((#pin "R") ("Now" 0)) ((#pin "R") ("Stamp" "hi.txt"))))\n` +
+      `      "ok" "bad")))))))\n`,
+  );
+  const strings = ["src", "bigts", "main"];
+  const ptrs = strings.map(allocString);
+  const argvPtr = instance.exports.wisp_alloc(4);
+  try {
+    instance.exports.wisp_set_now(bigTs);
+    const bigRc = instance.exports.wisp_run(ptrs[0], ptrs[1], ptrs[2], 0, argvPtr);
+    assert(bigRc === 0, `bigts failed: ${errors()}`);
+    assert(output(1) === "ok", `bigts stdout mismatch: ${output(1)}`);
+  } finally {
+    ptrs.forEach((ptr, i) => free(ptr, encoder.encode(strings[i]).length + 1));
+    free(argvPtr, 4);
+  }
+}
+
+// Verify syncAudio cancels the previous animation loop instead of stacking RAF loops.
+{
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancel = globalThis.cancelAnimationFrame;
+  const prevAudio = globalThis.AudioContext;
+  const scheduled = new Map();
+  let nextRaf = 1;
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = nextRaf++;
+    scheduled.set(id, fn);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    scheduled.delete(id);
+  };
+  globalThis.AudioContext = class FakeAudioContext {
+    constructor() { this.currentTime = 0; this.destination = {}; }
+    createGain() {
+      return {
+        gain: { value: 0, setTargetAtTime() {} },
+        connect() {},
+      };
+    }
+    createOscillator() {
+      return {
+        type: "sine",
+        frequency: { value: 0, setTargetAtTime() {} },
+        connect() {},
+        start() {},
+        stop() {},
+      };
+    }
+    resume() {}
+    close() {}
+  };
+  const prevDoc = globalThis.document;
+  try {
+    const rafDoc = {
+      body: new FakeNode("body"),
+      createElement(tag) {
+        const node = new FakeNode(tag);
+        if (tag === "canvas") {
+          node.getContext = () => ({
+            fillRect() {},
+            beginPath() {},
+            moveTo() {},
+            lineTo() {},
+            stroke() {},
+            arc() {},
+            fill() {},
+          });
+          node.getBoundingClientRect = () => ({ width: 200, height: 100 });
+        }
+        return node;
+      },
+      createDocumentFragment() {
+        return new FakeNode("fragment");
+      },
+    };
+    globalThis.document = rafDoc;
+    const rafEnv = { root: rafDoc.body, dispatch() {} };
+    installJPlanUI(rafEnv);
+    rafEnv.handleAction("mount");
+    rafEnv.handleAction("toggle-mashup");
+    rafEnv.handleAction("tempo-up");
+    rafEnv.handleAction("next-scene");
+    rafEnv.handleAction("tempo-down");
+    assert(
+      scheduled.size === 1,
+      `expected 1 active animation loop, got ${scheduled.size}`,
+    );
+    rafEnv.handleAction("toggle-mashup");
+    assert(
+      scheduled.size === 0,
+      `expected 0 animation loops after stop, got ${scheduled.size}`,
+    );
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancel;
+    globalThis.AudioContext = prevAudio;
+  }
+}
+
 console.log("wisp browser smoke: OK");

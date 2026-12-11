@@ -213,14 +213,7 @@
             pkgs.gnumake
             pkgs.nodejs
             pkgs.python3
-            pkgs.playwright-driver.browsers
-            pkgs.playwright-test
           ];
-
-          PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
-          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
-          ENKI_PLAYWRIGHT_MODULE = "${pkgs.playwright-test}/lib/node_modules/playwright/index.mjs";
-          __darwinAllowLocalNetworking = true;
 
           dontConfigure = true;
           enableParallelBuilding = true;
@@ -228,23 +221,17 @@
 
           buildPhase = ''
             runHook preBuild
-            node web/silo-storage-test.mjs
-            make BUILD_TYPE=wasm REAVER_SRC=${reaver}/src JPLAN_DEMO_DIR=${jplanDemo} lib wasm-test-binaries wasm-browser
-            node web/run-wasm-tests.mjs build/wasm/tests/unit build/wasm/tests/property
-            node web/wisp-smoke.mjs build/wasm/browser/wisp.wasm .
-            ENKI_WASM_BROWSER=build/wasm/browser/wisp.wasm node web/silo-browser-test.mjs
+            make BUILD_TYPE=wasm REAVER_SRC=${reaver}/src JPLAN_DEMO_DIR=${jplanDemo} lib wasm-browser
             runHook postBuild
           '';
 
           installPhase = ''
             runHook preInstall
-            install -d $out/lib $out/include/axsys $out/include/plan $out/include/enki $out/share/enki/wasm-tests $out/share/enki/browser
+            install -d $out/lib $out/include/axsys $out/include/plan $out/include/enki $out/share/enki/browser
             install -m 0644 build/wasm/lib/*.a $out/lib/
             install -m 0644 pkg/axsys/include/axsys/*.h $out/include/axsys/
             install -m 0644 pkg/plan/include/plan/*.h $out/include/plan/
             install -m 0644 pkg/enki/include/enki/*.h $out/include/enki/
-            cp -R build/wasm/tests/unit $out/share/enki/wasm-tests/
-            cp -R build/wasm/tests/property $out/share/enki/wasm-tests/
             install -m 0644 build/wasm/browser/wisp.wasm $out/share/enki/browser/wisp.wasm
             install -m 0644 build/wasm/browser/reaver-src.json $out/share/enki/browser/reaver-src.json
             install -m 0644 web/wisp.html $out/share/enki/browser/wisp.html
@@ -263,10 +250,54 @@
           '';
 
           meta = {
-            description = "enki libraries, tests, and browser Wisp harness cross-compiled to wasm32-wasi modules";
+            description = "enki libraries and browser Wisp harness cross-compiled to wasm32-wasi modules";
             license = lib.licenses.mit;
             platforms = ["wasm32-wasi"];
           };
+        };
+
+        enkiWasmCheck = wasmPkgs.stdenv.mkDerivation {
+          pname = "enki-wasm-check";
+          version = "0.1.0";
+          inherit src;
+
+          nativeBuildInputs =
+            [
+              pkgs.gnumake
+              pkgs.nodejs
+              pkgs.python3
+            ]
+            ++ lib.optionals stdenv.isLinux [
+              pkgs.playwright-driver.browsers
+              pkgs.playwright-test
+            ];
+
+          PLAYWRIGHT_BROWSERS_PATH = lib.optionalString stdenv.isLinux "${pkgs.playwright-driver.browsers}";
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+          ENKI_PLAYWRIGHT_MODULE = lib.optionalString stdenv.isLinux "${pkgs.playwright-test}/lib/node_modules/playwright/index.mjs";
+
+          dontConfigure = true;
+          enableParallelBuilding = true;
+          hardeningDisable = ["fortify" "fortify3"];
+
+          buildPhase = ''
+            runHook preBuild
+            node web/silo-storage-test.mjs
+            make BUILD_TYPE=wasm REAVER_SRC=${reaver}/src JPLAN_DEMO_DIR=${jplanDemo} lib wasm-test-binaries wasm-browser
+            node web/run-wasm-tests.mjs build/wasm/tests/unit build/wasm/tests/property
+            node web/wisp-smoke.mjs build/wasm/browser/wisp.wasm .
+            ${lib.optionalString stdenv.isLinux ''
+              ENKI_WASM_BROWSER=build/wasm/browser/wisp.wasm node web/silo-browser-test.mjs
+            ''}
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out
+            touch $out/passed
+            runHook postInstall
+          '';
         };
 
         mkCheckArgs = buildType: suffix: makeArgs:
@@ -420,7 +451,7 @@
         checks =
           testChecks
           // {
-            wasm = enkiWasm;
+            wasm = enkiWasmCheck;
             format = treefmtEval.config.build.check self;
             plangrm-generated =
               pkgs.runCommand "enki-plangrm-generated" {

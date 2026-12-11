@@ -462,7 +462,13 @@ function syncAudio(environment) {
   const context = canvas.getContext("2d");
   if (!context) return;
   const audio = environment.audio;
+  if (!audio) return;
+  if (audio.raf && globalThis.cancelAnimationFrame)
+    cancelAnimationFrame(audio.raf);
+  audio.raf = 0;
+  const gen = (audio.rafGen = (audio.rafGen ?? 0) + 1);
   const draw = (time) => {
+    if (environment.audio !== audio || audio.rafGen !== gen) return;
     const rect = canvas.getBoundingClientRect();
     canvas.width = Math.max(1, rect.width);
     canvas.height = Math.max(1, rect.height);
@@ -481,7 +487,8 @@ function syncAudio(environment) {
     });
     context.fillStyle = scene.accent;
     context.beginPath(); context.arc(canvas.width / 2, canvas.height / 2, 18 + 6 * Math.sin(time / 250), 0, Math.PI * 2); context.fill();
-    if (environment.audio === audio) audio.raf = requestAnimationFrame(draw);
+    if (environment.audio === audio && audio.rafGen === gen)
+      audio.raf = requestAnimationFrame(draw);
   };
   audio.raf = requestAnimationFrame(draw);
 }

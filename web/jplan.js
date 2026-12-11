@@ -107,12 +107,16 @@ function runAction(action, payload) {
   environment.pendingAction = action;
   environment.pendingPayload = payload;
 
-  const environmentToken = wormholes.adopt(environment);
   const actionBytes = encoder.encode(action);
   const payloadBytes = encoder.encode(payload);
   const actionAllocation = allocate(actionBytes);
-  const payloadAllocation = allocate(payloadBytes);
+  let payloadAllocation = null;
+  let environmentToken = 0n;
+  let dispatched = false;
   try {
+    payloadAllocation = allocate(payloadBytes);
+    environmentToken = wormholes.adopt(environment);
+    dispatched = true;
     const rc = instance.exports.wisp_jplan_dispatch(
       environmentToken,
       actionAllocation.ptr,
@@ -124,8 +128,10 @@ function runAction(action, payload) {
     if (wormholes.size !== 0)
       throw new Error(`${wormholes.size} wormhole table entries leaked`);
   } finally {
+    if (!dispatched && environmentToken !== 0n)
+      wormholes.release(environmentToken);
+    if (payloadAllocation !== null) free(payloadAllocation);
     free(actionAllocation);
-    free(payloadAllocation);
   }
 }
 

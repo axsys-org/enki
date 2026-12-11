@@ -167,7 +167,16 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  const target = resolveRequest(req.url ?? "/");
+  let target;
+  try {
+    target = resolveRequest(req.url ?? "/");
+  } catch (error) {
+    if (error instanceof URIError) {
+      send(res, 400, "bad request\n");
+      return;
+    }
+    throw error;
+  }
   if (!target) {
     send(res, 403, "forbidden\n");
     return;

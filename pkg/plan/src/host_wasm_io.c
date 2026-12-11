@@ -178,6 +178,15 @@ pl_val pl_op82_write_file(pl_thread* t, size_t ab) {
   return ok ? 1 : 0;
 }
 
+static pl_val rp_nat_u64(pl_thread* t, uint64_t v) {
+  if (v <= PL_NAT63_MAX)
+    return (pl_val)v;
+  uint8_t bytes[8];
+  for (unsigned i = 0; i < 8; i++)
+    bytes[i] = (uint8_t)(v >> (8u * i));
+  return pl_nat_from_bytes(t, bytes, sizeof(bytes));
+}
+
 pl_val pl_op82_stamp(pl_thread* t, size_t ab) {
   const pl_wasm_io* io = rp_need_io(t);
   if (io->stamp == NULL)
@@ -186,13 +195,13 @@ pl_val pl_op82_stamp(pl_thread* t, size_t ab) {
   uint64_t mtime = 0;
   bool ok = io->stamp(io->ctx, pl_thread_host_scope(t), path, &mtime);
   free(path);
-  return ok ? (pl_val)mtime : 0;
+  return ok ? rp_nat_u64(t, mtime) : 0;
 }
 
 pl_val pl_op82_now(pl_thread* t, size_t ab) {
   AX_UNUSED(ab);
   const pl_wasm_io* io = rp_need_io(t);
-  return io->now != NULL ? (pl_val)io->now(io->ctx) : 0;
+  return io->now != NULL ? rp_nat_u64(t, io->now(io->ctx)) : 0;
 }
 
 static pl_val rp_unavailable(pl_thread* t, const char* msg) {

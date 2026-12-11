@@ -178,9 +178,10 @@ static bool wasm_open_reader(void* ctx, uint64_t offset, uint64_t length,
   if (reader == NULL)
     return wasm_error(err, err_cap, "out of memory for Silo reader");
   reader->length = (size_t)length;
-  reader->bytes = malloc(reader->length);
+  reader->bytes = malloc(reader->length ? reader->length : 1);
   if (reader->bytes == NULL ||
-      js_silo_pack_read(offset, reader->bytes, reader->length) == 0) {
+      (reader->length != 0 &&
+       js_silo_pack_read(offset, reader->bytes, reader->length) == 0)) {
     wasm_reader_close(reader);
     return wasm_error(err, err_cap, "cannot read browser pins.pack");
   }

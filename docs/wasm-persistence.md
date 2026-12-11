@@ -127,13 +127,15 @@ native offsets beyond the exact OPFS numeric range.
 
 ## Browser smoke test
 
-`nix build .#enki-wasm` runs `/silo-smoke.html` in the Nix-provided headless
-Chromium. The test executes `Save` through the WASM Worker, verifies that pack
-bytes, an index entry, and the root were committed, rejects a second writer,
-reopens the store, and confirms saving the same object does not append duplicate
-pack data. It then injects deterministic append, short-write, flush, IndexedDB
-abort, and pre-index crash faults and verifies that every reopen preserves the
-last committed state and removes any orphan pack tail.
+`nix build .#checks.<system>.wasm` runs the WASM unit/property suite, browser
+smoke tests, and (on Linux) `/silo-smoke.html` in the Nix-provided headless
+Chromium; on macOS, run `node web/silo-browser-test.mjs` outside the Nix build
+sandbox. The browser smoke test executes `Save` through the WASM Worker,
+verifies that pack bytes, an index entry, and the root were committed, rejects a
+second writer, reopens the store, and confirms saving the same object does not
+append duplicate pack data. It then injects deterministic append, short-write,
+flush, IndexedDB abort, and pre-index crash faults and verifies that every
+reopen preserves the last committed state and removes any orphan pack tail.
 
 To inspect the same test manually, run the packaged development server and open
 `/silo-smoke.html`. Its timestamped test store is removed when the run finishes.

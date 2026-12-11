@@ -134,23 +134,21 @@ static pl_val pl_wasm_effect(void* ctx, void* scope, pl_thread* t,
 }
 
 void pl_wasm_host_install(const pl_wasm_io* io) {
-  static pl_host host;
-  if (host.effect == NULL) {
-    host = (pl_host){
-        .ctx = (void*)io,
-        .effect = pl_wasm_effect,
-        .retain = pl_wasm_retain,
-        .release = pl_wasm_release,
-    };
-  }
+  const pl_host candidate = {
+      .ctx = (void*)io,
+      .effect = pl_wasm_effect,
+      .retain = pl_wasm_retain,
+      .release = pl_wasm_release,
+  };
   const pl_host* installed = pl_host_get();
   if (installed == NULL) {
-    pl_host_install(&host);
+    pl_host_install(&candidate);
     return;
   }
-  ax_assume(installed->ctx == host.ctx && installed->effect == host.effect &&
-                installed->retain == host.retain &&
-                installed->release == host.release,
+  ax_assume(installed->ctx == candidate.ctx &&
+                installed->effect == candidate.effect &&
+                installed->retain == candidate.retain &&
+                installed->release == candidate.release,
             "WASM host conflicts with installed process host");
 }
 

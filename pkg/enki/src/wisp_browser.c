@@ -8,6 +8,7 @@
 
 #include "axsys/allocator.h"
 #include "enki/actor.h"
+#include "plan/host.h"
 #include "plan/host_wasm.h"
 #include "plan/wasm_io.h"
 #include "plan/wormhole.h"
@@ -548,18 +549,33 @@ typedef struct browser_jplan_args {
   size_t action_len;
   const uint8_t* source;
   size_t source_len;
+  bool env_adopted;
+  size_t objects_adopted;
 } browser_jplan_args;
 
-static size_t browser_push_jplan_args(en_wisp* w,
-                                      const browser_jplan_args* args) {
+static void browser_release_unadopted_jplan(const browser_jplan_args* args) {
+  const pl_host* host = pl_host_get();
+  if (host == NULL)
+    return;
+  if (!args->env_adopted && args->environment_token != 0)
+    host->release(host->ctx, args->environment_token);
+  for (size_t i = args->objects_adopted; i < args->object_count; i++)
+    if (args->object_tokens[i] != 0)
+      host->release(host->ctx, args->object_tokens[i]);
+}
+
+static size_t browser_push_jplan_args(en_wisp* w, browser_jplan_args* args) {
   ax_assume(args->object_count <= UINT32_MAX, "too many JPLAN objects");
   en_root_push(w, pl_wormhole_adopt(w->t, args->environment_token));
+  args->env_adopted = true;
   if (args->action != NULL) {
     en_root_push(w, pl_nat_from_bytes(w->t, args->action, args->action_len));
   } else {
     size_t objects_mark = en_root_mark(w);
-    for (size_t i = 0; i < args->object_count; i++)
+    for (size_t i = 0; i < args->object_count; i++) {
       en_root_push(w, pl_wormhole_adopt(w->t, args->object_tokens[i]));
+      args->objects_adopted = i + 1;
+    }
 
     pl_val objects = 0;
     if (args->object_count != 0)
@@ -646,7 +662,9 @@ WISP_EXPORT int wisp_jplan_run(uint64_t environment_token,
       .source = source,
       .source_len = source_len,
   };
-  return browser_run("reaver/src/plan", browser_invoke_jplan, &args);
+  int rc = browser_run("reaver/src/plan", browser_invoke_jplan, &args);
+  browser_release_unadopted_jplan(&args);
+  return rc;
 }
 
 WISP_EXPORT int wisp_jplan_dispatch(uint64_t environment_token,
@@ -662,7 +680,9 @@ WISP_EXPORT int wisp_jplan_dispatch(uint64_t environment_token,
       .source = payload,
       .source_len = payload_len,
   };
-  return browser_run("reaver/src/plan", browser_invoke_jplan, &args);
+  int rc = browser_run("reaver/src/plan", browser_invoke_jplan, &args);
+  browser_release_unadopted_jplan(&args);
+  return rc;
 }
 
 static browser_buf* output_for_channel(int channel) {

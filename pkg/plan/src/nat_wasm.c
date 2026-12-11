@@ -585,6 +585,10 @@ static void limbs_add_small(uint64_t** p, size_t* n, size_t* cap, uint32_t a) {
 }
 
 pl_val pl_nat_from_decimal(pl_thread* t, const char* s, size_t n, bool* ok) {
+  if (n == 0) {
+    *ok = false;
+    return 0;
+  }
   size_t cap = 4;
   size_t limbs = 0;
   uint64_t* out = calloc(cap, sizeof(uint64_t));
