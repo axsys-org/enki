@@ -1120,9 +1120,13 @@ pl_thread* pl_thread_new(pl_heap* h) {
   t->profile_lane =
       atomic_fetch_add_explicit(&pl_next_profile_lane, 1, memory_order_relaxed);
   ax_assume(t->profile_lane != 0, "profile lane id exhausted");
+  if (h->store != NULL)
+    pthread_mutex_lock(&h->store->mu);
   pl_gc_add_root_source(h, pl_thread_roots, t);
   t->gc2_next = h->threads;
   h->threads = t;
+  if (h->store != NULL)
+    pthread_mutex_unlock(&h->store->mu);
   return t;
 }
 
@@ -1135,6 +1139,9 @@ void pl_thread_free(pl_thread* t) {
 #ifdef PL_CACHE_STATS
   pl_cache_stats_merge(&t->cache_stats);
 #endif
+  pl_store* store = t->heap->store;
+  if (store != NULL)
+    pthread_mutex_lock(&store->mu);
   pl_gc_del_root_source(t->heap, pl_thread_roots, t);
   pl_thread** at = &t->heap->threads;
   while (*at != t) {
@@ -1142,6 +1149,8 @@ void pl_thread_free(pl_thread* t) {
     at = &(*at)->gc2_next;
   }
   *at = t->gc2_next;
+  if (store != NULL)
+    pthread_mutex_unlock(&store->mu);
   free(t->vstack);
   free(t->fstack);
   free(t->ustack);
