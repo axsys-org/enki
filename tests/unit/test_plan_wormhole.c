@@ -82,7 +82,9 @@ TEST(wormhole, reachable_gc1_edges_keep_buffer_alive) {
   collect_shared(rt.store);
   pl_val v = pl_app_args(pl_ptr(rt.t->vstack[0]))[0];
   uint64_t bytes = UINT64_MAX;
-  ASSERT_MEM_EQ(pl_wormhole_data(v, &worm_type), &bytes, sizeof(bytes));
+  const void* data = pl_wormhole_data(v, &worm_type);
+  ASSERT_NOT_NULL(data);
+  ASSERT_MEM_EQ(data, &bytes, sizeof(bytes));
   rt.t->vsp = 0; /* dead gc1 objects must not retain their gc2 edges */
   collect_shared(rt.store);
   ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0);

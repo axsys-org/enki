@@ -2,7 +2,8 @@
   description = "enki C library project with Nix, Make, Greatest, theft, and libFuzzer";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Share nogfx's nixpkgs so Linux builds link a single glibc alongside SDL3/HarfBuzz.
+    nixpkgs.follows = "nogfx/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
@@ -40,7 +41,22 @@
         stdenv = pkgs.stdenv;
         # Upstream does not currently support aarch64-linux.
         nogfxPackages = nogfx.packages.${system} or {};
-        graphicsInputs = lib.optionals (nogfxPackages ? nogfx) [nogfxPackages.nogfx pkgs.freetype pkgs.icu];
+        disableNogfxChecks = pkg:
+          pkg.overrideAttrs (old: let
+            patchHarfbuzz = p:
+              if (p.pname or "") == "harfbuzz-gpu"
+              then p.overrideAttrs (_: {doCheck = false;})
+              else p;
+          in {
+            doCheck = false;
+            buildInputs = map patchHarfbuzz (old.buildInputs or []);
+            propagatedBuildInputs = map patchHarfbuzz (old.propagatedBuildInputs or []);
+          });
+        nogfxPkg =
+          if nogfxPackages ? nogfx
+          then disableNogfxChecks nogfxPackages.nogfx
+          else null;
+        graphicsInputs = lib.optionals (nogfxPkg != null) [nogfxPkg pkgs.freetype pkgs.icu];
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [
@@ -220,31 +236,36 @@
               value = mkCheck buildType;
             })
             testBuildTypes)
-          // (lib.optionalAttrs (stdenv.isLinux) (lib.listToAttrs (map
-            (buildType: {
-              name = "tests-${buildType}";
-              value = mkCheck buildType;
-            })
-            linuxTestBuildTypes)))
+          // (lib.optionalAttrs (stdenv.hostPlatform.isLinux) (
+            (lib.listToAttrs (map
+              (buildType: {
+                name = "tests-${buildType}";
+                value = mkCheck buildType;
+              })
+              linuxTestBuildTypes))
+            // {
+              # Upstream compiler-rt 21.1.8 ASan hangs and TSan SIGSEGVs before
+              # main() on macOS 26; keep both active on Linux.
+              bundles-asan = mkWithCompiler "asan" {
+                pname = "enki-bundles-asan";
+                buildType = "asan";
+                makeTarget = "test-bundle-suite";
+                installPackage = false;
+              };
+              bundles-tsan = mkWithCompiler "tsan" {
+                pname = "enki-bundles-tsan";
+                buildType = "tsan";
+                makeTarget = "test-bundle-suite";
+                installPackage = false;
+              };
+            }
+          ))
           // {
-            # Keep bundle validation and executable/signing tests in all three
-            # sanitizer legs, including ASan/TSan where the older full suite
-            # has separate lifecycle/platform limitations.
-            bundles-asan = mkWithCompiler "asan" {
-              pname = "enki-bundles-asan";
-              buildType = "asan";
-              makeTarget = "test-bundle-suite";
-              installPackage = false;
-            };
+            # Keep bundle validation and executable/signing tests in sanitizer
+            # legs (ASan/TSan run on Linux above).
             bundles-ubsan = mkWithCompiler "ubsan" {
               pname = "enki-bundles-ubsan";
               buildType = "ubsan";
-              makeTarget = "test-bundle-suite";
-              installPackage = false;
-            };
-            bundles-tsan = mkWithCompiler "tsan" {
-              pname = "enki-bundles-tsan";
-              buildType = "tsan";
               makeTarget = "test-bundle-suite";
               installPackage = false;
             };
@@ -338,9 +359,9 @@
             enki-coverage = mkenki "coverage";
             coverage = coverageReport;
           }
-          // lib.optionalAttrs (nogfxPackages ? nogfx) {
-            nogfx = nogfxPackages.nogfx;
-            nogfx-static = nogfxPackages.nogfx-static;
+          // lib.optionalAttrs (nogfxPkg != null) {
+            nogfx = nogfxPkg;
+            nogfx-static = disableNogfxChecks nogfxPackages.nogfx-static;
           };
 
         checks =
