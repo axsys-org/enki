@@ -1306,6 +1306,9 @@ const pl_opdesc pl_ops[] = {
      * Mesa range. */
     OP83_LOCAL("Ed25519AddScalarPub", 2, 0b11, pl_op83_ed25519_add_scalar_pub),
     OP83_LOCAL("Ed25519AddScalarSec", 2, 0b11, pl_op83_ed25519_add_scalar_sec),
+    /* Nap waits for a count of milliseconds: index 167, before the Mesa range.
+     * Sleep counts whole seconds and waits on the scheduler's service path. */
+    {83, 0, "Nap", 1, 0b1, 0, 0, 0, true, false, pl_op83_nap},
 /* Mesa: handle row elements use host observation; data is normal. */
 #define MESA_OP(name)                                                          \
   {83, 0, name, 2, 0, 0b10, 0, 0b1, true, false, pl_op83_mesa},
@@ -1357,7 +1360,8 @@ static const uint16_t pl_op82_argc3[] = {120, 123};
 
 static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,
                                          136, 142, 144, 147, 148, 149,
-                                         150, 151, 157, 158, 159, 160};
+                                         150, 151, 157, 158, 159, 160,
+                                         167};
 static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140, 143,
                                          152, 154, 163, 164, 165, 166};
 static const uint16_t pl_op83_argc3[] = {138, 161, 162};

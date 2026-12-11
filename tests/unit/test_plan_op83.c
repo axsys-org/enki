@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "axsys/profile.h"
@@ -185,6 +186,25 @@ TEST(op83, zones_have_distinct_handles_and_end_non_lifo) {
   ASSERT_EQ(t->profile_zone_n, 0);
 
   t->vsp = base;
+  test_rt_free(&rt);
+}
+
+TEST(op83, nap_waits_for_milliseconds) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+
+  struct timespec before, after;
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &before), 0);
+  ASSERT_EQ(test_zone_call(t, "Nap", 40, PL_RUN_DONE), 0);
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &after), 0);
+  int64_t waited = (int64_t)(after.tv_sec - before.tv_sec) * 1000 +
+                   (after.tv_nsec - before.tv_nsec) / 1000000;
+  ASSERT_GTE(waited, 40);
+  /* Not whole seconds, as Sleep counts. */
+  ASSERT(waited < 1000);
+  ASSERT_EQ(test_zone_call(t, "Nap", 0, PL_RUN_DONE), 0);
+
   test_rt_free(&rt);
 }
 

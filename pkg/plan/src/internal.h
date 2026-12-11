@@ -116,6 +116,7 @@ pl_val pl_op82_close_handle(pl_thread* t, size_t ab);
 pl_val pl_op83_read_folder(pl_thread* t, size_t ab);
 pl_val pl_op83_fetch(pl_thread* t, size_t ab);
 pl_val pl_op83_sleep(pl_thread* t, size_t ab);
+pl_val pl_op83_nap(pl_thread* t, size_t ab);
 pl_val pl_op83_blake3(pl_thread* t, size_t ab);
 pl_val pl_op83_sha256(pl_thread* t, size_t ab);
 pl_val pl_op83_pin_hash(pl_thread* t, size_t ab);

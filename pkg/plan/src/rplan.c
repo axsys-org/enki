@@ -1709,6 +1709,24 @@ pl_val pl_op83_entropy(pl_thread* t, size_t ab) {
   return out;
 }
 
+/* Nap: the calling actor waits for a count of milliseconds and gets 0.  The
+ * wait is a direct effect, like Accept: it runs on the actor's own thread, so
+ * it holds no shared worker.  A count above one minute waits one minute. */
+pl_val pl_op83_nap(pl_thread* t, size_t ab) {
+  t->effect_epoch++;
+  uint64_t ms = pl_nat_u64_clamp(rp_want_nat(t, ARG(0)));
+  if (ms > 60000)
+    ms = 60000;
+  struct timespec ts = {.tv_sec = (time_t)(ms / 1000),
+                        .tv_nsec = (long)(ms % 1000) * 1000000L};
+  struct timespec rem;
+  pl_store_mutator_park(pl_heap_store(t->heap));
+  while (nanosleep(&ts, &rem) == -1 && errno == EINTR)
+    ts = rem;
+  pl_store_mutator_unpark(pl_heap_store(t->heap));
+  return 0;
+}
+
 /* Whether a path is plain names joined by single slashes: relative, with no
  * empty part, no "." and no "..". */
 static bool host_plain_path(const char* path) {
