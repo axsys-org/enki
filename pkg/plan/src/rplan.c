@@ -21,6 +21,10 @@
 #include <arpa/inet.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <poll.h>
+#include <sys/inotify.h>
+#endif
 
 #include "axsys/allocator.h"
 #include "axsys/ds.h"
@@ -903,6 +907,110 @@ pl_val pl_op82_write(pl_thread* t, size_t ab) {
   if (rc < 0)
     pl_raise_msg(t, "Write: write failed");
   return 0;
+}
+
+/* ── Folder changes ────────────────────────────────────────────────────── */
+
+/* A watcher says when a folder it watches may have changed.  The caller makes
+ * the watcher, adds its folders, looks at them, and then waits: a change
+ * between the look and the wait is kept for the wait.  A report is a reason to
+ * look, not a statement of what changed.
+ *
+ * Linux reports changes through inotify.  A host with no such source reports
+ * a possible change after a short wait, so the caller looks at a fixed rate. */
+
+#define RP_WATCH_FALLBACK_MS 50
+
+/* Watch 0 -> watcher handle.  CloseFd ends the watcher. */
+pl_val pl_op82_watch(pl_thread* t, size_t ab) {
+  if (rp_want_nat(t, ARG(0)) != 0)
+    pl_raise_msg(t, "Watch: the argument must be 0");
+#ifdef __linux__
+  int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+#else
+  int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+#endif
+  if (fd < 0)
+    pl_raise_msg(t, "Watch: no watcher");
+  size_t h = ax_fd_add(fd);
+  if (h == AX_FD_INVALID) {
+    close(fd);
+    pl_raise_msg(t, "Watch: fd table full");
+  }
+  return (pl_val)h;
+}
+
+/* WatchAdd watcher path -> 1 when the folder at path is watched, else 0.
+ * The path is resolved like a file that is read.  Folders below it are not
+ * watched.  A handle that is no watcher gives 0: an actor may add a folder to
+ * the watcher that another actor waits on, and that actor may have ended the
+ * watcher. */
+pl_val pl_op82_watch_add(pl_thread* t, size_t ab) {
+  uint64_t h = pl_nat_u64_clamp(rp_want_nat(t, ARG(0)));
+  char* arg_path = rp_nat_path(rp_want_nat(t, ARG(1)));
+  char* path;
+  bool resolved = pl_rplan_resolve_path(t, arg_path, false, &path);
+  free(arg_path);
+  if (!resolved)
+    return 0;
+  int fd;
+  if (ax_fd_acquire((size_t)h, &fd) < 0) {
+    free(path);
+    return 0;
+  }
+#ifdef __linux__
+  bool ok =
+      inotify_add_watch(fd, path,
+                        IN_ONLYDIR | IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB |
+                            IN_CREATE | IN_DELETE | IN_MOVED_FROM |
+                            IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF) >= 0;
+#else
+  struct stat st;
+  bool ok = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+  (void)ax_fd_release((size_t)h);
+  free(path);
+  return ok ? 1 : 0;
+}
+
+/* WatchWait watcher milliseconds -> 1 when a watched folder may have changed,
+ * 0 when the time passed first.  A count above one minute waits one minute.
+ * It waits on the calling actor's own thread, like Accept. */
+pl_val pl_op82_watch_wait(pl_thread* t, size_t ab) {
+  uint64_t h = pl_nat_u64_clamp(rp_want_nat(t, ARG(0)));
+  uint64_t ms = pl_nat_u64_clamp(rp_want_nat(t, ARG(1)));
+  if (ms > 60000)
+    ms = 60000;
+  int fd;
+  if (ax_fd_acquire((size_t)h, &fd) < 0)
+    pl_raise_msg(t, "WatchWait: bad handle");
+  bool changed = false;
+  pl_store_mutator_park(pl_heap_store(t->heap));
+#ifdef __linux__
+  struct pollfd waited = {.fd = fd, .events = POLLIN};
+  int rc;
+  do {
+    rc = poll(&waited, 1, (int)ms);
+  } while (rc < 0 && errno == EINTR);
+  if (rc != 0) {
+    /* Every event that waits is one report. */
+    changed = true;
+    char events[4096];
+    while (read(fd, events, sizeof(events)) > 0) {
+    }
+  }
+#else
+  if (ms > RP_WATCH_FALLBACK_MS)
+    ms = RP_WATCH_FALLBACK_MS;
+  struct timespec ts = {.tv_sec = 0, .tv_nsec = (long)ms * 1000000L};
+  struct timespec rem;
+  while (nanosleep(&ts, &rem) == -1 && errno == EINTR)
+    ts = rem;
+  changed = true;
+#endif
+  pl_store_mutator_unpark(pl_heap_store(t->heap));
+  (void)ax_fd_release((size_t)h);
+  return changed ? 1 : 0;
 }
 
 /* ── Actors: coordination effects (see header comment) ─────────────────── */

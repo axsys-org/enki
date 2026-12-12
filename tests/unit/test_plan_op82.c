@@ -492,3 +492,99 @@ TEST(op82, direct_ops_still_run_inline) {
   ASSERT_LT(now_ns, ((uint64_t)after + 1) * UINT64_C(1000000000));
   test_rt_free(&rt);
 }
+
+/* Forces (P82 % (name a b)) where each argument is a nat made from text or
+ * a small count. */
+static pl_val test_op82_text_call(pl_thread* t, const char* name, size_t n,
+                                  const char* const* text,
+                                  const uint64_t* count) {
+  size_t base = t->vsp;
+  pl_vpush(t, pl_nat_from_bytes(t, (const uint8_t*)name, strlen(name)));
+  for (size_t i = 0; i < n; i++)
+    pl_vpush(t, text[i] != NULL ? pl_nat_from_bytes(t, (const uint8_t*)text[i],
+                                                    strlen(text[i]))
+                                : (pl_val)count[i]);
+  pl_val args[2] = {t->vstack[base + 1], n > 1 ? t->vstack[base + 2] : 0};
+  pl_thread_start(t, test_op82_thunk(t, t->vstack[base], n, args));
+  ASSERT_EQ(test_run(t), PL_RUN_DONE);
+  pl_val result = pl_thread_result(t);
+  t->vsp = base;
+  return result;
+}
+
+static uint64_t test_watch_wait(pl_thread* t, uint64_t watcher, uint64_t ms) {
+  const char* text[2] = {NULL, NULL};
+  uint64_t count[2] = {watcher, ms};
+  return pl_nat_u64_clamp(test_op82_text_call(t, "WatchWait", 2, text, count));
+}
+
+TEST(op82, watcher_reports_a_change_in_a_watched_folder) {
+  char dir[] = "/tmp/enki-watch-XXXXXX";
+  ASSERT_NOT_NULL(mkdtemp(dir), "failed to make temp dir");
+  char root[PATH_MAX], held[PATH_MAX + 16], file[PATH_MAX + 32];
+  ASSERT_NOT_NULL(realpath(dir, root));
+  int s = snprintf(held, sizeof(held), "%s/held", root);
+  ASSERT(s >= 0 && (size_t)s < sizeof(held));
+  ASSERT_EQ(mkdir(held, 0700), 0);
+  s = snprintf(file, sizeof(file), "%s/a.txt", held);
+  ASSERT(s >= 0 && (size_t)s < sizeof(file));
+
+  const pl_file_mount mount = {.prefix = "/app", .root = root};
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  t->rplan_f = true;
+  t->rplan_file_mounts = (pl_file_mounts){&mount, 1};
+
+  const char* none[2] = {NULL, NULL};
+  uint64_t zero[2] = {0, 0};
+  uint64_t watcher =
+      pl_nat_u64_clamp(test_op82_text_call(t, "Watch", 1, none, zero));
+
+  /* A folder under the file table is watched.  A name outside it, or one
+   * that is no folder, is not. */
+  const char* inside[2] = {NULL, "app/held"};
+  const char* absent[2] = {NULL, "app/absent"};
+  const char* outside[2] = {NULL, "other/held"};
+  uint64_t given[2] = {watcher, 0};
+  ASSERT_EQ(test_op82_text_call(t, "WatchAdd", 2, inside, given), 1);
+  ASSERT_EQ(test_op82_text_call(t, "WatchAdd", 2, absent, given), 0);
+  ASSERT_EQ(test_op82_text_call(t, "WatchAdd", 2, outside, given), 0);
+  /* A handle that is no watcher. */
+  uint64_t closed[2] = {4000, 0};
+  ASSERT_EQ(test_op82_text_call(t, "WatchAdd", 2, inside, closed), 0);
+
+#ifdef __linux__
+  /* Nothing changed: the wait ends when the time has passed. */
+  struct timespec before, after;
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &before), 0);
+  ASSERT_EQ(test_watch_wait(t, watcher, 60), 0);
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &after), 0);
+  int64_t waited = (int64_t)(after.tv_sec - before.tv_sec) * 1000 +
+                   (after.tv_nsec - before.tv_nsec) / 1000000;
+  ASSERT_GTE(waited, 60);
+
+  /* A change made before the wait is kept for the wait, and is one report. */
+  FILE* f = fopen(file, "wb");
+  ASSERT_NOT_NULL(f);
+  fputs("one", f);
+  fclose(f);
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &before), 0);
+  ASSERT_EQ(test_watch_wait(t, watcher, 5000), 1);
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &after), 0);
+  waited = (int64_t)(after.tv_sec - before.tv_sec) * 1000 +
+           (after.tv_nsec - before.tv_nsec) / 1000000;
+  ASSERT(waited < 1000);
+  ASSERT_EQ(test_watch_wait(t, watcher, 20), 0);
+
+  ASSERT_EQ(unlink(file), 0);
+  ASSERT_EQ(test_watch_wait(t, watcher, 5000), 1);
+#else
+  /* No change events on this host: a wait reports a possible change. */
+  ASSERT_EQ(test_watch_wait(t, watcher, 5000), 1);
+#endif
+
+  const char* no_text[2] = {NULL, NULL};
+  uint64_t closing[2] = {watcher, 0};
+  ASSERT_EQ(test_op82_text_call(t, "CloseFd", 1, no_text, closing), 0);
+  test_rt_free(&rt);
+}

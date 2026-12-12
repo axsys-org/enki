@@ -1397,6 +1397,11 @@ const pl_opdesc pl_ops[] = {
     /* op 74 (JPLAN): index 167, before the Mesa range. Environment and row
      * entries are direct process-local handles; only row and source force. */
     OP74("Eval", 3, 0b110, PL_HOST_OP_JPLAN_EVAL),
+    /* Folder changes: indices 168 to 170, before the Mesa range.  A watcher
+     * is a descriptor handle, so CloseFd ends it. */
+    OP82("Watch", 1, 0b1, PL_HOST_OP_WATCH),
+    OP82("WatchAdd", 2, 0b11, PL_HOST_OP_WATCH_ADD),
+    OP82("WatchWait", 2, 0b11, PL_HOST_OP_WATCH_WAIT),
 /* Mesa: handle row elements use host observation; data is normal. */
 #define MESA_OP(name)                                                          \
   {83, 0, name, 2, 0, 0b10, 0, 0b1, PL_HOST_OP_NONE, true, false, pl_op83_mesa},
@@ -1441,9 +1446,9 @@ static const uint16_t pl_op66_argc15[] = {27};
 static const uint16_t pl_op66_argc16[] = {28};
 static const uint16_t pl_op66_argc17[] = {29};
 
-static const uint16_t pl_op82_argc1[] = {105, 106, 107, 108, 110, 111, 112,
-                                         113, 114, 115, 118, 121, 122, 145};
-static const uint16_t pl_op82_argc2[] = {109, 116, 117, 119};
+static const uint16_t pl_op82_argc1[] = {105, 106, 107, 108, 110, 111, 112, 113,
+                                         114, 115, 118, 121, 122, 145, 168};
+static const uint16_t pl_op82_argc2[] = {109, 116, 117, 119, 169, 170};
 static const uint16_t pl_op82_argc3[] = {120, 123};
 
 static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,

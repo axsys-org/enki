@@ -33,6 +33,9 @@ typedef enum pl_host_op {
   PL_HOST_OP_WRITE = 13,
   PL_HOST_OP_CONNECT = 14,
   PL_HOST_OP_JPLAN_EVAL = 15,
+  PL_HOST_OP_WATCH = 16,
+  PL_HOST_OP_WATCH_ADD = 17,
+  PL_HOST_OP_WATCH_WAIT = 18,
 } pl_host_op;
 
 typedef pl_val (*pl_host_effect_fn)(void* process_ctx, void* thread_scope,
