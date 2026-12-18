@@ -176,6 +176,7 @@ typedef struct async_test_ctx {
   er_async_wait* wait;
   uint64_t delay_ms;
   uint64_t value;
+  const uint32_t* wait_for_atomic;
   bool won;
 } async_test_ctx;
 
@@ -204,11 +205,20 @@ static void run_until_blocked(pl_thread* t) {
 
 static void* async_completer_thread(void* arg) {
   async_test_ctx* c = arg;
-  struct timespec ts = {
-      .tv_sec = (time_t)(c->delay_ms / 1000u),
-      .tv_nsec = (long)((c->delay_ms % 1000u) * UINT64_C(1000000)),
-  };
-  (void)nanosleep(&ts, NULL);
+  if (c->wait_for_atomic != NULL) {
+    uint64_t limit = ax_monotonic_ns() + UINT64_C(5000000000);
+    while (__atomic_load_n(c->wait_for_atomic, __ATOMIC_ACQUIRE) == 0 &&
+           ax_monotonic_ns() < limit) {
+      struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+      (void)nanosleep(&ts, NULL);
+    }
+  } else if (c->delay_ms > 0) {
+    struct timespec ts = {
+        .tv_sec = (time_t)(c->delay_ms / 1000u),
+        .tv_nsec = (long)((c->delay_ms % 1000u) * UINT64_C(1000000)),
+    };
+    (void)nanosleep(&ts, NULL);
+  }
   uint64_t* payload = malloc(sizeof(*payload));
   ax_assume(payload != NULL, "oom");
   *payload = c->value;
@@ -275,7 +285,7 @@ TEST(phase0b, async_deadline_beats_slow_producer_and_cancels) {
                         async_build_u64, async_drop_free, to_val);
 
   er_async_wait_retain(w);
-  async_test_ctx ctx = {.wait = w, .delay_ms = 60, .value = 111};
+  async_test_ctx ctx = {.wait = w, .value = 111, .wait_for_atomic = &cancels};
   pthread_t th;
   ASSERT_EQ(pthread_create(&th, NULL, async_completer_thread, &ctx), 0);
 

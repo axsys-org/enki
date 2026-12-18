@@ -537,10 +537,9 @@ static void er_hub_push_cmd(er_lws_hub* hub, er_lws_cmd_kind kind,
   else
     hub->cmd_head = cmd;
   hub->cmd_tail = cmd;
-  struct lws_context* ctx = hub->ctx;
+  if (hub->ctx != NULL)
+    lws_cancel_service(hub->ctx);
   pthread_mutex_unlock(&hub->mu);
-  if (ctx != NULL)
-    lws_cancel_service(ctx);
 }
 
 /* ── Listener & exchange resource callbacks ────────────────────────────── */
@@ -2967,9 +2966,10 @@ static void er_lws_timer_sul_cb(lws_sorted_usec_list_t* sul) {
   er_lws_sweep_timers(hub);
   pthread_mutex_lock(&hub->mu);
   bool stop = hub->shutdown;
+  struct lws_context* ctx = hub->ctx;
   pthread_mutex_unlock(&hub->mu);
-  if (!stop && hub->ctx != NULL) {
-    lws_sul_schedule(hub->ctx, 0, &hub->timer_sul, er_lws_timer_sul_cb,
+  if (!stop && ctx != NULL) {
+    lws_sul_schedule(ctx, 0, &hub->timer_sul, er_lws_timer_sul_cb,
                      20 * LWS_US_PER_MS);
   }
 }
@@ -3031,10 +3031,13 @@ static void* er_lws_owner_thread(void* arg) {
     er_lws_exec_close_listener(l, true);
   }
 
-  lws_context_destroy(ctx);
+  /* Clear hub->ctx under hub->mu before destroying the context so any
+   * concurrent lws_cancel_service() call (which holds hub->mu) finishes
+   * strictly before lws_context_destroy() closes LWS's internal eventfd. */
   pthread_mutex_lock(&hub->mu);
   hub->ctx = NULL;
   pthread_mutex_unlock(&hub->mu);
+  lws_context_destroy(ctx);
   return NULL;
 }
 
@@ -3080,10 +3083,9 @@ void er_net_http_teardown(er_net_device* dev) {
     return;
   pthread_mutex_lock(&hub->mu);
   hub->shutdown = true;
-  struct lws_context* ctx = hub->ctx;
+  if (hub->ctx != NULL)
+    lws_cancel_service(hub->ctx);
   pthread_mutex_unlock(&hub->mu);
-  if (ctx != NULL)
-    lws_cancel_service(ctx);
   ax_assume(pthread_join(hub->thread, NULL) == 0, "pthread_join lws owner");
   pthread_cond_destroy(&hub->ready_cv);
   pthread_mutex_destroy(&hub->mu);
