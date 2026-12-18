@@ -237,6 +237,8 @@ static const char* kind_name(pl_val v) {
   if (pl_is_nat(v))
     return "nat";
   switch (pl_tag(v)) {
+  case PL_TAG_HANDLE:
+    return "handle";
   case PL_TAG_APP:
     return "app";
   case PL_TAG_LAW:

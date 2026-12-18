@@ -14,13 +14,6 @@
 /* Force to weak head normal form. */
 pl_val pl_whnf(pl_thread* t, pl_val v);
 
-/* Host observation: evaluate to WHNF or an opaque wormhole. Strict
- * computations inside v still require WHNF; this is not a global bypass.
- * Like pl_whnf, this synchronous API cannot initiate coordination effects. */
-pl_val pl_host_value(pl_thread* t, pl_val v);
-/* Suspendable counterpart, including effects that return wormholes. */
-void pl_thread_start_host(pl_thread* t, pl_val v);
-
 /* The reference `%`: forces f (to decide arity); x stays lazy.  A
  * saturated application is executed to WHNF. */
 pl_val pl_apply(pl_thread* t, pl_val f, pl_val x);
@@ -69,8 +62,7 @@ void pl_thread_start_nf(pl_thread* t, pl_val v);
 /* Arm a deep normalization of (f x) — the actor boot shape, the
  * reference `force (fn % N 0)`. */
 void pl_thread_start_call_nf(pl_thread* t, pl_val f, pl_val x);
-/* Arm a direct n-ary application (f args[0] ... args[argc-1]) under a host
- * result boundary so wormhole return values (such as JPLAN Eval) succeed. */
+/* Arm a direct n-ary application (f args[0] ... args[argc-1]) to WHNF. */
 void pl_thread_start_apply(pl_thread* t, pl_val f, size_t argc,
                            const pl_val* args);
 
@@ -87,10 +79,10 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel);
 void pl_thread_abandon(pl_thread* t);
 
 /* Deposit an effect response into a PL_RUN_BLOCKED thread: the
- * machine resumes by RETURNing the response (WHNF or wormhole) to the pending
- * frame.  Coordination ops (op 82 Spawn/Send/SendCaps/Recv/CloseHandle)
+ * machine resumes by RETURNing the WHNF response to the pending frame.
+ * Coordination ops (op 82 Spawn/Send/SendCaps/Recv/CloseHandle)
  * are the PL_RUN_BLOCKED producers; the parked request is the spine
- * [OpName, args…] with strict/host/deep arguments already prepared. */
+ * [OpName, args…] with strict/deep arguments already prepared. */
 void pl_thread_deposit(pl_thread* t, pl_val response);
 /* Resume a blocked effect by raising its exception under the pending Try. */
 void pl_thread_deposit_exception(pl_thread* t, pl_val exception);

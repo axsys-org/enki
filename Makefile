@@ -154,7 +154,7 @@ CFLAGS_ALL := $(BASE_CFLAGS) $(WARN_CFLAGS) $(BUILD_CFLAGS_$(BUILD_TYPE)) $(CFLA
 ifeq ($(BUILD_TYPE),wasm)
 LDFLAGS_ALL := $(BUILD_LDFLAGS_$(BUILD_TYPE)) $(LDFLAGS)
 else
-LDFLAGS_ALL := $(BUILD_LDFLAGS_$(BUILD_TYPE)) $(LDFLAGS) -pthread $(HOST_LDFLAGS) -lgmp -llmdb -lcrypto -lcurl -lsodium -lblake3 -lsecp256k1
+LDFLAGS_ALL := $(BUILD_LDFLAGS_$(BUILD_TYPE)) $(LDFLAGS) -pthread $(HOST_LDFLAGS) -lgmp -llmdb -lssl -lcrypto -lcurl -lwebsockets -lsodium -lblake3 -lsecp256k1
 endif
 
 ifeq ($(PROFILE),tracy)
@@ -259,6 +259,8 @@ WASM_UNSUPPORTED_UNIT_SRCS := $(UNIT_DIR)/test_axsys_fd.c \
 	$(UNIT_DIR)/test_enki_actor.c \
 	$(UNIT_DIR)/test_enki_bundle.c \
 	$(UNIT_DIR)/test_enki_http.c \
+	$(UNIT_DIR)/test_enki_phase2.c \
+	$(UNIT_DIR)/test_enki_phase3.c \
 	$(UNIT_DIR)/test_enki_replay.c \
 	$(UNIT_DIR)/test_enki_wisp.c \
 	$(UNIT_DIR)/test_plan_crypto_failures.c \

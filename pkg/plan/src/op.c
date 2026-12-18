@@ -107,6 +107,8 @@ static pl_val op_elim(pl_thread* t, size_t ab) {
     pl_push_apply(t, ini);
     return ARG(2);
   }
+  case PL_TAG_HANDLE:
+    pl_raise_msg(t, "Elim: opaque handle");
   default:
     ax_abort("match: bad scrutinee tag");
   }
@@ -476,6 +478,8 @@ static pl_val op_type(pl_thread* t, size_t ab) {
     return 2;
   case PL_TAG_APP:
     return 3;
+  case PL_TAG_HANDLE:
+    return 4;
   default:
     return 0;
   }
@@ -1152,29 +1156,34 @@ static pl_val op_load(pl_thread* t, size_t ab) {
 
 #define M2(a, b) ax_s2(a, b)
 #define OP66(name, argc, mask, deep, body)                                     \
-  {66, name, NULL, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, false, false, body}
+  {66, name, NULL, argc, mask, deep, PL_HOST_OP_NONE, false, false, body}
 #define OP74(name, argc, mask, host)                                           \
-  {74, 0, name, argc, mask, 0, 0, 0, host, true, false, NULL}
+  {74, 0, name, argc, mask, 0, host, true, false, NULL}
 #define OP82(name, argc, mask, host)                                           \
-  {82, 0, name, argc, mask, 0, 0, 0, host, true, false, NULL}
+  {82, 0, name, argc, mask, 0, host, true, false, NULL}
 /* coordination effects: the machine blocks instead of executing;
  * deep is the initiation-time payload normalization */
 #define OP82C(name, argc, mask, deep, body)                                    \
-  {82, 0, name, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, true, true, body}
+  {82, 0, name, argc, mask, deep, PL_HOST_OP_NONE, true, true, body}
 /* Evaluator-local op 83 entries: no host-effect worker affinity. */
 #define OP83_LOCAL(name, argc, mask, body)                                     \
-  {83, 0, name, argc, mask, 0, 0, 0, PL_HOST_OP_NONE, false, false, body}
+  {83, 0, name, argc, mask, 0, PL_HOST_OP_NONE, false, false, body}
 #define OP83_LOCAL_DEEP(name, argc, mask, deep, body)                          \
-  {83, 0, name, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, false, false, body}
-/* Coordination effects are serviced in pkg/enki. */
+  {83, 0, name, argc, mask, deep, PL_HOST_OP_NONE, false, false, body}
+/* Coordination effects are serviced in pkg/enki.
+ * OP83C marks blocking/host-bound ops (host_effect = true); OP83C_ASYNC marks
+ * non-binding async coordination ops (host_effect = false) that suspend the
+ * actor without pinning an MT worker thread. */
 #define OP83C(name, argc, mask, deep, body)                                    \
-  {83, 0, name, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, true, true, body}
+  {83, 0, name, argc, mask, deep, PL_HOST_OP_NONE, true, true, body}
+#define OP83C_ASYNC(name, argc, mask, deep, body)                              \
+  {83, 0, name, argc, mask, deep, PL_HOST_OP_NONE, false, true, body}
 
 const pl_opdesc pl_ops[] = {
     /* op 0: core PLAN */
-    {0, 0, NULL, 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, false, false, op_pin},
-    {0, 1, NULL, 3, 0b111, 0, 0, 0, PL_HOST_OP_NONE, false, false, op_law},
-    {0, 2, NULL, 6, 0b100000, 0, 0, 0, PL_HOST_OP_NONE, false, false, op_elim},
+    {0, 0, NULL, 1, 0b1, 0, PL_HOST_OP_NONE, false, false, op_pin},
+    {0, 1, NULL, 3, 0b111, 0, PL_HOST_OP_NONE, false, false, op_law},
+    {0, 2, NULL, 6, 0b100000, 0, PL_HOST_OP_NONE, false, false, op_elim},
 
     OP66(ax_s3('P', 'i', 'n'), 1, 0b1, 0, op_pin),
     OP66(ax_s3('L', 'a', 'w'), 3, 0b111, 0, op_law),
@@ -1302,13 +1311,10 @@ const pl_opdesc pl_ops[] = {
      * effects within it — runs as the sender's own execution, before
      * the request parks; the service pins already-normal values */
     OP82C("Spawn", 1, 0, 0b1, pl_op82_spawn),
-    {82, 0, "Send", 2, 0, 0b10, 0b1, 0, PL_HOST_OP_NONE, true, true,
-     pl_op82_send},
-    {82, 0, "SendCaps", 3, 0, 0b10, 0b1, 0b100, PL_HOST_OP_NONE, true, true,
-     pl_op82_send_caps},
+    OP82C("Send", 2, 0b01, 0b10, pl_op82_send),
+    OP82C("SendCaps", 3, 0b001, 0b110, pl_op82_send_caps),
     OP82C("Recv", 1, 0b1, 0, pl_op82_recv),
-    {82, 0, "CloseHandle", 1, 0, 0, 0b1, 0, PL_HOST_OP_NONE, true, true,
-     pl_op82_close_handle},
+    OP82C("CloseHandle", 1, 0b1, 0, pl_op82_close_handle),
     OP82("Connect", 3, 0b111, PL_HOST_OP_CONNECT),
 
     /* op 83: provisional primops; their PLAN-level semantics are deliberately
@@ -1321,9 +1327,8 @@ const pl_opdesc pl_ops[] = {
      */
     OP83C("ReadFolder", 1, 0b1, 0, pl_op83_read_folder),
     OP83C("Fetch", 2, 0b11, 0b11, pl_op83_fetch),
-    /* provisional: a blocking sleep, serviced synchronously in pkg/enki.
-     * Sleep remains index 126. */
-    OP83C("Sleep", 1, 0b1, 0, pl_op83_sleep),
+    /* Non-binding timer sleep (seconds). Sleep remains index 126. */
+    OP83C_ASYNC("Sleep", 1, 0b1, 0, pl_op83_sleep),
     OP83_LOCAL("ZoneStart", 1, 0b1, pl_op83_zone_start),
     OP83_LOCAL("ZoneEnd", 1, 0b1, pl_op83_zone_end),
 
@@ -1352,11 +1357,9 @@ const pl_opdesc pl_ops[] = {
     OP83_LOCAL_DEEP("BatEq", 2, 0b11, 0b11, op_bateq),
     OP83_LOCAL_DEEP("BatHash", 1, 0b1, 0b1, op_bathash),
     OP82C("Self", 1, 0b1, 0, pl_op82_self),
-    /* Sequence on a host value: arg 0 to WHNF or a wormhole, then arg 1.
-     * Seq forces arg 0 as ordinary data and so rejects a capability; this is
-     * the demand a caller uses when the effect, not the value, must happen. */
-    {66, ax_s7('S', 'e', 'q', 'H', 'o', 's', 't'), NULL, 2, 0, 0, 0b01, 0,
-     PL_HOST_OP_NONE, false, false, op_seq},
+    /* Compatibility alias for Seq (handles are now ordinary WHNF values).
+     * Kept at index 146 to preserve established indices. */
+    OP66(ax_s7('S', 'e', 'q', 'H', 'o', 's', 't'), 2, 0b01, 0, op_seq),
     /* Pins as values: indices 147 to 151, before the Mesa range, which
      * lookup takes as the table's last entries. */
     OP83_LOCAL_DEEP("PinHash", 1, 0b1, 0b1, pl_op83_pin_hash),
@@ -1365,9 +1368,9 @@ const pl_opdesc pl_ops[] = {
     OP83_LOCAL("PinNames", 1, 0b1, pl_op83_pin_names),
     OP83_LOCAL_DEEP("PinParts", 1, 0b1, 0b1, pl_op83_pin_parts),
     /* Sockets that answer instead of raising: indices 152 and 153. */
-    {83, 0, "ReadAll", 2, 0b11, 0, 0, 0, PL_HOST_OP_NONE, true, false,
+    {83, 0, "ReadAll", 2, 0b11, 0, PL_HOST_OP_NONE, true, false,
      pl_op83_read_all},
-    {83, 0, "SendTo", 4, 0b1111, 0, 0, 0, PL_HOST_OP_NONE, true, false,
+    {83, 0, "SendTo", 4, 0b1111, 0, PL_HOST_OP_NONE, true, false,
      pl_op83_send_to},
     /* What two worlds share and seal with: indices 154 to 156. */
     OP83_LOCAL("BoxKey", 2, 0b11, pl_op83_box_key),
@@ -1376,10 +1379,9 @@ const pl_opdesc pl_ops[] = {
     /* What a foot takes from the operating system: indices 157 and 158.
      * Entropy gives bytes for a seed; Folder makes a folder inside the file
      * root, for a foot's own files. */
-    {83, 0, "Entropy", 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, true, false,
+    {83, 0, "Entropy", 1, 0b1, 0, PL_HOST_OP_NONE, true, false,
      pl_op83_entropy},
-    {83, 0, "Folder", 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, true, false,
-     pl_op83_folder},
+    {83, 0, "Folder", 1, 0b1, 0, PL_HOST_OP_NONE, true, false, pl_op83_folder},
     /* BIP-340 Schnorr (secp256k1): indices 159 to 164, before the Mesa range.
      */
     OP83_LOCAL("Bip340PublicKey", 1, 0b1, pl_op83_bip340_public_key),
@@ -1397,9 +1399,33 @@ const pl_opdesc pl_ops[] = {
     /* op 74 (JPLAN): index 167, before the Mesa range. Environment and row
      * entries are direct process-local handles; only row and source force. */
     OP74("Eval", 3, 0b110, PL_HOST_OP_JPLAN_EVAL),
-/* Mesa: handle row elements use host observation; data is normal. */
+    /* Monotonic clock (ns) and non-binding millisecond timer: indices 168-169,
+     * before the Mesa range. */
+    OP83_LOCAL("MonoNow", 1, 0, pl_op83_mono_now),
+    OP83C_ASYNC("SleepMs", 1, 0b1, 0, pl_op83_sleep_ms),
+    /* Shrine network I/O device (Phase 1: device info, byte streams, wait
+     * cancellation): indices 170-176, before the Mesa range. */
+    OP83C_ASYNC("NetInfo", 1, 0b1, 0b1, pl_op83_async1),
+    OP83C_ASYNC("NetStreamRead", 3, 0b111, 0b111, pl_op83_async3),
+    OP83C_ASYNC("NetStreamWrite", 3, 0b111, 0b111, pl_op83_async3),
+    OP83C_ASYNC("NetStreamFinish", 2, 0b11, 0b11, pl_op83_async2),
+    OP83C_ASYNC("NetStreamStop", 1, 0b1, 0b1, pl_op83_async1),
+    OP83C_ASYNC("NetStreamAbort", 2, 0b11, 0b11, pl_op83_async2),
+    OP83C_ASYNC("CancelWait", 1, 0b1, 0b1, pl_op83_async1),
+    /* Shrine network I/O device (Phase 2: inbound HTTP/1.1 server):
+     * indices 177-181, before the Mesa range. */
+    OP83C_ASYNC("NetHttpListen", 2, 0b11, 0b11, pl_op83_async2),
+    OP83C_ASYNC("NetHttpAccept", 2, 0b11, 0b11, pl_op83_async2),
+    OP83C_ASYNC("NetHttpReply", 2, 0b11, 0b11, pl_op83_async2),
+    OP83C_ASYNC("NetHttpAbort", 1, 0b1, 0b1, pl_op83_async1),
+    OP83C_ASYNC("NetHttpClose", 3, 0b111, 0b111, pl_op83_async3),
+    /* Shrine network I/O device (Phase 3: outbound HTTP/1.1 client):
+     * indices 182-183, before the Mesa range. */
+    OP83C_ASYNC("NetHttpOpen", 3, 0b111, 0b111, pl_op83_async3),
+    OP83C_ASYNC("NetHttpAwait", 2, 0b11, 0b11, pl_op83_async2),
+/* Mesa: handle row and data are both deeply normalized (handles are NF). */
 #define MESA_OP(name)                                                          \
-  {83, 0, name, 2, 0, 0b10, 0, 0b1, PL_HOST_OP_NONE, true, false, pl_op83_mesa},
+  {83, 0, name, 2, 0, 0b11, PL_HOST_OP_NONE, true, false, pl_op83_mesa},
 #include "../../mesa/include/ops.def"
 #undef MESA_OP
 };
@@ -1446,12 +1472,13 @@ static const uint16_t pl_op82_argc1[] = {105, 106, 107, 108, 110, 111, 112,
 static const uint16_t pl_op82_argc2[] = {109, 116, 117, 119};
 static const uint16_t pl_op82_argc3[] = {120, 123};
 
-static const uint16_t pl_op83_argc1[] = {124, 126, 127, 128, 132, 134,
-                                         136, 142, 144, 147, 148, 149,
-                                         150, 151, 157, 158, 159, 160};
+static const uint16_t pl_op83_argc1[] = {
+    124, 126, 127, 128, 132, 134, 136, 142, 144, 147, 148, 149,
+    150, 151, 157, 158, 159, 160, 168, 169, 170, 174, 176, 180};
 static const uint16_t pl_op83_argc2[] = {125, 135, 137, 139, 140, 143,
-                                         152, 154, 163, 164, 165, 166};
-static const uint16_t pl_op83_argc3[] = {138, 161, 162};
+                                         152, 154, 163, 164, 165, 166,
+                                         173, 175, 177, 178, 179, 183};
+static const uint16_t pl_op83_argc3[] = {138, 161, 162, 171, 172, 181, 182};
 static const uint16_t pl_op83_argc4[] = {131, 153, 155, 156};
 static const uint16_t pl_op74_argc3[] = {167};
 
