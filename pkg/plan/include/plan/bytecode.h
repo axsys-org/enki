@@ -41,7 +41,7 @@ typedef struct pl_code {
   struct pl_batch* batches; /* fixed-shape construction plans */
   uint32_t nbatches;
   pl_op_t* batch_ops; /* private dispatch overlay; ops remain canonical */
-#ifdef PL_SLJIT
+#if defined(PL_SLJIT) || defined(PL_AOT)
   struct pl_jit* jit; /* optional process-local native regions */
   pl_op_t* jit_ops;   /* dispatch overlay; canonical decoded ops stay intact */
 #endif
@@ -97,7 +97,7 @@ typedef enum pl_op {
    * The compiler emits it for tail calls of local functions (OP_CALL
    * for the others) and follows it with an unreachable OP_RET. */
   OP_TAILBLK = 27,
-#ifdef PL_SLJIT
+#if defined(PL_SLJIT) || defined(PL_AOT)
   OP_JIT = 29, /* private dispatch overlay only; never accepted in a row */
 #endif
   OP_BUILD = 30, /* private construction entry; never accepted in a row */

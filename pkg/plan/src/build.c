@@ -122,23 +122,31 @@ pl_val pl_mk_env(pl_thread* t, uint32_t nslots) {
 
 /* ── Mutation sites ───────────────────────────────────────────────── */
 
-void pl_nf_writeback(pl_val parent, uint32_t field, pl_val child) {
+void pl_nf_writeback(pl_thread* t, pl_val parent, uint32_t field,
+                     pl_val child) {
   pl_cell* p = pl_ptr(parent);
+  uint32_t idx;
   switch (pl_hdr_kind(p[0])) {
   case PL_K_APP:
-    p[1 + field] = child;
-    return;
+    idx = 1 + field;
+    break;
   case PL_K_LAW:
-    p[2 + field] = child;
-    return;
+    idx = 2 + field;
+    break;
   case PL_K_PIN:
     ax_assume(pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0 && field == 0,
               "nf_writeback on a resolved or canonical PIN");
-    p[5] = child;
-    return;
+    idx = 5;
+    break;
   default:
     ax_abort("nf_writeback on kind %d", (int)pl_hdr_kind(p[0]));
   }
+  if (ax_unlikely(pl_heap_is_old(t->heap, p))) {
+    pl_old_barrier_edge(t->heap, p, (pl_val)p[idx], child);
+    __atomic_store_n(&p[idx], child, __ATOMIC_RELEASE);
+    return;
+  }
+  p[idx] = child;
 }
 
 uint32_t pl_nf_nfields(pl_val v) {

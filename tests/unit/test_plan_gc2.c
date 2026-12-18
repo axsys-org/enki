@@ -404,4 +404,335 @@ TEST(gc2, blocking_effect_defers_gc_without_stopping_other_mutators) {
   pthread_mutex_destroy(&h.mu);
   test_rt_free(&rt);
 }
+
+TEST(gc2, satb_weak_intern_resurrection_and_alloc_black) {
+  test_rt rt = test_rt_new();
+  /* Build a large live chain so concurrent marking stays busy while the
+   * mutator resurrects a weak intern entry and allocates new objects. */
+  pl_val live = 0;
+  for (unsigned i = 0; i < 40000; i++)
+    live = app(rt.store, live);
+  pl_vpush(rt.t, live);
+
+  /* Create an unrooted canonical PIN whose body is a multi-node store chain. */
+  pl_val body = 777;
+  for (unsigned i = 0; i < 16; i++)
+    body = app(rt.store, body);
+  uint8_t hash[32] = {0x5a, 0xa5, 0x11, 0x22};
+  pl_val weak_pin = pl_store_mk_pin(rt.store, hash, body, 0, NULL);
+  ASSERT(weak_pin != 0);
+
+  /* Trigger non-forced collection: returns right after Pause 1 while the
+   * background worker concurrently marks the 40k chain. */
+  pl_store_gc_request(rt.store);
+  ASSERT(pl_store_gc_poll(rt.store));
+
+  /* Resurrect the weak PIN through s->intern (SATB read barrier) and allocate
+   * new objects (allocate-black) during the concurrent mark window. */
+  pl_store_mutator_enter(rt.store);
+  pl_val resurrected = pl_store_intern_get(rt.store, hash);
+  pl_val fresh = 999;
+  for (unsigned i = 0; i < 2000; i++)
+    fresh = app(rt.store, fresh);
+  if (resurrected)
+    pl_vpush(rt.t, resurrected);
+  pl_vpush(rt.t, fresh);
+  pl_store_mutator_leave(rt.store);
+
+  pl_store_gc_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).collections, 1);
+
+  /* If resurrected before Pause 2 pruned s->intern, its entire body chain must
+   * have been retained by SATB remark; verify with another full GC cycle. */
+  collect_wait(rt.store);
+  if (resurrected) {
+    pl_val b = pl_pin_body(pl_ptr(resurrected));
+    for (unsigned i = 0; i < 16; i++)
+      b = pl_app_args(pl_ptr(b))[0];
+    ASSERT_EQ(b, 777);
+  }
+  pl_val f = fresh;
+  for (unsigned i = 0; i < 2000; i++)
+    f = pl_app_args(pl_ptr(f))[0];
+  ASSERT_EQ(f, 999);
+
+  rt.t->vsp = 0;
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0);
+  test_rt_free(&rt);
+}
+
+typedef struct satb_stress {
+  pl_store* s;
+  atomic_bool stop;
+  uint8_t hashes[8][32];
+} satb_stress;
+
+static void* satb_mutator_thread(void* arg) {
+  satb_stress* st = arg;
+  pl_heap* h = pl_heap_new(65536, st->s);
+  pl_thread* t = pl_thread_new(h);
+  unsigned iter = 0;
+  while (!atomic_load(&st->stop)) {
+    pl_store_mutator_enter(st->s);
+    pl_val c = iter;
+    for (unsigned i = 0; i < 64; i++)
+      c = app(st->s, c);
+    t->vsp = 0;
+    pl_vpush(t, c);
+    pl_val p = pl_store_intern_get(st->s, st->hashes[iter & 7]);
+    if (p)
+      pl_vpush(t, p);
+    pl_store_mutator_leave(st->s);
+    /* Verify the chain is still valid across pauses. */
+    pl_store_mutator_enter(st->s);
+    pl_val cur = t->vstack[0];
+    for (unsigned i = 0; i < 64; i++)
+      cur = pl_app_args(pl_ptr(cur))[0];
+    ax_assume(cur == iter, "satb stress chain corrupted");
+    if (t->vsp > 1) {
+      pl_val body = pl_pin_body(pl_ptr(t->vstack[1]));
+      ax_assume(pl_app_args(pl_ptr(body))[0] == 1234, "satb pin corrupted");
+    }
+    pl_store_mutator_leave(st->s);
+    iter++;
+  }
+  t->vsp = 0;
+  pl_thread_free(t);
+  pl_heap_free(h);
+  return NULL;
+}
+
+TEST(gc2, concurrent_satb_mutator_stress) {
+  test_rt rt = test_rt_new();
+  satb_stress st = {.s = rt.store};
+  for (unsigned k = 0; k < 8; k++) {
+    memset(st.hashes[k], (int)(0x30 + k), 32);
+    (void)pl_store_mk_pin(rt.store, st.hashes[k], app(rt.store, 1234), 0, NULL);
+  }
+  pthread_t mut;
+  ASSERT_EQ(pthread_create(&mut, NULL, satb_mutator_thread, &st), 0);
+  for (unsigned c = 0; c < 12; c++) {
+    pl_store_gc_request(rt.store);
+    (void)pl_store_gc_poll(rt.store);
+    struct timespec delay = {.tv_nsec = 2000000};
+    nanosleep(&delay, NULL);
+    pl_store_gc_wait(rt.store);
+  }
+  atomic_store(&st.stop, true);
+  ASSERT_EQ(pthread_join(mut, NULL), 0);
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0);
+  test_rt_free(&rt);
+}
+
+static pl_val app_n(pl_store* s, pl_val head, uint32_t n, const pl_val* args) {
+  pl_cell* p = pl_store_alloc(s, PL_APP_CELLS(n));
+  p[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, 0, PL_APP_CELLS(n));
+  p[1] = head;
+  for (uint32_t i = 0; i < n; i++)
+    p[2 + i] = args[i];
+  return pl_make(PL_TAG_APP, p);
+}
+
+TEST(gc2, freeze_loaded_immortal_spans) {
+  test_rt rt = test_rt_new();
+  uint8_t h[32];
+  memset(h, 0x77, sizeof(h));
+  /* Allocate across multiple size classes (including div3 classes 48, 96, 192).
+   */
+  pl_val args[20];
+  for (uint32_t i = 0; i < 20; i++)
+    args[i] = i + 1;
+  pl_val big = app_n(rt.store, 0, 20, args);
+  pl_val mid = app_n(rt.store, big, 4, args);
+  pl_val frozen = pl_store_mk_pin(rt.store, h, mid, 0, NULL);
+  ASSERT(frozen != 0);
+  size_t frozen_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+  ASSERT(frozen_bytes > 0);
+
+  pl_store_gc_freeze_loaded(rt.store);
+
+  /* Allocate dynamic unrooted garbage after freezing. */
+  for (unsigned i = 0; i < 128; i++)
+    (void)app_n(rt.store, 0, 5, args);
+  ASSERT(pl_store_gc_stats(rt.store).allocated_bytes > frozen_bytes);
+
+  /* Collect with zero roots: dynamic garbage must be reclaimed, while frozen
+   * objects remain permanently live and interned. */
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, frozen_bytes);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).live_bytes, 0);
+  ASSERT_EQ(pl_store_intern_get(rt.store, h), frozen);
+  test_rt_free(&rt);
+}
+
+TEST(gc2, size_classes_fast_div_and_pause1_bitmap) {
+  test_rt rt = test_rt_new();
+  pl_val chain = 0;
+  /* Exercise every slab size class (16..4096) and large extent (>4096). */
+  static const uint32_t arities[] = {1,  2,  4,  6,   10,  14,  22,  30,
+                                     46, 62, 94, 126, 190, 254, 510, 600};
+  pl_val tmp[600];
+  for (size_t k = 0; k < sizeof(arities) / sizeof(arities[0]); k++) {
+    uint32_t n = arities[k];
+    for (uint32_t i = 0; i < n; i++)
+      tmp[i] = i;
+    tmp[0] = chain;
+    chain = app_n(rt.store, 0, n, tmp);
+  }
+  /* Wrap in a deep actor-local heap chain to stress mark_pause1 dense bitmap.
+   */
+  pl_vpush(rt.t, chain);
+  for (unsigned i = 0; i < 512; i++) {
+    pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+    pl_val arg = rt.t->vstack[0];
+    rt.t->vstack[0] = pl_mk_app_from(rt.t, 0, 1, &arg);
+  }
+  size_t live_before = pl_store_gc_stats(rt.store).allocated_bytes;
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).live_bytes, live_before);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, live_before);
+  /* Unroot and confirm full reclamation. */
+  rt.t->vsp = 0;
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0);
+  test_rt_free(&rt);
+}
+
+TEST(gc2, generational_old_heap_remset_satb_and_gc2) {
+  test_rt rt = test_rt_new();
+  /* Retain a store object inside an actor-heap chain > 3 MiB so the actor
+   * upgrades lazily into generational nursery + non-moving buddy/slab old_heap.
+   * Use wide nodes so GC_STRESS stays fast instead of O(N^2) on 150k reserves.
+   */
+  pl_val st_leaf = app(rt.store, 999);
+  pl_vpush(rt.t, st_leaf);
+  enum { WIDE = 2048 };
+  pl_val* args = calloc(WIDE, sizeof(pl_val));
+  ax_assume(args != NULL, "oom");
+  for (unsigned i = 0; i < 220; i++) {
+    pl_gc_reserve(rt.t, PL_APP_CELLS(WIDE));
+    args[0] = rt.t->vstack[0];
+    rt.t->vstack[0] = pl_mk_app_from(rt.t, 0, WIDE, args);
+  }
+  free(args);
+  pl_gc_collect_now(rt.t);
+  ASSERT(rt.heap->old != NULL);
+  ASSERT(pl_heap_is_old(rt.heap, pl_ptr(rt.t->vstack[0])));
+
+  /* Create an old-gen thunk, promote it, then update it to point to a fresh
+   * nursery object (exercises remembered set + write barrier). */
+  pl_gc_reserve(rt.t, PL_THUNK_CELLS);
+  pl_val th = pl_mk_thunk(rt.t, 0, 77);
+  pl_vpush(rt.t, th);
+  pl_gc_collect_now(rt.t);
+  th = rt.t->vstack[1];
+  ASSERT(pl_heap_is_old(rt.heap, pl_ptr(th)));
+
+  pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+  th = rt.t->vstack[1];
+  pl_val young_arg = 4242;
+  pl_val young = pl_mk_app_from(rt.t, 0, 1, &young_arg);
+  pl_thunk_update(rt.t, th, young);
+  /* Minor GC must promote `young` via remset and update old-gen `th`! */
+  pl_gc_collect_now(rt.t);
+  th = rt.t->vstack[1];
+  ASSERT_EQ(pl_hdr_kind(pl_ptr(th)[0]), PL_K_IND);
+  pl_val resolved = (pl_val)pl_ptr(th)[1];
+  ASSERT(pl_heap_is_old(rt.heap, pl_ptr(resolved)));
+  ASSERT_EQ(pl_app_args(pl_ptr(resolved))[0], 4242u);
+
+  /* Non-forced GC2 poll must retain st_leaf via old_heap->has_store_ref. */
+  size_t st_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+  pl_store_gc_request(rt.store);
+  ASSERT(pl_store_gc_poll(rt.store));
+  pl_store_gc_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, st_bytes);
+
+  /* Drop chain root, run full old-gen trim + forced GC2: both old-gen and
+   * store object must be reclaimed cleanly. */
+  rt.t->vsp = 0;
+  pl_gc_trim(rt.t);
+  ASSERT_EQ(pl_gc_live_cells(rt.heap), 0u);
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0u);
+  test_rt_free(&rt);
+}
+
+TEST(gc2, old_remset_nursery_to_store_nonforced_gc2) {
+  test_rt rt = test_rt_new();
+  /* Activate generational old_heap with a live >2 MiB chain. */
+  pl_vpush(rt.t, 1u);
+  enum { WIDE = 2048 };
+  pl_val* args = calloc(WIDE, sizeof(pl_val));
+  ax_assume(args != NULL, "oom");
+  for (unsigned i = 0; i < 220; i++) {
+    pl_gc_reserve(rt.t, PL_APP_CELLS(WIDE));
+    args[0] = rt.t->vstack[0];
+    rt.t->vstack[0] = pl_mk_app_from(rt.t, 0, WIDE, args);
+  }
+  free(args);
+  pl_gc_collect_now(rt.t);
+  ASSERT(rt.heap->old != NULL);
+
+  /* Promote a thunk into old_heap (with zero store refs on its span). */
+  pl_gc_reserve(rt.t, PL_THUNK_CELLS);
+  pl_val th = pl_mk_thunk(rt.t, 0, 55);
+  pl_vpush(rt.t, th);
+  pl_gc_collect_now(rt.t);
+  th = rt.t->vstack[1];
+  ASSERT(pl_heap_is_old(rt.heap, pl_ptr(th)));
+
+  /* Allocate a store object reachable ONLY via old-gen th -> nursery Y -> S. */
+  pl_val st_only = app(rt.store, 8888);
+  size_t st_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+  ASSERT(st_bytes > 0);
+  pl_gc_reserve(rt.t, PL_APP_CELLS(1));
+  th = rt.t->vstack[1];
+  pl_val nursery_y = pl_mk_app_from(rt.t, 0, 1, &st_only);
+  pl_thunk_update(rt.t, th, nursery_y);
+
+  /* Non-forced GC2 poll BEFORE any minor GC must trace h->remset -> nursery_y
+   * -> st_only and retain st_only! */
+  pl_store_gc_request(rt.store);
+  ASSERT(pl_store_gc_poll(rt.store));
+  pl_store_gc_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, st_bytes);
+  pl_val resolved = (pl_val)pl_ptr(rt.t->vstack[1])[1];
+  pl_val leaf = pl_app_args(pl_ptr(resolved))[0];
+  ASSERT_EQ(pl_app_args(pl_ptr(leaf))[0], 8888u);
+
+  rt.t->vsp = 0;
+  pl_gc_trim(rt.t);
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0u);
+  test_rt_free(&rt);
+}
+
+TEST(gc2, frozen_proxy_resolved_post_freeze) {
+  test_rt rt = test_rt_new();
+  /* Create an unresolved store proxy and freeze it into an immortal span. */
+  pl_val proxy = pl_store_mk_proxy(rt.store, app(rt.store, 42));
+  ASSERT(proxy != 0);
+  pl_store_gc_freeze_loaded(rt.store);
+  size_t frozen_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+
+  /* Allocate a post-freeze canonical PIN and resolve the frozen proxy to it. */
+  uint8_t h[32];
+  memset(h, 0x99, sizeof(h));
+  pl_val body = app(rt.store, 31415);
+  pl_val canon = pl_store_mk_pin(rt.store, h, body, 0, NULL);
+  pl_pin_set_target(pl_ptr(proxy), canon);
+  size_t after_bytes = pl_store_gc_stats(rt.store).allocated_bytes;
+  ASSERT(after_bytes > frozen_bytes);
+
+  /* Collect with zero external roots: the frozen proxy must keep `canon` and
+   * its body alive! */
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, after_bytes);
+  ASSERT_EQ(pl_pin_proxy_target(pl_ptr(proxy)), canon);
+  ASSERT_EQ(pl_app_args(pl_ptr(pl_pin_body(pl_ptr(canon))))[0], 31415u);
+  test_rt_free(&rt);
+}
 #endif

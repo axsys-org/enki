@@ -228,4 +228,8 @@ void er_scheduler_replay(er_scheduler* sys, const er_log* log);
  * replayed run consumed the whole recording. */
 size_t er_scheduler_log_cursor(const er_scheduler* sys);
 
+/* Thread-safe wakeup for an executor parked in er_controller_wait on a
+ * pending graphics/input request (e.g. UIKit touch/scroll/CADisplayLink). */
+void er_gfx_wake(void);
+
 #endif

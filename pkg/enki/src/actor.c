@@ -22,6 +22,13 @@
 #include "axsys/allocator.h"
 #include "plan/nat.h"
 #include "plan/rplan.h"
+#include "plan/nogfx.h"
+
+static inline void er_gc2_poll(pl_store* s) {
+  if (pl_nogfx_in_frame())
+    return;
+  (void)pl_store_gc_poll(s);
+}
 
 /* Defined with the event-log helpers below; ReadFolder service appears in
  * the scheduler section above that implementation. */
@@ -463,7 +470,7 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
     to->mbox_head = m;
   to->mbox_tail = m;
   /* an http-parked actor is not waiting on Recv; its mail just queues */
-  if (to->status == ER_ACTOR_BLOCKED && to->http == NULL)
+  if (to->status == ER_ACTOR_BLOCKED && to->http == NULL && !to->gfx_pending)
     er_recv_ready(to);
 }
 
@@ -593,6 +600,20 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
   uint32_t argc = pl_app_n(p);
   pl_val* args = pl_app_args(p);
 
+  char gfx_name[80];
+  if (argc == 2 && pl_nogfx_name(name, gfx_name)) {
+    a->gfx_pending = true;
+    sys->gfx_pending_n++;
+    a->status = ER_ACTOR_BLOCKED;
+#ifndef ENKI_WASM
+    if (sys->mt != NULL) {
+      sys->mt->gfx_wake_gen++;
+      pthread_cond_signal(&sys->mt->controller_cv);
+    }
+#endif
+    return;
+  }
+
   if (er_op_is(name, "Self")) {
     pl_thread_deposit(t, a->self_handle);
     a->status = ER_ACTOR_RUNNABLE;
@@ -600,12 +621,20 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     return;
   }
 
-  if (er_op_is(name, "Recv")) {
+  bool is_try_recv = er_op_is(name, "TryRecv");
+  if (er_op_is(name, "Recv") || is_try_recv) {
     ax_assume(argc == 1, "Recv arity");
-    if (a->mbox_head == NULL)
-      a->status = ER_ACTOR_BLOCKED; /* park; a deliver will wake us */
-    else
+    if (a->mbox_head == NULL) {
+      if (is_try_recv) {
+        pl_thread_deposit(t, 0);
+        a->status = ER_ACTOR_RUNNABLE;
+        er_enqueue(a);
+      } else {
+        a->status = ER_ACTOR_BLOCKED; /* park; a deliver will wake us */
+      }
+    } else {
       er_recv_ready(a);
+    }
     return;
   }
 
@@ -821,6 +850,116 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
   ax_abort("er_service: unknown coordination op");
 }
 
+/* UI-owner service. A blocked actor cannot execute or consume mailbox data
+ * until its reply is deposited. The request in blocked_on is a registered
+ * thread root, including its wormholes, throughout a pending timeline wait. */
+static void er_gfx_pump(er_scheduler* sys, bool locked) {
+#ifdef ENKI_WASM
+  AX_UNUSED(locked);
+#else
+  if (locked)
+    pthread_mutex_unlock(&sys->mu);
+#endif
+  pl_nogfx_poll();
+#ifndef ENKI_WASM
+  if (locked)
+    pthread_mutex_lock(&sys->mu);
+#endif
+  for (er_actor* a = sys->all_head; a != NULL; a = a->all_next) {
+    if (!a->gfx_pending)
+      continue;
+#ifndef ENKI_WASM
+    if (locked)
+      pthread_mutex_unlock(&sys->mu);
+#endif
+    pl_store_mutator_enter(sys->store);
+    pl_store_mutator_blocking(sys->store);
+    pl_thread* t = a->t;
+    pl_cell* req = pl_as(PL_TAG_APP, pl_thread_request(t));
+    char name[80];
+    ax_assume(req != NULL && pl_nogfx_name(pl_app_head(req), name),
+              "invalid graphics request");
+    pl_val reply = 0;
+    bool ready = pl_nogfx_service(t, name, pl_app_args(req)[0],
+                                  pl_app_args(req)[1], &reply);
+#ifndef ENKI_WASM
+    if (locked)
+      pthread_mutex_lock(&sys->mu);
+#endif
+    if (ready) {
+      a->gfx_pending = false;
+      sys->gfx_pending_n--;
+      pl_thread_deposit(t, reply);
+      a->status = ER_ACTOR_RUNNABLE;
+      er_enqueue(a);
+    }
+#ifndef ENKI_WASM
+    if (locked)
+      pthread_mutex_unlock(&sys->mu);
+#endif
+    pl_store_mutator_leave(sys->store);
+#ifndef ENKI_WASM
+    if (locked)
+      pthread_mutex_lock(&sys->mu);
+#endif
+  }
+}
+static void er_gfx_wait(er_scheduler* sys) {
+  pl_store_mutator_park(sys->store);
+  struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
+  nanosleep(&delay, NULL);
+  pl_store_mutator_unpark(sys->store);
+}
+#ifdef ENKI_WASM
+void er_gfx_wake(void) {}
+#else
+static pthread_mutex_t er_gfx_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static er_mt_executor* er_gfx_wake_ex = NULL;
+
+void er_gfx_wake(void) {
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  er_mt_executor* ex = er_gfx_wake_ex;
+  if (ex != NULL) {
+    pthread_mutex_lock(&ex->sys->mu);
+    ex->gfx_wake_gen++;
+    pthread_cond_signal(&ex->controller_cv);
+    pthread_mutex_unlock(&ex->sys->mu);
+  }
+  pthread_mutex_unlock(&er_gfx_wake_mu);
+}
+
+static void er_gfx_wake_register(er_mt_executor* ex) {
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  er_gfx_wake_ex = ex;
+  pthread_mutex_unlock(&er_gfx_wake_mu);
+  pl_nogfx_set_wake_callback(er_gfx_wake);
+}
+
+static void er_gfx_wake_unregister(er_mt_executor* ex) {
+  pthread_mutex_lock(&er_gfx_wake_mu);
+  if (er_gfx_wake_ex == ex) {
+    er_gfx_wake_ex = NULL;
+    pl_nogfx_set_wake_callback(NULL);
+  }
+  pthread_mutex_unlock(&er_gfx_wake_mu);
+}
+
+static void er_controller_wait(er_mt_executor* ex) {
+  if (!ex->sys->gfx_pending_n) {
+    pthread_cond_wait(&ex->controller_cv, &ex->sys->mu);
+    return;
+  }
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_nsec += 4000000;
+  if (until.tv_nsec >= 1000000000) {
+    until.tv_sec++;
+    until.tv_nsec -= 1000000000;
+  }
+  pthread_cond_timedwait(&ex->controller_cv, &ex->sys->mu, &until);
+}
+#endif
+
 /* ── The executor loop ─────────────────────────────────────────────────── */
 
 /*
@@ -890,7 +1029,9 @@ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
     break;
   case PL_RUN_EXN:
     er_crash(a);
+    er_service_unlock(sys, locked);
     pl_gc_trim(a->t);
+    er_service_relock(sys, locked);
     break;
   case PL_RUN_BLOCKED:
     er_service(sys, a, locked);
@@ -902,11 +1043,16 @@ static er_run_reason er_deterministic_run(er_scheduler* sys) {
   pl_store_mutator_enter(sys->store);
   for (;;) {
     pl_store_mutator_leave(sys->store);
-    (void)pl_store_gc_poll(sys->store);
+    er_gc2_poll(sys->store);
+    er_gfx_pump(sys, false);
     pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
+      if (sys->gfx_pending_n) {
+        er_gfx_wait(sys);
+        continue;
+      }
       if (er_http_idle(sys))
         continue; /* an http completion made someone runnable */
       for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
@@ -1045,7 +1191,8 @@ static void er_mt_release_bound_locked(er_mt_worker* w) {
 
 static void er_mt_maybe_complete_locked(er_mt_executor* ex) {
   if (!ex->running || ex->root != NULL || ex->busy_workers != 0 ||
-      er_mt_has_runnable_spawned_locked(ex) || er_http_outstanding(ex->sys))
+      er_mt_has_runnable_spawned_locked(ex) || er_http_outstanding(ex->sys) ||
+      ex->sys->gfx_pending_n)
     return;
   ex->reason = er_run_reason_locked(ex->sys);
   ex->running = false;
@@ -1101,7 +1248,7 @@ static void* er_mt_worker_main(void* arg) {
         bool pumped = er_http_mt_pump(sys);
         pthread_mutex_unlock(&sys->mu);
         pl_store_mutator_leave(sys->store);
-        (void)pl_store_gc_poll(sys->store);
+        er_gc2_poll(sys->store);
         pthread_mutex_lock(&sys->mu);
         w->holds_mu = true;
         ex->busy_workers--;
@@ -1136,7 +1283,7 @@ static void* er_mt_worker_main(void* arg) {
     w->holds_mu = false;
     pthread_mutex_unlock(&sys->mu);
     pl_store_mutator_leave(sys->store);
-    (void)pl_store_gc_poll(sys->store);
+    er_gc2_poll(sys->store);
     pthread_mutex_lock(&sys->mu);
     w->holds_mu = true;
     ex->busy_workers--;
@@ -1223,6 +1370,7 @@ void er_mt_executor_free(er_mt_executor* ex) {
   }
   pthread_cond_destroy(&ex->controller_cv);
   free(ex);
+  pl_nogfx_poll();
 }
 
 er_run_reason er_mt_executor_run(er_mt_executor* ex) {
@@ -1231,6 +1379,7 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   ax_assume(sys->mode == ER_MODE_LIVE,
             "er_mt_executor_run: record/replay requires the deterministic "
             "executor");
+  er_gfx_wake_register(ex);
   pthread_mutex_lock(&sys->mu);
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_run: executor already running");
@@ -1240,11 +1389,20 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   ex->running = true;
   er_mt_wake_all_locked(ex);
   er_mt_maybe_complete_locked(ex);
-  while (ex->running)
-    pthread_cond_wait(&ex->controller_cv, &sys->mu);
+  while (ex->running) {
+    uint64_t wake_gen = ex->gfx_wake_gen;
+    er_gfx_pump(sys, true);
+    er_mt_maybe_complete_locked(ex);
+    if (ex->running) {
+      if (ex->gfx_wake_gen != wake_gen)
+        continue;
+      er_controller_wait(ex);
+    }
+  }
   er_run_reason out = ex->reason;
   ex->entered = false;
   pthread_mutex_unlock(&sys->mu);
+  er_gfx_wake_unregister(ex);
   return out;
 }
 #else
@@ -1291,11 +1449,16 @@ static er_drive_status er_deterministic_drive(er_scheduler* sys,
   pl_store_mutator_enter(sys->store);
   for (;;) {
     pl_store_mutator_leave(sys->store);
-    (void)pl_store_gc_poll(sys->store);
+    er_gc2_poll(sys->store);
+    er_gfx_pump(sys, false);
     pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
+      if (sys->gfx_pending_n) {
+        er_gfx_wait(sys);
+        continue;
+      }
       if (er_http_idle(sys))
         continue; /* an http completion made someone runnable */
       /* root is parked on Recv and nothing runnable can ever wake it */
@@ -1349,19 +1512,27 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
 
   er_drive_status out = ER_DRIVE_DEADLOCK;
   bool gc2_active = false;
+  er_gfx_wake_register(ex);
   pthread_mutex_lock(&sys->mu);
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_drive: executor already running");
   ex->entered = true;
   ex->root = root;
-  ex->running = true;
   (void)er_remove_from_queue(sys, root);
   root->status = ER_ACTOR_RUNNABLE;
+  ex->running = true;
   er_mt_wake_all_locked(ex);
+  uint32_t gfx_pump_skip = 0;
   for (;;) {
+    uint64_t wake_gen = ex->gfx_wake_gen;
+    if (sys->gfx_pending_n > 0 || root->status != ER_ACTOR_RUNNABLE ||
+        ++gfx_pump_skip >= 256) {
+      gfx_pump_skip = 0;
+      er_gfx_pump(sys, true);
+    }
     if (root->status == ER_ACTOR_RUNNABLE) {
       pthread_mutex_unlock(&sys->mu);
-      (void)pl_store_gc_poll(sys->store);
+      er_gc2_poll(sys->store);
       pl_store_mutator_enter(sys->store);
       gc2_active = true;
       pl_run_status s = pl_thread_run(root->t, sys->cfg.root_quantum);
@@ -1393,7 +1564,8 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
     }
 
     if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
-        !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys)) {
+        !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys) &&
+        !sys->gfx_pending_n) {
       pthread_mutex_unlock(&sys->mu);
       pl_store_mutator_enter(sys->store);
       gc2_active = true;
@@ -1401,7 +1573,8 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       /* Injection or worker progress may have changed the predicate while
        * we entered the mutator scope, including across a GC handshake. */
       if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
-          !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys)) {
+          !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys) &&
+          !sys->gfx_pending_n) {
         er_root_unwind(root);
         out = ER_DRIVE_DEADLOCK;
         goto done;
@@ -1413,7 +1586,9 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       continue;
     }
 
-    pthread_cond_wait(&ex->controller_cv, &sys->mu);
+    if (ex->gfx_wake_gen != wake_gen)
+      continue;
+    er_controller_wait(ex);
   }
 
 done:
@@ -1429,6 +1604,7 @@ done:
   ex->root = NULL;
   ex->entered = false;
   pthread_mutex_unlock(&sys->mu);
+  er_gfx_wake_unregister(ex);
   return out;
 }
 #else

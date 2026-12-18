@@ -14,7 +14,9 @@ result-*
 *.profdata
 # machine-local files and scratch
 .DS_Store
+.env
 tmp/
+.worlds/
 *.json.gz
 .claude/settings.local.json
 
