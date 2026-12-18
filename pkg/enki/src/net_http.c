@@ -337,6 +337,8 @@ struct er_lws_hub {
   er_lws_cmd* cmd_head;
   er_lws_cmd* cmd_tail;
   er_http_listener* listeners_head; /* LWS owner-thread list */
+  lws_sorted_usec_list_t
+      timer_sul; /* 20ms sweep timer (lws_service ignores timeout) */
 };
 
 /* ── Small secure-wipe & string helpers ────────────────────────────────── */
@@ -1982,7 +1984,8 @@ static int er_lws_handle_http(struct lws* wsi, er_http_listener* l,
   }
 
   /* Deliver to oldest FIFO accept waiter, or enqueue in pending_accepts. */
-  er_accept_wait_ctx* waiter = NULL;
+  er_accept_wait_ctx* done_waiters = NULL;
+  bool delivered = false;
   bool rejected = false;
   pthread_mutex_lock(&l->mu);
   if (l->state != ER_LS_OPEN ||
@@ -2005,18 +2008,32 @@ static int er_lws_handle_http(struct lws* wsi, er_http_listener* l,
       ok->owner = w->actor;
       er_exch_retain(ex);
       ok->exch = ex;
+
+      /* Transition exchange state and link active BEFORE waking the scheduler
+       * thread so NetHttpReply cannot race ahead and observe ER_EX_QUEUED. */
+      pthread_mutex_lock(&ex->mu);
+      ex->state = ER_EX_WAITING_RESPONSE;
+      pthread_mutex_unlock(&ex->mu);
+      er_listener_link_active_locked(l, ex);
+
+      w->next = done_waiters;
+      done_waiters = w;
+
       if (er_async_complete(w->wait, er_build_accept_ok, er_drop_accept_ok,
                             ok)) {
-        ex->state = ER_EX_WAITING_RESPONSE;
-        er_listener_link_active_locked(l, ex);
-        waiter = w;
+        delivered = true;
         break;
       }
-      /* Waiter already timed out / cancelled before commitment; retry next. */
+      /* Waiter already timed out / cancelled before commitment; restore state
+       * and retry next waiter. */
+      er_listener_unlink_active_locked(l, ex);
+      pthread_mutex_lock(&ex->mu);
+      ex->state = ER_EX_QUEUED;
+      pthread_mutex_unlock(&ex->mu);
       er_exch_release(ex);
       free(ok);
     }
-    if (waiter == NULL) {
+    if (!delivered) {
       if (l->pending_accept_count >= l->limits.pending_accepts) {
         rejected = true;
       } else {
@@ -2034,10 +2051,12 @@ static int er_lws_handle_http(struct lws* wsi, er_http_listener* l,
   }
   pthread_mutex_unlock(&l->mu);
 
-  if (waiter != NULL) {
-    er_async_wait_release(waiter->wait);
-    er_listener_release(waiter->listener);
-    free(waiter);
+  while (done_waiters != NULL) {
+    er_accept_wait_ctx* next = done_waiters->next;
+    er_async_wait_release(done_waiters->wait);
+    er_listener_release(done_waiters->listener);
+    free(done_waiters);
+    done_waiters = next;
   }
   if (rejected) {
     ex->wsi = NULL;
@@ -2942,6 +2961,19 @@ static void er_lws_drain_cmds(er_lws_hub* hub) {
   }
 }
 
+static void er_lws_timer_sul_cb(lws_sorted_usec_list_t* sul) {
+  er_lws_hub* hub = lws_container_of(sul, er_lws_hub, timer_sul);
+  er_lws_drain_cmds(hub);
+  er_lws_sweep_timers(hub);
+  pthread_mutex_lock(&hub->mu);
+  bool stop = hub->shutdown;
+  pthread_mutex_unlock(&hub->mu);
+  if (!stop && hub->ctx != NULL) {
+    lws_sul_schedule(hub->ctx, 0, &hub->timer_sul, er_lws_timer_sul_cb,
+                     20 * LWS_US_PER_MS);
+  }
+}
+
 static void* er_lws_owner_thread(void* arg) {
   er_lws_hub* hub = arg;
   if (getenv("ENKI_LWS_DEBUG") != NULL)
@@ -2971,6 +3003,11 @@ static void* er_lws_owner_thread(void* arg) {
   if (ctx == NULL)
     return NULL;
 
+  /* lws_service()'s timeout_ms argument is ignored in LWS 4.x; schedule a
+   * 20ms lws_sul timer so drain deadlines and accept timeouts always fire. */
+  lws_sul_schedule(ctx, 0, &hub->timer_sul, er_lws_timer_sul_cb,
+                   20 * LWS_US_PER_MS);
+
   for (;;) {
     er_lws_drain_cmds(hub);
     er_lws_sweep_timers(hub);
@@ -2981,8 +3018,10 @@ static void* er_lws_owner_thread(void* arg) {
     if (stop)
       break;
 
-    (void)lws_service(ctx, 20);
+    (void)lws_service(ctx, 0);
   }
+
+  lws_sul_cancel(&hub->timer_sul);
 
   /* Drain any residual commands & force-close every remaining vhost. */
   er_lws_drain_cmds(hub);
