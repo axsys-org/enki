@@ -1091,7 +1091,7 @@ static void er_out_serialize_request_head(er_http_outgoing* ex) {
   er_buf_append_cstr(&ex->tx_buf, &ex->tx_len, &ex->tx_cap, " HTTP/1.1\r\n");
 
   /* Host header */
-  char host_hdr[INET6_ADDRSTRLEN + 32];
+  char host_hdr[ER_CLIENT_MAX_HOST_LEN + 32];
   uint16_t def_port = ex->is_https ? 443 : 80;
   bool include_port = ex->explicit_port || ex->port != def_port;
   if (ex->host_is_ip && ex->host_ip.family == ER_IP_V6) {

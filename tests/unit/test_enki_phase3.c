@@ -1548,7 +1548,25 @@ TEST(phase3, verified_client_tls_and_mtls) {
 
 typedef struct fault_server {
   int listen_fd;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  bool allow_rst;
+  bool allow_slow_reply;
 } fault_server;
+
+static void fault_server_wait_flag(fault_server* s, const bool* flag) {
+  pthread_mutex_lock(&s->mu);
+  while (!*flag)
+    pthread_cond_wait(&s->cv, &s->mu);
+  pthread_mutex_unlock(&s->mu);
+}
+
+static void fault_server_signal_flag(fault_server* s, bool* flag) {
+  pthread_mutex_lock(&s->mu);
+  *flag = true;
+  pthread_cond_broadcast(&s->cv);
+  pthread_mutex_unlock(&s->mu);
+}
 
 static void* fault_server_thread(void* arg) {
   fault_server* s = arg;
@@ -1575,13 +1593,13 @@ static void* fault_server_thread(void* arg) {
     close(c1);
   }
 
-  /* 2: Abrupt TCP RST (SO_LINGER {1, 0}) after headers */
+  /* 2: Abrupt TCP RST (SO_LINGER {1, 0}) after client receives headers */
   int c2 = accept(s->listen_fd, NULL, NULL);
   if (c2 >= 0) {
     read_until_hdr_end(c2, req, sizeof(req));
     const char* r = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
     (void)write_all_fd(c2, r, strlen(r));
-    usleep(30000);
+    fault_server_wait_flag(s, &s->allow_rst);
     struct linger lg = {.l_onoff = 1, .l_linger = 0};
     (void)setsockopt(c2, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
     close(c2);
@@ -1591,7 +1609,7 @@ static void* fault_server_thread(void* arg) {
   int c3 = accept(s->listen_fd, NULL, NULL);
   if (c3 >= 0) {
     read_until_hdr_end(c3, req, sizeof(req));
-    usleep(120000);
+    fault_server_wait_flag(s, &s->allow_slow_reply);
     const char* r = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nstill-good";
     (void)write_all_fd(c3, r, strlen(r));
     shutdown(c3, SHUT_WR);
@@ -1620,6 +1638,8 @@ TEST(phase3, truncation_peer_reset_await_retry_close_handle_and_actor_exit) {
   uint16_t port = 0;
   int lfd = make_listen_tcp(&port);
   fault_server srv = {.listen_fd = lfd};
+  pthread_mutex_init(&srv.mu, NULL);
+  pthread_cond_init(&srv.cv, NULL);
   pthread_t sth;
   ASSERT_EQ(pthread_create(&sth, NULL, fault_server_thread, &srv), 0);
 
@@ -1738,6 +1758,9 @@ TEST(phase3, truncation_peer_reset_await_retry_close_handle_and_actor_exit) {
     ASSERT(opt_is_some(pl_app_args(rb)[1], &rxh));
     pl_vpush(t, rxh); /* 2 */
 
+    /* Now that headers are parsed & delivered, trigger abrupt RST. */
+    fault_server_signal_flag(&srv, &srv.allow_rst);
+
     pl_vpush(t, mk_wait_deadline(t, ax_monotonic_ns() + UINT64_C(3000000000)));
     pl_val rargs[3] = {t->vstack[2], 64, t->vstack[3]};
     pl_val expr = code_effect83(t, "NetStreamRead", 3, rargs);
@@ -1760,11 +1783,12 @@ TEST(phase3, truncation_peer_reset_await_retry_close_handle_and_actor_exit) {
     t->vsp = 1;
     pl_vpush(t, pl_app_args(pl_as(PL_TAG_APP, ov))[0]); /* 1: outgoing */
 
-    /* Short 30 ms await -> %deadline (does NOT abort exchange!). */
-    ASSERT_EQ(drive_await(sys, a, 1, UINT64_C(30000000)), ER_DRIVE_DONE);
+    /* Short 20 ms await while server waits on flag -> guaranteed %deadline! */
+    ASSERT_EQ(drive_await(sys, a, 1, UINT64_C(20000000)), ER_DRIVE_DONE);
     ASSERT(res_is_err(pl_thread_result(t), "deadline"));
 
-    /* Retry await with 5s timeout -> succeeds with 200 OK! */
+    /* Release server response and retry await -> succeeds with 200 OK! */
+    fault_server_signal_flag(&srv, &srv.allow_slow_reply);
     ASSERT_EQ(drive_await(sys, a, 1, UINT64_C(5000000000)), ER_DRIVE_DONE);
     pl_val rv = 0;
     ASSERT(res_is_ok(pl_thread_result(t), &rv));
@@ -1812,6 +1836,8 @@ TEST(phase3, truncation_peer_reset_await_retry_close_handle_and_actor_exit) {
   }
 
   pthread_join(sth, NULL);
+  pthread_cond_destroy(&srv.cv);
+  pthread_mutex_destroy(&srv.mu);
   close(lfd);
 
   t->vsp = 0;

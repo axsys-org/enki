@@ -721,35 +721,40 @@ TEST(phase1, duplex_pipe_concurrent_directions_and_duplicate_busy) {
   er_scheduler_free(sys);
   sys = er_scheduler_new(rt.store, (er_config){.quantum = 4});
   er_actor* r1 = er_scheduler_actor(sys);
-  er_actor* r2 = er_scheduler_actor(sys);
+  er_actor* r2 = er_scheduler_adopt(sys, rt.t);
   er_stream_duplex bd = {0};
   er_net_fake_stream* bf = er_net_fake_duplex_new(r1, NULL, &bd);
   {
     pl_thread* t1 = er_actor_thread(r1);
     pl_vpush(t1, bd.rx);
-    pl_vpush(t1, mk_wait_deadline(t1, ax_monotonic_ns() + UINT64_C(35000000)));
-    pl_val a1[3] = {t1->vstack[0], 16, t1->vstack[1]};
+    pl_val a1[3] = {t1->vstack[0], 16, 0};
     pl_val body = code_effect83(t1, "NetStreamRead", 3, a1);
     t1->vsp = 0;
     er_actor_start(r1, actor_fn(t1, body));
   }
   {
-    /* Wait 10ms so r1 is parked on bd.rx even under YIELD_STRESS=1. */
-    pl_thread* t2 = er_actor_thread(r2);
-    pl_vpush(t2, bd.rx);
-    pl_val ms[1] = {10};
-    pl_vpush(t2, code_effect83(t2, "SleepMs", 1, ms));
+    pl_thread* t2 = rt.t;
+    pl_vpush(t2, bd.rx);                   /* 0 */
+    pl_vpush(t2, er_actor_handle(r2, r1)); /* 1 */
+    /* Sleep 5ms while r1 has no deadline: the scheduler only sleeps on timers
+     * after draining the run queue, so r1 is guaranteed parked on bd.rx even
+     * under YIELD_STRESS=1 or heavy CI load. */
+    pl_val ms[1] = {5};
+    ASSERT_EQ(drive_code(sys, r2, code_effect83(t2, "SleepMs", 1, ms)),
+              ER_DRIVE_DONE);
     pl_val a2[3] = {t2->vstack[0], 16, 0};
-    pl_vpush(t2, code_effect83(t2, "NetStreamRead", 3, a2));
-    pl_val body = code_seq(t2, t2->vstack[1], t2->vstack[2]);
+    ASSERT_EQ(drive_code(sys, r2, code_effect83(t2, "NetStreamRead", 3, a2)),
+              ER_DRIVE_DONE);
+    ASSERT(res_is_err(pl_thread_result(t2), "busy", NULL, NULL));
+    pl_val ca[1] = {t2->vstack[1]};
+    ASSERT_EQ(drive_code(sys, r2, code_effect83(t2, "CancelWait", 1, ca)),
+              ER_DRIVE_DONE);
+    ASSERT_EQ(pl_thread_result(t2), 1);
     t2->vsp = 0;
-    er_actor_start(r2, actor_fn(t2, body));
   }
   ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
   ASSERT_EQ(er_actor_state(r1), ER_ACTOR_HALTED);
-  ASSERT_EQ(er_actor_state(r2), ER_ACTOR_HALTED);
-  ASSERT(res_is_err(er_actor_result(r1), "deadline", NULL, NULL));
-  ASSERT(res_is_err(er_actor_result(r2), "busy", NULL, NULL));
+  ASSERT(res_is_err(er_actor_result(r1), "cancelled", NULL, NULL));
 
   er_net_fake_free(bf);
   er_scheduler_free(sys);

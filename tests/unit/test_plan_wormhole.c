@@ -195,6 +195,20 @@ TEST(wormhole, handle_is_whnf_normal_and_fifth_type) {
   test_rt_free(&rt);
 }
 
+static void assert_op83_rejects_handle(pl_thread* t, const char* op_name) {
+  pl_val name = pl_nat_from_bytes(t, (const uint8_t*)op_name, strlen(op_name));
+  pl_val req = test_app1(t, name, t->vstack[2]);
+  pl_catch c;
+  pl_catch_init(t, &c);
+  if (pl_setjmp(c.jb) == 0) {
+    (void)pl_apply(t, t->vstack[3], req);
+    FAIL_TEST("%s should reject opaque handle", op_name);
+  }
+  pl_catch_unwind(t, &c);
+  ASSERT_NOT_NULL(t->exn_msg);
+  ASSERT_NOT_NULL(strstr(t->exn_msg, "handle"));
+}
+
 static void assert_persistence_rejects_handle(pl_store* store) {
   pl_heap* heap = pl_heap_new(1 << 16, store);
   pl_thread* t = pl_thread_new(heap);
@@ -241,19 +255,8 @@ static void assert_persistence_rejects_handle(pl_store* store) {
 
   pl_vpush(t, pl_pin(t, 83)); /* slot 3: op83 pin */
   const char* op83_names[] = {"PinHash", "PinBytes", "PinParts"};
-  for (size_t i = 0; i < sizeof(op83_names) / sizeof(op83_names[0]); i++) {
-    pl_val name = pl_nat_from_bytes(t, (const uint8_t*)op83_names[i],
-                                    strlen(op83_names[i]));
-    pl_val req = test_app1(t, name, t->vstack[2]);
-    pl_catch_init(t, &c);
-    if (pl_setjmp(c.jb) == 0) {
-      (void)pl_apply(t, t->vstack[3], req);
-      FAIL_TEST("%s should reject opaque handle", op83_names[i]);
-    }
-    pl_catch_unwind(t, &c);
-    ASSERT_NOT_NULL(t->exn_msg);
-    ASSERT_NOT_NULL(strstr(t->exn_msg, "handle"));
-  }
+  for (size_t i = 0; i < sizeof(op83_names) / sizeof(op83_names[0]); i++)
+    assert_op83_rejects_handle(t, op83_names[i]);
   pl_thread_free(t);
   pl_heap_free(heap);
 }
