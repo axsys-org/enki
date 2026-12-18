@@ -1127,8 +1127,9 @@ static int child_main(int argc, char** argv) {
     return 90;
   const char* mode = argv[2];
   char err[256];
-  bool writer =
-      strcmp(mode, "crash") == 0 || strcmp(mode, "writer-blocked") == 0;
+  bool writer = strcmp(mode, "crash") == 0 ||
+                strcmp(mode, "writer-blocked") == 0 ||
+                strcmp(mode, "writer-write") == 0;
   pl_store* s = writer ? pl_store_new_native(argv[3], err, sizeof(err))
                        : pl_store_new_native_ro(argv[3], err, sizeof(err));
   if (strcmp(mode, "writer-blocked") == 0)
@@ -1185,11 +1186,45 @@ static int child_main(int argc, char** argv) {
     signal(SIGBUS, readonly_fault);
     ((volatile pl_cell*)pl_ptr(pin))[5] = 99;
     result = 85;
+  } else if (strcmp(mode, "writer-write") == 0) {
+    /* Verify that completed hardware pages on the writer are PROT_READ. */
+    uint8_t first_hash[32];
+    pl_vpush(t, pl_pin(t, 42));
+    if (!pl_store_save_pin(s, t->vstack[0], first_hash, err, sizeof(err)))
+      return 86;
+    pl_val first = pl_store_load(t, first_hash);
+    /* Advance past at least one 64 KiB granule so first's page is sealed. */
+    uint8_t* big = malloc(PL_NATIVE_GRANULE);
+    if (big == NULL)
+      return 87;
+    memset(big, 0x5a, PL_NATIVE_GRANULE);
+    pl_vpush(t, pl_nat_from_bytes(t, big, PL_NATIVE_GRANULE));
+    free(big);
+    pl_vpush(t, pl_pin(t, t->vstack[1]));
+    if (!pl_store_save_pin(s, t->vstack[2], hash, err, sizeof(err)))
+      return 88;
+    signal(SIGSEGV, readonly_fault);
+    signal(SIGBUS, readonly_fault);
+    ((volatile pl_cell*)pl_ptr(first))[5] = 99;
+    result = 89;
   } else if (strcmp(mode, "crash") == 0) {
     pl_native_set_fault(s, fault_crash, argv[4]);
-    pl_vpush(t, pl_pin(t, 43));
-    if (!pl_store_save_root(s, t->vstack[0], hash, err, sizeof(err)))
-      fprintf(stderr, "%s\n", err);
+    if (strcmp(argv[4], "grow") == 0) {
+      /* Cross the current tail granule so file extension is guaranteed. */
+      uint8_t* big = malloc(PL_NATIVE_GRANULE);
+      if (big == NULL)
+        return 97;
+      memset(big, 0x3c, PL_NATIVE_GRANULE);
+      pl_vpush(t, pl_nat_from_bytes(t, big, PL_NATIVE_GRANULE));
+      free(big);
+      pl_vpush(t, pl_pin(t, t->vstack[0]));
+      if (!pl_store_save_root(s, t->vstack[1], hash, err, sizeof(err)))
+        fprintf(stderr, "%s\n", err);
+    } else {
+      pl_vpush(t, pl_pin(t, 43));
+      if (!pl_store_save_root(s, t->vstack[0], hash, err, sizeof(err)))
+        fprintf(stderr, "%s\n", err);
+    }
     result = 98; /* every configured crash point must be reached */
   }
   pl_thread_free(t);
@@ -1459,4 +1494,141 @@ TEST(native, head_nat_verifier_rejects_inline_boxed_head_and_fault_retry) {
 
   reopen_rt();
   ASSERT_FALSE(pl_store_verify(rt.store, err, sizeof(err)));
+}
+
+TEST(native, staging_and_checkpoints_pack_within_granules) {
+  uint8_t hashes[64][32];
+  for (uint64_t i = 0; i < 64; i++)
+    (void)save_nat(1000 + i, hashes[i], false);
+
+  char path[256], err[256];
+  snprintf(path, sizeof(path), "%s/arena.dat", native_dir);
+  struct stat st;
+  ASSERT_EQ(stat(path, &st), 0);
+  /* 64 small Ice pins (~104 B each) must fit in one data granule, not 64. */
+  ASSERT_LTE((uint64_t)st.st_size, 3 * PL_NATIVE_GRANULE);
+
+  uint8_t roots[50][32];
+  for (uint64_t i = 0; i < 50; i++)
+    (void)save_nat(2000 + i, roots[i], true);
+
+  ASSERT_EQ(stat(path, &st), 0);
+  /* 50 small Save checkpoints + 64 staged pins fit in a handful of granules. */
+  ASSERT_LTE((uint64_t)st.st_size, 6 * PL_NATIVE_GRANULE);
+
+  pl_store_usage u;
+  ASSERT(pl_store_get_usage(rt.store, &u, err, sizeof(err)), "%s", err);
+  ASSERT_NEQ(u.committed_bytes % PL_NATIVE_GRANULE, 0);
+  ASSERT_LT(u.overhead_bytes, 3 * PL_NATIVE_GRANULE);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+
+  close_rt();
+  reopen_rt();
+  for (uint64_t i = 0; i < 64; i++)
+    ASSERT_EQ(pl_pin_body(pl_ptr(pl_store_load(rt.t, hashes[i]))), 1000 + i);
+  for (uint64_t i = 0; i < 50; i++)
+    ASSERT_EQ(pl_pin_body(pl_ptr(pl_store_load(rt.t, roots[i]))), 2000 + i);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+}
+
+TEST(native, reopen_appends_into_partial_tail_and_accepts_v2_layout) {
+  uint8_t h1[32], h2[32], h3[32];
+  char err[256], path[256];
+  snprintf(path, sizeof(path), "%s/arena.dat", native_dir);
+
+  pl_val p1 = save_nat(42, h1, true);
+  pl_store_usage u1;
+  ASSERT(pl_store_get_usage(rt.store, &u1, err, sizeof(err)), "%s", err);
+  ASSERT_GT(u1.committed_bytes, 2 * PL_NATIVE_GRANULE);
+  ASSERT_LT(u1.committed_bytes, 3 * PL_NATIVE_GRANULE);
+  close_rt();
+
+  /* Even a file truncated to exact committed_bytes must open cleanly in RO and
+   * RW modes (writer extends back to the granule boundary). */
+  int fd = open(path, O_RDWR);
+  ASSERT_GTE(fd, 0);
+  ASSERT_EQ(ftruncate(fd, (off_t)u1.committed_bytes), 0);
+  close(fd);
+
+  char addr[64];
+  snprintf(addr, sizeof(addr), "%llu", (unsigned long long)p1);
+  ASSERT_EQ(child("read", "42", addr), 0);
+
+  reopen_rt();
+  pl_val p2 = save_nat(43, h2, true);
+  /* Both pins live in the same first data granule after reopen. */
+  ASSERT_LT(pl_addr(p2) - PL_NATIVE_BASE, 3 * PL_NATIVE_GRANULE);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+
+  close_rt();
+  reopen_rt();
+  ASSERT_EQ(pl_store_load(rt.t, h1), p1);
+  ASSERT_EQ(pl_store_load(rt.t, h2), p2);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+
+  /* Rewrite a non-empty checkpoint as layout v2 (granule-aligned end and
+   * pack_bytes) and verify v2 rejection of unaligned ends, v2 RO/RW verify,
+   * and seamless v2 -> v3 upgrade on next Save. */
+  close_rt();
+  ASSERT_EQ(unlink(path), 0);
+  reopen_rt();
+  uint8_t hv2[32];
+  pl_val pv2 = save_nat(77, hv2, true);
+  close_rt();
+
+  fd = open(path, O_RDWR);
+  ASSERT_GTE(fd, 0);
+  /* Slot 1 holds generation 2 (unaligned end). Marking it v2 without
+   * granule-aligning end must fail validation and fall back to slot 0. */
+  rewrite_super(fd, 1, 48, 2); /* layout = N_LAYOUT_V2 */
+  close(fd);
+  ASSERT_EQ(child("empty", NULL, NULL), 0);
+
+  /* Now granule-align slot 1's end and its journal pack_bytes to form a valid
+   * non-empty v2 image, and also reject a non-8-byte-aligned v3 end. */
+  fd = open(path, O_RDWR);
+  ASSERT_GTE(fd, 0);
+  uint64_t j_off = 0;
+  ASSERT_EQ(pread(fd, &j_off, 8, (off_t)(PL_NATIVE_GRANULE + 120)), 8);
+  uint8_t jrec[120];
+  ASSERT_EQ(pread(fd, jrec, sizeof(jrec), (off_t)j_off), sizeof(jrec));
+  uint64_t v2_end = 3 * PL_NATIVE_GRANULE;
+  memcpy(jrec + 104, &v2_end, 8); /* entry.pack_bytes */
+  ax_sha256(jrec + 32, sizeof(jrec) - 32, jrec);
+  ASSERT_EQ(pwrite(fd, jrec, sizeof(jrec), (off_t)j_off), sizeof(jrec));
+  rewrite_super(fd, 1, 96, v2_end); /* sb->end = 3 * PL_NATIVE_GRANULE */
+  rewrite_super(fd, 0, 48, 2);      /* slot 0 also v2 */
+  close(fd);
+
+  snprintf(addr, sizeof(addr), "%llu", (unsigned long long)pv2);
+  ASSERT_EQ(child("read", "77", addr), 0);
+  reopen_rt();
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+  (void)save_nat(99, h3, true); /* upgrades v2 -> v3 in slot 0 */
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+  close_rt();
+  reopen_rt();
+  ASSERT_EQ(pl_pin_body(pl_ptr(pl_store_load(rt.t, hv2))), 77);
+  ASSERT_EQ(pl_pin_body(pl_ptr(pl_store_load(rt.t, h3))), 99);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+
+  /* A v3 superblock with a non-8-byte-aligned end must be rejected. */
+  close_rt();
+  fd = open(path, O_RDWR);
+  ASSERT_GTE(fd, 0);
+  uint64_t bad_end = 3 * PL_NATIVE_GRANULE + 4;
+  rewrite_super(fd, 0, 96, bad_end);
+  close(fd);
+  reopen_rt();
+  /* Falls back to valid v2 slot 1 (root 77). */
+  ASSERT(pl_store_get_root(rt.store, h3));
+  ASSERT_MEM_EQ(h3, hv2, 32);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+}
+
+TEST(native, writer_seals_completed_pages_in_process) {
+  close_rt();
+  int result = child("writer-write", NULL, NULL);
+  ASSERT(result == 128 + SIGBUS || result == 128 + SIGSEGV);
+  reopen_rt();
 }
