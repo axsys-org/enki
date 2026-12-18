@@ -1,7 +1,7 @@
 /* Native image format v1. All offsets and addresses are 64-bit native endian.
- * Never mutate a sealed granule. The two superblocks are the only overwrites.
- * save_mu serializes in-process access; flock separates writer lifetime from
- * checkpoint acquisition by independent inspectors. */
+ * Never mutate a sealed page or committed byte. The two superblocks are the
+ * only overwrites. save_mu serializes in-process access; flock separates writer
+ * lifetime from checkpoint acquisition by independent inspectors. */
 #include "store_internal.h"
 
 #ifdef ENKI_WASM
@@ -144,7 +144,8 @@ bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
 #else
 #define N_ARCH 0u
 #endif
-#define N_LAYOUT     2u
+#define N_LAYOUT_V2  2u
+#define N_LAYOUT     3u
 #define N_SLOT_COUNT (PL_NATIVE_BYTES / (PL_PIN_CELLS(0) * 8) + 1)
 #define N_SLOT_BYTES (N_SLOT_COUNT * 8)
 
@@ -189,7 +190,7 @@ typedef struct native_store {
   pl_store* store;
   int fd, writer_fd, commit_fd;
   bool readonly, poisoned, reserved;
-  uint64_t mapped, sealed, next;
+  uint64_t page, mapped, sealed, next;
   native_super committed, work;
   native_work_node* nodes;
   /* All native operations hold save_mu (or are in construction/destruction).
@@ -216,6 +217,12 @@ static bool nerror(char* err, size_t cap, const char* fmt, ...) {
 }
 static uint64_t nround(uint64_t n) {
   return (n + PL_NATIVE_GRANULE - 1) & ~(PL_NATIVE_GRANULE - 1);
+}
+static uint64_t npage_floor(const native_store* n, uint64_t off) {
+  return off & ~(n->page - 1);
+}
+static uint64_t npage_round(const native_store* n, uint64_t off) {
+  return (off + n->page - 1) & ~(n->page - 1);
 }
 static void* nptr(uint64_t off) {
   return (void*)(uintptr_t)(PL_NATIVE_BASE + off);
@@ -581,14 +588,14 @@ bool pl_native_seal(pl_store* s, char* err, size_t cap) {
   native_store* n = s->be.ctx;
   if (!nwritable(n, err, cap))
     return false;
-  uint64_t end = nround(n->next);
-  /* Even a failed protection call may have protected part of the range.
-   * Retry from a fresh granule, never write back into that range. */
-  n->next = end;
+  /* Seal completed hardware pages without advancing n->next, so subsequent
+   * records pack into the active tail page rather than burning a granule. */
+  uint64_t end = npage_floor(n, n->next);
   if (end > n->sealed &&
       mprotect(nptr(n->sealed), (size_t)(end - n->sealed), PROT_READ) != 0)
     return nerror(err, cap, "cannot seal native pages");
-  n->sealed = n->next = end;
+  if (end > n->sealed)
+    n->sealed = end;
   return true;
 }
 
@@ -829,13 +836,15 @@ static pl_cell* npin(uint64_t off, uint64_t end, uint64_t ids) {
   return p;
 }
 static bool nsb_valid(native_store* n, native_super* sb, uint64_t file_size) {
+  bool v2 = sb->layout == N_LAYOUT_V2;
+  bool v3 = sb->layout == N_LAYOUT;
   if (!nchecksum(n, sb, sizeof(*sb)) || sb->magic != N_MAGIC ||
-      sb->version != 1 || sb->layout != N_LAYOUT || sb->arch != N_ARCH ||
+      sb->version != 1 || (!v2 && !v3) || sb->arch != N_ARCH ||
       sb->endian != N_ENDIAN || sb->base != PL_NATIVE_BASE ||
       sb->capacity != PL_NATIVE_BYTES || sb->end < N_START ||
       sb->end > file_size || sb->end > PL_NATIVE_BYTES ||
-      sb->end % PL_NATIVE_GRANULE != 0 || sb->next_id == 0 ||
-      sb->next_id > N_SLOT_COUNT)
+      (v2 ? sb->end % PL_NATIVE_GRANULE != 0 : (sb->end & 7) != 0) ||
+      sb->next_id == 0 || sb->next_id > N_SLOT_COUNT)
     return false;
   if (!nmap(n, sb->end, false, NULL, 0))
     return false;
@@ -953,18 +962,21 @@ bool pl_native_checkpoint(pl_store* s, const uint8_t hash[32], char* err,
     if (clock_gettime(CLOCK_REALTIME, &now) == 0)
       j->entry.unix_ns =
           (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
-    j->entry.pack_bytes = nround(n->next);
+    j->entry.pack_bytes = n->next;
     j->root = root;
     ndigest(n, j, sizeof(*j));
     candidate.journal = off;
   }
   if (!pl_native_seal(s, err, cap))
     return false;
+  candidate.layout = N_LAYOUT;
   candidate.end = n->next;
   ndigest(n, &candidate, sizeof(candidate));
+  uint64_t sync_from = npage_floor(n, n->committed.end);
+  uint64_t sync_end = npage_round(n, candidate.end);
   if (!npoint(n, "before_data_sync", err, cap) ||
-      msync(nptr(n->committed.end), (size_t)(candidate.end - n->committed.end),
-            MS_SYNC) != 0 ||
+      (sync_end > sync_from &&
+       msync(nptr(sync_from), (size_t)(sync_end - sync_from), MS_SYNC) != 0) ||
       !nsync(n->fd))
     return nerror(err, cap, "cannot synchronize native data");
   if (!npoint(n, "after_data_sync", err, cap))
@@ -1084,6 +1096,7 @@ static pl_store* nopen(const char* path, bool readonly, char* err, size_t cap) {
            "16 KiB pages");
     return NULL;
   }
+  n->page = (uint64_t)page;
   n->digest = EVP_MD_CTX_new();
   if (n->digest == NULL ||
       EVP_DigestInit_ex(n->digest, EVP_sha256(), NULL) != 1) {
@@ -1188,22 +1201,38 @@ static pl_store* nopen(const char* path, bool readonly, char* err, size_t cap) {
   }
   n->work = n->committed;
   n->next = n->sealed = n->committed.end;
+  uint64_t mapped_end = nround(n->next);
   /* A failed newer checkpoint may have extended our read mapping. Keep the
    * reservation but remove those mappings before reusing abandoned staging. */
-  if (n->mapped > n->next) {
-    void* p = mmap(nptr(n->next), (size_t)(n->mapped - n->next), PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (n->mapped > mapped_end) {
+    void* p = mmap(nptr(mapped_end), (size_t)(n->mapped - mapped_end),
+                   PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (p == MAP_FAILED) {
       nerror(err, cap, "cannot discard abandoned mappings");
       goto fail_dir;
     }
-    n->mapped = n->next;
+    n->mapped = mapped_end;
   }
-  if (!nmap(n, n->next, false, err, cap))
+  if (!nmap(n, mapped_end, false, err, cap))
     goto fail_dir;
-  if (!readonly && ftruncate(n->fd, (off_t)n->next) != 0) {
-    nerror(err, cap, "cannot discard abandoned native staging");
-    goto fail_dir;
+  if (!readonly) {
+    if (ftruncate(n->fd, (off_t)mapped_end) != 0) {
+      nerror(err, cap, "cannot discard abandoned native staging");
+      goto fail_dir;
+    }
+    uint64_t sealed_end = npage_floor(n, n->next);
+    n->sealed = sealed_end;
+    if (mapped_end > sealed_end) {
+      void* p = mmap(nptr(sealed_end), (size_t)(mapped_end - sealed_end),
+                     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, n->fd,
+                     (off_t)sealed_end);
+      if (p == MAP_FAILED) {
+        nerror(err, cap, "cannot map writable native tail: %s",
+               strerror(errno));
+        goto fail_dir;
+      }
+      memset(nptr(n->next), 0, (size_t)(mapped_end - n->next));
+    }
   }
   /* Also do this on reopen: a previous creation attempt may have written a
    * valid empty superblock but failed its directory durability barrier. */
@@ -1599,7 +1628,7 @@ static bool nscrub_records(native_store* n, char* err, size_t cap) {
   uint64_t at = N_START;
   while (at < n->committed.end) {
     uint64_t boundary = nround(at + 1);
-    if (*(uint64_t*)nptr(at) == 0) {
+    if (boundary <= n->committed.end && *(uint64_t*)nptr(at) == 0) {
       /* SHA-256 may start with zero, so only an entirely zero tail is padding.
        */
       bool padding = true;
@@ -1675,7 +1704,10 @@ bool pl_store_verify(pl_store* s, char* err, size_t cap) {
          (j->previous == 0 || j->previous < off) &&
          nlookup(n, n->committed.objects, j->entry.hash, n->committed.end,
                  &object, err, cap) &&
-         object != 0 && j->entry.pack_bytes % PL_NATIVE_GRANULE == 0 &&
+         object != 0 &&
+         (n->committed.layout == N_LAYOUT_V2
+              ? j->entry.pack_bytes % PL_NATIVE_GRANULE == 0
+              : (j->entry.pack_bytes & 7) == 0) &&
          npin(object, j->entry.pack_bytes, n->committed.next_id) != NULL &&
          j->root == pl_make(PL_TAG_PIN, nptr(object + sizeof(native_record)));
     later_end = j->entry.pack_bytes;
