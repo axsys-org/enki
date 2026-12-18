@@ -172,7 +172,7 @@ pl_val pl_nf_field(pl_val v, uint32_t i) {
   }
 }
 
-size_t pl_wormhole_cells(size_t n) {
+size_t pl_handle_cells(size_t n) {
   size_t max_cells = SIZE_MAX / sizeof(pl_cell);
   if ((uint64_t)max_cells > UINT32_MAX)
     max_cells = UINT32_MAX;
@@ -181,27 +181,27 @@ size_t pl_wormhole_cells(size_t n) {
   return 3 + n / sizeof(pl_cell) + (n % sizeof(pl_cell) != 0);
 }
 
-pl_val pl_mk_wormhole(pl_thread* t, const void* type, const void* bytes,
-                      size_t n) {
-  size_t cells = pl_wormhole_cells(n);
-  pl_check(cells != 0 && (n == 0 || bytes != NULL), "invalid wormhole buffer");
+pl_val pl_mk_handle(pl_thread* t, const void* type, const void* bytes,
+                    size_t n) {
+  size_t cells = pl_handle_cells(n);
+  pl_check(cells != 0 && (n == 0 || bytes != NULL), "invalid handle buffer");
   pl_store* store = pl_heap_store(t->heap);
-  pl_check(store != NULL, "wormholes require a gc2 store");
+  pl_check(store != NULL, "handles require a gc2 store");
   pl_cell* p = pl_store_alloc(store, cells);
-  pl_cache_stat_alloc(t, PL_K_WORMHOLE, cells);
-  p[0] = pl_hdr_make(PL_K_WORMHOLE, 0, 0, (uint32_t)cells);
+  pl_cache_stat_alloc(t, PL_K_HANDLE, cells);
+  p[0] = pl_hdr_make(PL_K_HANDLE, PL_F_NORMAL, 0, (uint32_t)cells);
   p[1] = n;
   p[2] = (pl_cell)(uintptr_t)type;
   if (n != 0) {
     p[cells - 1] = 0;
     memcpy(p + 3, bytes, n);
   }
-  return pl_make(PL_TAG_DEFER, p);
+  return pl_make(PL_TAG_HANDLE, p);
 }
 
 pl_val pl_mk_resource(pl_thread* t, const void* type, const void* bytes,
                       size_t n, void (*drop)(void*), void* context) {
-  pl_val v = pl_mk_wormhole(t, type, bytes, n);
+  pl_val v = pl_mk_handle(t, type, bytes, n);
   pl_gc2_set_finalizer(pl_heap_store(t->heap), v, drop, context);
   return v;
 }

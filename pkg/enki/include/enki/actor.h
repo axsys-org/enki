@@ -26,12 +26,13 @@
  * Messaging: payloads cross actors only as store-resident
  * values — the sender snapshots at send, the mailbox holds store addresses,
  * the receiver's heap points into the shared immutable store.  PLAN
- * code addresses actors through wormholes containing host capabilities.
- * Spawn and Self return wormholes; Recv mints independent wrappers for
- * transferred caps. Literal 0 remains a legacy alias for the self capability.
- * Handles have no WHNF/NF and must be consumed by host-aware operations;
- * payloads and spawn functions must not retain handles after normalization.
- */
+ * code addresses actors and host resources through opaque handles
+ * (PL_TAG_HANDLE).  Spawn and Self return actor handles; Recv mints
+ * independent wrappers for transferred caps.  SendCaps transfers ownership
+ * of actor-owned resource handles from the sender's scope to the receiver's
+ * scope (revoking the sender's wrapper) and clones shared authority handles.
+ * Literal 0 remains a legacy alias for the self capability.  Handles are
+ * normal values but fail closed on serialization, hashing, and persistence. */
 
 #include "plan/eval.h"
 #include "plan/heap.h"
@@ -164,6 +165,129 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload);
 
 /* Live HTTP transfers (op 83 Fetch) registered on this scheduler. */
 size_t er_http_inflight_count(const er_scheduler* sys);
+
+/* ── Actor-owned resource scopes & shared capabilities ─────────────────── */
+
+typedef struct er_resource er_resource;
+typedef void (*er_resource_close_fn)(void* state);
+typedef void (*er_resource_drop_fn)(void* state);
+
+/* Mint an actor-owned resource handle (PL_TAG_HANDLE) attached to `owner`'s
+ * scope.  Closed deterministically on CloseHandle, actor halt/crash, or
+ * scheduler teardown unless transferred to another actor via SendCaps.
+ * `close_fn` runs at most once; `drop_fn` frees `state` after all handle
+ * wrappers and scope references are released (may run from GC2 finalization
+ * on any thread and must not touch PLAN or the scheduler). */
+pl_val er_resource_new_owned(er_actor* owner, const void* kind, void* state,
+                             er_resource_close_fn close_fn,
+                             er_resource_drop_fn drop_fn);
+
+/* Mint a scheduler-scoped shared capability handle (e.g. network authority).
+ * Not closed when a single actor exits; SendCaps clones a fresh independent
+ * wrapper for the receiver without revoking the sender.  Closed on explicit
+ * er_resource_revoke or er_scheduler_free. */
+pl_val er_resource_new_shared(er_scheduler* sys, pl_thread* t, const void* kind,
+                              void* state, er_resource_close_fn close_fn,
+                              er_resource_drop_fn drop_fn);
+
+typedef enum {
+  ER_RES_OK = 0,
+  ER_RES_ERR_NOT_HANDLE, /* not a resource handle or wrong kind */
+  ER_RES_ERR_STALE,      /* handle from another scheduler lifetime */
+  ER_RES_ERR_REVOKED,    /* transferred/closed wrapper or admin-revoked */
+  ER_RES_ERR_CLOSED,     /* underlying resource closed */
+} er_resource_status;
+
+/* Unwrap a live, unrevoked, unclosed resource handle of `kind` belonging to
+ * `a`'s scheduler scope; returns NULL if wrong kind, wrong scope, revoked,
+ * or closed. */
+void* er_resource_get(const er_actor* a, pl_val handle, const void* kind);
+
+/* Typed lookup distinguishing stale cross-scheduler handles, revoked handles,
+ * closed resources, and wrong-kind / non-handle values. */
+er_resource_status er_resource_lookup(const er_actor* a, pl_val handle,
+                                      const void* kind, void** out_state);
+
+/* True when `handle` is a resource handle of `kind` in `a`'s scheduler scope
+ * whose underlying resource is closed or whose wrapper was revoked. */
+bool er_resource_is_closed(const er_actor* a, pl_val handle, const void* kind);
+
+/* Close an owned resource (or revoke a shared wrapper) on behalf of `a`.
+ * Returns true if `handle` matched a resource in `a`'s scheduler scope. */
+bool er_resource_close_handle(er_actor* a, pl_val handle);
+
+/* Administrative revocation: immediately closes the underlying resource across
+ * all holders, detaches it from its owning/shared scope, and wakes any async
+ * waits bound to it.  Returns true if `handle` matched a resource in `sys`. */
+bool er_resource_revoke(er_scheduler* sys, pl_val handle);
+
+/* ── Generalized non-binding async waits & completion queue ────────────── */
+
+typedef struct er_async_wait er_async_wait;
+typedef pl_val (*er_async_build_fn)(pl_thread* t, void* ctx, bool* is_exn);
+typedef void (*er_async_drop_fn)(void* ctx);
+typedef void (*er_async_cancel_fn)(void* ctx);
+
+typedef struct er_async_park_opts {
+  er_async_cancel_fn cancel;
+  void* cancel_ctx;
+  er_async_build_fn on_cancel;
+  er_async_drop_fn drop_cancel;
+  void* cancel_result_ctx;
+  bool has_deadline;
+  uint64_t deadline_ns;
+  er_async_build_fn on_timeout;
+  er_async_drop_fn drop_timeout;
+  void* timeout_ctx;
+} er_async_park_opts;
+
+/* Park a PL_RUN_BLOCKED actor on an external async operation or timer.
+ * Returns a wait token (scheduler holds 1 ref; call er_async_wait_retain
+ * before handing it to an external thread).  Must be called from a scheduler
+ * service handler. */
+er_async_wait* er_async_park(er_scheduler* sys, er_actor* a,
+                             er_async_cancel_fn cancel, void* cancel_ctx);
+
+/* Atomically park `a` with deadline and live-cancellation callbacks configured
+ * in one scheduler lock acquisition.  Returns a wait token with an extra caller
+ * reference already retained (caller MUST call er_async_wait_release when done
+ * with its reference). */
+er_async_wait* er_async_park_opts_start(er_scheduler* sys, er_actor* a,
+                                        const er_async_park_opts* opts);
+
+/* Cancel a live actor's currently parked async wait, racing atomically against
+ * er_async_complete.  If cancellation wins, invokes the wait's cancel callback
+ * outside the scheduler mutex and resumes the actor with `on_cancel` (or 0 if
+ * unset).  Returns true iff cancellation won before commitment. */
+bool er_async_cancel_actor(er_scheduler* sys, er_actor* target);
+
+/* Attach a monotonic-nanosecond deadline to an active async wait.  If the
+ * deadline fires before er_async_complete, the wait completes with on_timeout
+ * and invokes the wait's cancel callback outside the scheduler lock. */
+void er_async_set_deadline(er_async_wait* wait, uint64_t deadline_ns,
+                           er_async_build_fn on_timeout,
+                           er_async_drop_fn drop_timeout, void* timeout_ctx);
+
+/* Bind an active async wait to a resource/authority handle so administrative
+ * revocation (er_resource_revoke) wakes the wait immediately with on_revoke.
+ * Returns false if the handle is invalid, closed, or revoked. */
+bool er_async_bind_resource(er_async_wait* wait, const er_actor* a,
+                            pl_val resource_handle, er_async_build_fn on_revoke,
+                            er_async_drop_fn drop_revoke, void* revoke_ctx);
+
+void er_async_wait_retain(er_async_wait* wait);
+void er_async_wait_release(er_async_wait* wait);
+
+/* Thread-safe completion entry point (callable from any OS thread without a
+ * store mutator scope or PLAN heap access).  Returns true if this call won
+ * the race and took ownership of result_ctx; returns false if the wait already
+ * completed, timed out, or was canceled (caller remains responsible for
+ * result_ctx). */
+bool er_async_complete(er_async_wait* wait, er_async_build_fn build,
+                       er_async_drop_fn drop_result, void* result_ctx);
+
+/* Active/pending async waits registered on this scheduler. */
+size_t er_async_inflight_count(const er_scheduler* sys);
 
 er_actor_status er_actor_state(const er_actor* a);
 uint64_t er_actor_id(const er_actor* a);

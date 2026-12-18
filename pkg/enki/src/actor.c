@@ -14,6 +14,7 @@
 
 #include "actor_internal.h"
 #include "axsys/assume.h"
+#include "axsys/clock.h"
 #include "axsys/ds.h"
 #include "axsys/sha256.h"
 #include "plan/build.h"
@@ -35,6 +36,42 @@ static void er_actor_rplan_effect(pl_thread* t);
 /* The currently executing pool worker, if this OS thread is one.  The
  * adopted root runs on the caller thread and deliberately has no worker. */
 static _Thread_local er_mt_worker* er_current_worker;
+/* Scheduler whose mutex this OS thread currently owns, or NULL. */
+static _Thread_local er_scheduler* er_held_sys;
+
+static void er_mu_lock(er_scheduler* sys) {
+  ax_assume(er_held_sys != sys, "recursive scheduler mutex lock");
+  pthread_mutex_lock(&sys->mu);
+  er_held_sys = sys;
+}
+
+static void er_mu_unlock(er_scheduler* sys) {
+  ax_assume(er_held_sys == sys, "unlocking unowned scheduler mutex");
+  er_held_sys = NULL;
+  pthread_mutex_unlock(&sys->mu);
+}
+
+static bool er_mu_enter(er_scheduler* sys) {
+  if (er_held_sys == sys)
+    return false;
+  er_mu_lock(sys);
+  return true;
+}
+
+static void er_mu_leave(er_scheduler* sys, bool acquired) {
+  if (acquired)
+    er_mu_unlock(sys);
+}
+#else
+static bool er_mu_enter(er_scheduler* sys) {
+  AX_UNUSED(sys);
+  return false;
+}
+
+static void er_mu_leave(er_scheduler* sys, bool acquired) {
+  AX_UNUSED(sys);
+  AX_UNUSED(acquired);
+}
 #endif
 
 /*
@@ -84,6 +121,10 @@ bool er_http_outstanding(const er_scheduler* sys) {
   return false;
 }
 
+void er_http_wakeup(er_scheduler* sys) {
+  AX_UNUSED(sys);
+}
+
 bool er_http_mt_pump(er_scheduler* sys) {
   AX_UNUSED(sys);
   return false;
@@ -96,12 +137,15 @@ void er_http_teardown(er_scheduler* sys) {
 
 /* ── Construction ──────────────────────────────────────────────────────── */
 
+static void er_service_unlock(er_scheduler* sys, bool locked);
+static void er_service_relock(er_scheduler* sys, bool locked);
+
 /* Mailboxes outlive actor slices and are strong GC2 roots. The collector
  * calls this only after all store mutator scopes have drained. */
 static void er_gc2_roots(pl_root_visit visit, void* ctx, void* source) {
   er_scheduler* sys = source;
 #ifndef ENKI_WASM
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
 #endif
   for (er_actor* a = sys->all_head; a; a = a->all_next) {
     for (er_msg* m = a->mbox_head; m; m = m->next)
@@ -110,7 +154,7 @@ static void er_gc2_roots(pl_root_visit visit, void* ctx, void* source) {
       visit(&a->result, ctx);
   }
 #ifndef ENKI_WASM
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
 #endif
 }
 
@@ -200,6 +244,10 @@ er_actor* er_scheduler_adopt(er_scheduler* sys, pl_thread* t) {
   return er_register(sys, t->heap, t, true);
 }
 
+static void er_msg_free_list(er_msg* head);
+static void er_resource_teardown_scheduler(er_scheduler* sys);
+static void er_async_teardown(er_scheduler* sys);
+
 void er_scheduler_free(er_scheduler* sys) {
   if (sys == NULL)
     return;
@@ -207,14 +255,13 @@ void er_scheduler_free(er_scheduler* sys) {
             "er_scheduler_free: free the MT executor before the scheduler");
   pl_store_mutator_enter(sys->store);
   pl_store_gc_del_roots(sys->store, er_gc2_roots, sys);
+  er_async_teardown(sys);
   er_http_teardown(sys); /* before the actors: transfers reference them */
+  er_resource_teardown_scheduler(sys);
   for (er_actor* a = sys->all_head; a != NULL;) {
     er_actor* next = a->all_next;
-    for (er_msg* m = a->mbox_head; m != NULL;) {
-      er_msg* mn = m->next;
-      free(m);
-      m = mn;
-    }
+    er_msg_free_list(a->mbox_head);
+    a->mbox_head = a->mbox_tail = NULL;
     if (!a->reaped) { /* a reaped actor already gave these back */
       pl_gc_del_root_source(a->heap, er_actor_roots, a);
       a->t->host = NULL; /* the backpointer dies with the actor */
@@ -228,6 +275,7 @@ void er_scheduler_free(er_scheduler* sys) {
     free(a);
     a = next;
   }
+  er_net_teardown(sys);
 #ifndef ENKI_WASM
   pthread_cond_destroy(&sys->cv);
   pthread_mutex_destroy(&sys->mu);
@@ -356,22 +404,22 @@ static er_actor* er_dequeue_spawned(er_scheduler* sys) {
 static const char er_handle_type;
 typedef struct er_capability {
   uint64_t scope;
-  er_actor* target; /* NULL after CloseHandle */
+  er_actor* target; /* NULL after CloseHandle; accessed atomically */
 } er_capability;
 
 pl_val er_actor_handle(er_actor* owner, er_actor* target) {
   ax_assume(owner->sys == target->sys, "capability crosses scheduler scopes");
   er_capability cap = {.scope = owner->sys->scope, .target = target};
   pl_thread* t = owner->t;
-  return pl_mk_wormhole(t, &er_handle_type, &cap, sizeof(cap));
+  return pl_mk_handle(t, &er_handle_type, &cap, sizeof(cap));
 }
 
 static er_capability* er_handle_cap(er_actor* a, pl_val h) {
   if (h == 0) /* compatibility for the old self literal, no lookup table */
     h = a->self_handle;
   h = pl_resolve(h);
-  er_capability* cap = pl_wormhole_data(h, &er_handle_type);
-  if (cap == NULL || pl_wormhole_size(h) != sizeof(*cap) ||
+  er_capability* cap = pl_handle_data(h, &er_handle_type);
+  if (cap == NULL || pl_handle_size(h) != sizeof(*cap) ||
       cap->scope != a->sys->scope)
     return NULL;
   return cap;
@@ -379,7 +427,867 @@ static er_capability* er_handle_cap(er_actor* a, pl_val h) {
 
 static er_actor* er_handle_get(er_actor* a, pl_val h) {
   er_capability* cap = er_handle_cap(a, h);
-  return cap == NULL ? NULL : cap->target;
+  return cap == NULL ? NULL : __atomic_load_n(&cap->target, __ATOMIC_ACQUIRE);
+}
+
+/* ── Actor-owned resource scopes & shared capabilities ─────────────────── */
+
+static const char er_resource_type;
+
+typedef struct er_resource_box {
+  uint64_t scope;
+  er_resource* res;
+  bool revoked;
+} er_resource_box;
+
+static void er_resource_close_once(er_resource* res) {
+  if (!__atomic_exchange_n(&res->closed, true, __ATOMIC_ACQ_REL)) {
+    if (res->close_fn != NULL)
+      res->close_fn(res->state);
+  }
+}
+
+void er_resource_retain(er_resource* res) {
+  __atomic_add_fetch(&res->refs, 1u, __ATOMIC_RELAXED);
+}
+
+void er_resource_release(er_resource* res) {
+  if (res == NULL)
+    return;
+  if (__atomic_sub_fetch(&res->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
+    er_resource_close_once(res);
+    if (res->drop_fn != NULL)
+      res->drop_fn(res->state);
+    free(res);
+  }
+}
+
+bool er_resource_is_alive(const er_resource* res) {
+  if (res == NULL)
+    return false;
+  return !__atomic_load_n(&res->admin_revoked, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&res->closed, __ATOMIC_ACQUIRE);
+}
+
+static void er_resource_gc_drop(void* ctx) {
+  er_resource_release((er_resource*)ctx);
+}
+
+static void er_resource_link_locked(er_resource** head, er_resource* res) {
+  ax_assume(!res->in_scope, "er_resource already attached to a scope");
+  res->scope_prev = NULL;
+  res->scope_next = *head;
+  if (*head != NULL)
+    (*head)->scope_prev = res;
+  *head = res;
+  res->in_scope = true;
+}
+
+static void er_resource_unlink_locked(er_resource** head, er_resource* res) {
+  if (!res->in_scope)
+    return;
+  if (res->scope_prev != NULL)
+    res->scope_prev->scope_next = res->scope_next;
+  else
+    *head = res->scope_next;
+  if (res->scope_next != NULL)
+    res->scope_next->scope_prev = res->scope_prev;
+  res->scope_prev = res->scope_next = NULL;
+  res->in_scope = false;
+}
+
+static pl_val er_resource_wrap(pl_thread* t, uint64_t scope, er_resource* res) {
+  er_resource_box box = {.scope = scope, .res = res, .revoked = false};
+  return pl_mk_resource(t, &er_resource_type, &box, sizeof(box),
+                        er_resource_gc_drop, res);
+}
+
+static er_resource_box* er_resource_box_get(const er_scheduler* sys, pl_val h) {
+  h = pl_resolve(h);
+  er_resource_box* box = pl_handle_data(h, &er_resource_type);
+  if (box == NULL || pl_handle_size(h) != sizeof(*box) ||
+      box->scope != sys->scope)
+    return NULL;
+  return box;
+}
+
+pl_val er_resource_new_owned(er_actor* owner, const void* kind, void* state,
+                             er_resource_close_fn close_fn,
+                             er_resource_drop_fn drop_fn) {
+  ax_assume(owner != NULL && owner->sys != NULL && owner->t != NULL,
+            "er_resource_new_owned: live owner actor required");
+  er_scheduler* sys = owner->sys;
+  er_resource* res = calloc(1, sizeof(*res));
+  ax_assume(res != NULL, "oom");
+  res->scope = sys->scope;
+  res->kind = kind;
+  res->state = state;
+  res->close_fn = close_fn;
+  res->drop_fn = drop_fn;
+  res->ownership = ER_RES_OWNED;
+  __atomic_store_n(&res->refs, 2u, __ATOMIC_RELAXED); /* scope + handle */
+  pl_val h = er_resource_wrap(owner->t, sys->scope, res);
+  bool acq = er_mu_enter(sys);
+  res->owner = owner;
+  er_resource_link_locked(&owner->scope_head, res);
+  er_mu_leave(sys, acq);
+  return h;
+}
+
+pl_val er_resource_new_shared(er_scheduler* sys, pl_thread* t, const void* kind,
+                              void* state, er_resource_close_fn close_fn,
+                              er_resource_drop_fn drop_fn) {
+  ax_assume(sys != NULL && t != NULL,
+            "er_resource_new_shared: scheduler and thread required");
+  er_resource* res = calloc(1, sizeof(*res));
+  ax_assume(res != NULL, "oom");
+  res->scope = sys->scope;
+  res->kind = kind;
+  res->state = state;
+  res->close_fn = close_fn;
+  res->drop_fn = drop_fn;
+  res->ownership = ER_RES_SHARED;
+  __atomic_store_n(&res->refs, 2u, __ATOMIC_RELAXED); /* scheduler + handle */
+  pl_val h = er_resource_wrap(t, sys->scope, res);
+  bool acq = er_mu_enter(sys);
+  er_resource_link_locked(&sys->shared_res_head, res);
+  er_mu_leave(sys, acq);
+  return h;
+}
+
+er_resource_status er_resource_lookup_retain(const er_actor* a, pl_val handle,
+                                             const void* kind,
+                                             er_resource** out_res) {
+  if (out_res != NULL)
+    *out_res = NULL;
+  if (a == NULL || a->sys == NULL)
+    return ER_RES_ERR_NOT_HANDLE;
+  pl_val h = pl_resolve(handle);
+  er_resource_box* box = pl_handle_data(h, &er_resource_type);
+  if (box == NULL || pl_handle_size(h) != sizeof(*box))
+    return ER_RES_ERR_NOT_HANDLE;
+  er_resource* res = box->res;
+  if (res->kind != kind)
+    return ER_RES_ERR_NOT_HANDLE;
+  if (box->scope != a->sys->scope)
+    return ER_RES_ERR_STALE;
+  if (__atomic_load_n(&box->revoked, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&res->admin_revoked, __ATOMIC_ACQUIRE))
+    return ER_RES_ERR_REVOKED;
+  if (__atomic_load_n(&res->closed, __ATOMIC_ACQUIRE))
+    return ER_RES_ERR_CLOSED;
+  if (out_res != NULL) {
+    er_resource_retain(res);
+    *out_res = res;
+  }
+  return ER_RES_OK;
+}
+
+er_resource_status er_resource_lookup(const er_actor* a, pl_val handle,
+                                      const void* kind, void** out_state) {
+  if (out_state != NULL)
+    *out_state = NULL;
+  if (a == NULL || a->sys == NULL)
+    return ER_RES_ERR_NOT_HANDLE;
+  pl_val h = pl_resolve(handle);
+  er_resource_box* box = pl_handle_data(h, &er_resource_type);
+  if (box == NULL || pl_handle_size(h) != sizeof(*box))
+    return ER_RES_ERR_NOT_HANDLE;
+  er_resource* res = box->res;
+  if (res->kind != kind)
+    return ER_RES_ERR_NOT_HANDLE;
+  if (box->scope != a->sys->scope)
+    return ER_RES_ERR_STALE;
+  if (__atomic_load_n(&box->revoked, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&res->admin_revoked, __ATOMIC_ACQUIRE))
+    return ER_RES_ERR_REVOKED;
+  if (__atomic_load_n(&res->closed, __ATOMIC_ACQUIRE))
+    return ER_RES_ERR_CLOSED;
+  if (out_state != NULL)
+    *out_state = res->state;
+  return ER_RES_OK;
+}
+
+void* er_resource_get(const er_actor* a, pl_val handle, const void* kind) {
+  void* state = NULL;
+  return er_resource_lookup(a, handle, kind, &state) == ER_RES_OK ? state
+                                                                  : NULL;
+}
+
+bool er_resource_is_closed(const er_actor* a, pl_val handle, const void* kind) {
+  if (a == NULL || a->sys == NULL)
+    return false;
+  er_resource_box* box = er_resource_box_get(a->sys, handle);
+  if (box == NULL || box->res->kind != kind)
+    return false;
+  return __atomic_load_n(&box->revoked, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&box->res->closed, __ATOMIC_ACQUIRE);
+}
+
+static void er_async_revoke_resource_locked(er_scheduler* sys, er_resource* res,
+                                            er_async_cancel_fn** cancels,
+                                            void*** cancel_ctxs);
+
+static void er_run_cancel_list(er_async_cancel_fn* cancels, void** ctxs) {
+  for (ptrdiff_t i = 0; i < ax_arrlen(cancels); i++)
+    if (cancels[i] != NULL)
+      cancels[i](ctxs[i]);
+  ax_arrfree(cancels);
+  ax_arrfree(ctxs);
+}
+
+static void er_resource_close_detached_list(er_resource* head) {
+  while (head != NULL) {
+    er_resource* next = head->scope_next;
+    head->scope_prev = head->scope_next = NULL;
+    er_resource_close_once(head);
+    er_resource_release(head);
+    head = next;
+  }
+}
+
+static bool er_resource_close_box_impl(er_scheduler* sys, er_resource_box* box,
+                                       bool admin_revoke, bool locked) {
+  if (!admin_revoke &&
+      __atomic_exchange_n(&box->revoked, true, __ATOMIC_ACQ_REL))
+    return true;
+  er_resource* res = box->res;
+  if (admin_revoke)
+    __atomic_store_n(&res->admin_revoked, true, __ATOMIC_RELEASE);
+  if (!admin_revoke && res->ownership == ER_RES_SHARED)
+    return true; /* CloseHandle on a shared wrapper revokes only this wrapper */
+
+  er_async_cancel_fn* cancels = NULL;
+  void** cancel_ctxs = NULL;
+  bool detached = false;
+  bool acq = locked ? false : er_mu_enter(sys);
+  if (res->in_scope) {
+    if (res->ownership == ER_RES_OWNED && res->owner != NULL) {
+      er_resource_unlink_locked(&res->owner->scope_head, res);
+      res->owner = NULL;
+      detached = true;
+    } else if (res->ownership == ER_RES_SHARED) {
+      er_resource_unlink_locked(&sys->shared_res_head, res);
+      detached = true;
+    }
+  }
+  er_async_revoke_resource_locked(sys, res, &cancels, &cancel_ctxs);
+  if (locked) {
+    er_service_unlock(sys, true);
+    er_resource_close_once(res);
+    er_run_cancel_list(cancels, cancel_ctxs);
+    if (detached)
+      er_resource_release(res);
+    er_service_relock(sys, true);
+  } else {
+    er_mu_leave(sys, acq);
+    er_resource_close_once(res);
+    er_run_cancel_list(cancels, cancel_ctxs);
+    if (detached)
+      er_resource_release(res);
+  }
+  return true;
+}
+
+bool er_resource_close_handle(er_actor* a, pl_val handle) {
+  if (a == NULL || a->sys == NULL)
+    return false;
+  er_resource_box* box = er_resource_box_get(a->sys, handle);
+  if (box == NULL)
+    return false;
+#ifndef ENKI_WASM
+  bool locked = er_held_sys == a->sys;
+#else
+  bool locked = false;
+#endif
+  return er_resource_close_box_impl(a->sys, box, false, locked);
+}
+
+bool er_resource_revoke(er_scheduler* sys, pl_val handle) {
+  if (sys == NULL)
+    return false;
+  er_resource_box* box = er_resource_box_get(sys, handle);
+  if (box == NULL)
+    return false;
+#ifndef ENKI_WASM
+  bool locked = er_held_sys == sys;
+#else
+  bool locked = false;
+#endif
+  return er_resource_close_box_impl(sys, box, true, locked);
+}
+
+static er_resource* er_actor_detach_scope_locked(er_actor* a) {
+  er_resource* head = a->scope_head;
+  a->scope_head = NULL;
+  for (er_resource* r = head; r != NULL; r = r->scope_next) {
+    r->owner = NULL;
+    r->in_scope = false;
+  }
+  return head;
+}
+
+static void er_resource_teardown_scheduler(er_scheduler* sys) {
+  er_resource* shared = sys->shared_res_head;
+  sys->shared_res_head = NULL;
+  for (er_resource* r = shared; r != NULL; r = r->scope_next)
+    r->in_scope = false;
+  er_resource_close_detached_list(shared);
+  for (er_actor* a = sys->all_head; a != NULL; a = a->all_next) {
+    er_resource* owned = er_actor_detach_scope_locked(a);
+    er_resource_close_detached_list(owned);
+  }
+}
+
+static void er_msg_drop_caps(er_msg* m) {
+  for (uint32_t i = 0; i < m->ncaps; i++) {
+    if (m->caps[i].kind == ER_CAP_RESOURCE_OWNED) {
+      er_resource_close_once(m->caps[i].res);
+      er_resource_release(m->caps[i].res);
+    } else if (m->caps[i].kind == ER_CAP_RESOURCE_SHARED) {
+      er_resource_release(m->caps[i].res);
+    }
+  }
+}
+
+static void er_msg_free_list(er_msg* head) {
+  while (head != NULL) {
+    er_msg* next = head->next;
+    er_msg_drop_caps(head);
+    free(head);
+    head = next;
+  }
+}
+
+/* ── Generalized non-binding async waits & completion queue ────────────── */
+
+static void er_async_unlink_active_locked(er_scheduler* sys, er_async_wait* w) {
+  if (!w->active)
+    return;
+  if (w->prev_active != NULL)
+    w->prev_active->next_active = w->next_active;
+  else
+    sys->async_active_head = w->next_active;
+  if (w->next_active != NULL)
+    w->next_active->prev_active = w->prev_active;
+  w->prev_active = w->next_active = NULL;
+  w->active = false;
+}
+
+static void er_async_push_done_locked(er_scheduler* sys, er_async_wait* w) {
+  w->next_done = NULL;
+  if (sys->async_done_tail != NULL)
+    sys->async_done_tail->next_done = w;
+  else
+    sys->async_done_head = w;
+  sys->async_done_tail = w;
+}
+
+static void er_async_wake_scheduler_locked(er_scheduler* sys) {
+#ifndef ENKI_WASM
+  pthread_cond_broadcast(&sys->cv);
+  if (sys->mt != NULL)
+    pthread_cond_signal(&sys->mt->controller_cv);
+#endif
+  er_http_wakeup(sys);
+}
+
+void er_async_wait_retain(er_async_wait* wait) {
+  ax_assume(wait != NULL, "er_async_wait_retain: NULL wait");
+  __atomic_add_fetch(&wait->refs, 1u, __ATOMIC_RELAXED);
+}
+
+void er_async_wait_release(er_async_wait* wait) {
+  if (wait == NULL)
+    return;
+  if (__atomic_sub_fetch(&wait->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
+    if (wait->drop_result != NULL)
+      wait->drop_result(wait->result_ctx);
+    if (wait->cancel_drop != NULL)
+      wait->cancel_drop(wait->cancel_result_ctx);
+    if (wait->timeout_drop != NULL)
+      wait->timeout_drop(wait->timeout_ctx);
+    if (wait->revoke_drop != NULL)
+      wait->revoke_drop(wait->revoke_ctx);
+    if (wait->bound_res != NULL)
+      er_resource_release(wait->bound_res);
+    free(wait);
+  }
+}
+
+static er_async_wait* er_async_park_internal(er_scheduler* sys, er_actor* a,
+                                             const er_async_park_opts* opts,
+                                             uint32_t initial_refs) {
+  ax_assume(sys != NULL && a != NULL && a->sys == sys,
+            "er_async_park: invalid scheduler or actor");
+  er_async_wait* w = calloc(1, sizeof(*w));
+  ax_assume(w != NULL, "oom");
+  w->sys = sys;
+  w->actor = a;
+  if (opts != NULL) {
+    w->cancel = opts->cancel;
+    w->cancel_ctx = opts->cancel_ctx;
+    w->cancel_build = opts->on_cancel;
+    w->cancel_drop = opts->drop_cancel;
+    w->cancel_result_ctx = opts->cancel_result_ctx;
+    w->has_deadline = opts->has_deadline;
+    w->deadline_ns = opts->deadline_ns;
+    w->timeout_build = opts->on_timeout;
+    w->timeout_drop = opts->drop_timeout;
+    w->timeout_ctx = opts->timeout_ctx;
+  }
+  __atomic_store_n(&w->refs, initial_refs, __ATOMIC_RELAXED);
+
+  bool acq = er_mu_enter(sys);
+  ax_assume(a->wait_kind == ER_WAIT_NONE && a->async_wait == NULL,
+            "er_async_park: actor already parked");
+  a->status = ER_ACTOR_BLOCKED;
+  a->wait_kind = ER_WAIT_ASYNC;
+  a->async_wait = w;
+  w->active = true;
+  w->next_active = sys->async_active_head;
+  if (sys->async_active_head != NULL)
+    sys->async_active_head->prev_active = w;
+  sys->async_active_head = w;
+  sys->async_inflight_n++;
+  if (w->has_deadline)
+    er_async_wake_scheduler_locked(sys);
+  er_mu_leave(sys, acq);
+  return w;
+}
+
+er_async_wait* er_async_park(er_scheduler* sys, er_actor* a,
+                             er_async_cancel_fn cancel, void* cancel_ctx) {
+  er_async_park_opts opts = {.cancel = cancel, .cancel_ctx = cancel_ctx};
+  return er_async_park_internal(sys, a, &opts, 1u);
+}
+
+er_async_wait* er_async_park_opts_start(er_scheduler* sys, er_actor* a,
+                                        const er_async_park_opts* opts) {
+  return er_async_park_internal(sys, a, opts, 2u);
+}
+
+static bool er_async_cancel_live_impl(er_scheduler* sys, er_actor* target,
+                                      bool locked) {
+  if (sys == NULL || target == NULL || target->sys != sys)
+    return false;
+  er_async_cancel_fn cancel = NULL;
+  void* cancel_ctx = NULL;
+  bool won = false;
+  bool acq = locked ? false : er_mu_enter(sys);
+  if (target->status == ER_ACTOR_BLOCKED &&
+      target->wait_kind == ER_WAIT_ASYNC && target->async_wait != NULL) {
+    er_async_wait* w = target->async_wait;
+    if (!w->completed && !w->canceled) {
+      w->completed = true;
+      w->canceled = true;
+      w->build = w->cancel_build;
+      w->drop_result = w->cancel_drop;
+      w->result_ctx = w->cancel_result_ctx;
+      w->cancel_build = NULL;
+      w->cancel_drop = NULL;
+      w->cancel_result_ctx = NULL;
+      cancel = w->cancel;
+      cancel_ctx = w->cancel_ctx;
+      w->cancel = NULL;
+      er_async_unlink_active_locked(sys, w);
+      er_async_push_done_locked(sys, w);
+      er_async_wake_scheduler_locked(sys);
+      won = true;
+    }
+  }
+  if (locked) {
+    if (cancel != NULL) {
+      er_service_unlock(sys, true);
+      cancel(cancel_ctx);
+      er_service_relock(sys, true);
+    }
+  } else {
+    er_mu_leave(sys, acq);
+    if (cancel != NULL)
+      cancel(cancel_ctx);
+  }
+  return won;
+}
+
+bool er_async_cancel_actor(er_scheduler* sys, er_actor* target) {
+  if (sys == NULL || target == NULL)
+    return false;
+#ifndef ENKI_WASM
+  bool locked = er_held_sys == sys;
+#else
+  bool locked = false;
+#endif
+  return er_async_cancel_live_impl(sys, target, locked);
+}
+
+void er_async_set_deadline(er_async_wait* wait, uint64_t deadline_ns,
+                           er_async_build_fn on_timeout,
+                           er_async_drop_fn drop_timeout, void* timeout_ctx) {
+  ax_assume(wait != NULL && wait->sys != NULL, "er_async_set_deadline: NULL");
+  er_scheduler* sys = wait->sys;
+  bool acq = er_mu_enter(sys);
+  if (!wait->completed && !wait->canceled) {
+    wait->has_deadline = true;
+    wait->deadline_ns = deadline_ns;
+    wait->timeout_build = on_timeout;
+    wait->timeout_drop = drop_timeout;
+    wait->timeout_ctx = timeout_ctx;
+    er_async_wake_scheduler_locked(sys);
+  } else if (drop_timeout != NULL) {
+    drop_timeout(timeout_ctx);
+  }
+  er_mu_leave(sys, acq);
+}
+
+bool er_async_bind_resource(er_async_wait* wait, const er_actor* a,
+                            pl_val resource_handle, er_async_build_fn on_revoke,
+                            er_async_drop_fn drop_revoke, void* revoke_ctx) {
+  ax_assume(wait != NULL && a != NULL && wait->sys == a->sys,
+            "er_async_bind_resource: invalid wait or actor");
+  er_scheduler* sys = wait->sys;
+  er_resource_box* box = er_resource_box_get(sys, resource_handle);
+  if (box == NULL || __atomic_load_n(&box->revoked, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&box->res->closed, __ATOMIC_ACQUIRE))
+    return false;
+  bool acq = er_mu_enter(sys);
+  bool ok = !wait->completed && !wait->canceled &&
+            !__atomic_load_n(&box->res->closed, __ATOMIC_ACQUIRE);
+  if (ok) {
+    er_resource_retain(box->res);
+    wait->bound_res = box->res;
+    wait->revoke_build = on_revoke;
+    wait->revoke_drop = drop_revoke;
+    wait->revoke_ctx = revoke_ctx;
+  }
+  er_mu_leave(sys, acq);
+  return ok;
+}
+
+bool er_async_complete(er_async_wait* wait, er_async_build_fn build,
+                       er_async_drop_fn drop_result, void* result_ctx) {
+  ax_assume(wait != NULL && wait->sys != NULL, "er_async_complete: NULL wait");
+  er_scheduler* sys = wait->sys;
+  bool acq = er_mu_enter(sys);
+  if (wait->completed || wait->canceled) {
+    er_mu_leave(sys, acq);
+    return false;
+  }
+  wait->completed = true;
+  wait->build = build;
+  wait->drop_result = drop_result;
+  wait->result_ctx = result_ctx;
+  er_async_unlink_active_locked(sys, wait);
+  er_async_push_done_locked(sys, wait);
+  er_async_wake_scheduler_locked(sys);
+  er_mu_leave(sys, acq);
+  return true;
+}
+
+size_t er_async_inflight_count(const er_scheduler* sys) {
+  return sys->async_inflight_n;
+}
+
+static bool er_async_outstanding_locked(const er_scheduler* sys) {
+  return sys->async_inflight_n > 0 || sys->async_done_head != NULL;
+}
+
+bool er_async_next_timeout_ms_locked(const er_scheduler* sys,
+                                     uint64_t* out_ms) {
+  bool found = false;
+  uint64_t earliest = 0;
+  for (const er_async_wait* w = sys->async_active_head; w != NULL;
+       w = w->next_active) {
+    if (!w->has_deadline)
+      continue;
+    if (!found || w->deadline_ns < earliest) {
+      earliest = w->deadline_ns;
+      found = true;
+    }
+  }
+  if (!found)
+    return false;
+  uint64_t now = ax_monotonic_ns();
+  if (earliest <= now)
+    *out_ms = 0;
+  else
+    *out_ms = (earliest - now + UINT64_C(999999)) / UINT64_C(1000000);
+  return true;
+}
+
+bool er_async_has_ready_locked(const er_scheduler* sys) {
+  if (sys->async_done_head != NULL)
+    return true;
+  uint64_t now = ax_monotonic_ns();
+  for (const er_async_wait* w = sys->async_active_head; w != NULL;
+       w = w->next_active)
+    if (w->has_deadline && w->deadline_ns <= now)
+      return true;
+  return false;
+}
+
+static void er_async_revoke_resource_locked(er_scheduler* sys, er_resource* res,
+                                            er_async_cancel_fn** cancels,
+                                            void*** cancel_ctxs) {
+  for (er_async_wait* w = sys->async_active_head; w != NULL;) {
+    er_async_wait* next = w->next_active;
+    if (w->bound_res == res && !w->completed && !w->canceled) {
+      w->completed = true;
+      w->build = w->revoke_build;
+      w->drop_result = w->revoke_drop;
+      w->result_ctx = w->revoke_ctx;
+      w->revoke_build = NULL;
+      w->revoke_drop = NULL;
+      w->revoke_ctx = NULL;
+      if (w->cancel != NULL) {
+        ax_arrpush(*cancels, w->cancel);
+        ax_arrpush(*cancel_ctxs, w->cancel_ctx);
+        w->cancel = NULL;
+      }
+      er_async_unlink_active_locked(sys, w);
+      er_async_push_done_locked(sys, w);
+      er_async_wake_scheduler_locked(sys);
+    }
+    w = next;
+  }
+}
+
+static void er_async_expire_timers_locked(er_scheduler* sys,
+                                          er_async_cancel_fn** cancels,
+                                          void*** cancel_ctxs) {
+  uint64_t now = ax_monotonic_ns();
+  for (er_async_wait* w = sys->async_active_head; w != NULL;) {
+    er_async_wait* next = w->next_active;
+    if (w->has_deadline && w->deadline_ns <= now && !w->completed &&
+        !w->canceled) {
+      w->completed = true;
+      w->build = w->timeout_build;
+      w->drop_result = w->timeout_drop;
+      w->result_ctx = w->timeout_ctx;
+      w->timeout_build = NULL;
+      w->timeout_drop = NULL;
+      w->timeout_ctx = NULL;
+      if (w->cancel != NULL) {
+        ax_arrpush(*cancels, w->cancel);
+        ax_arrpush(*cancel_ctxs, w->cancel_ctx);
+        w->cancel = NULL;
+      }
+      er_async_unlink_active_locked(sys, w);
+      er_async_push_done_locked(sys, w);
+    }
+    w = next;
+  }
+}
+
+static void er_async_cancel_actor_impl(er_scheduler* sys, er_actor* a,
+                                       bool locked) {
+  er_async_cancel_fn cancel = NULL;
+  void* cancel_ctx = NULL;
+  er_async_wait* release_w = NULL;
+  bool acq = locked ? false : er_mu_enter(sys);
+  if (a->wait_kind == ER_WAIT_ASYNC && a->async_wait != NULL) {
+    er_async_wait* w = a->async_wait;
+    a->async_wait = NULL;
+    a->wait_kind = ER_WAIT_NONE;
+    ax_assume(sys->async_inflight_n > 0, "async_inflight_n underflow");
+    sys->async_inflight_n--;
+    w->actor = NULL;
+    if (!w->completed && !w->canceled) {
+      w->canceled = true;
+      cancel = w->cancel;
+      cancel_ctx = w->cancel_ctx;
+      w->cancel = NULL;
+      er_async_unlink_active_locked(sys, w);
+      release_w = w;
+    }
+  }
+  if (locked) {
+    if (cancel != NULL || release_w != NULL) {
+      er_service_unlock(sys, true);
+      if (cancel != NULL)
+        cancel(cancel_ctx);
+      if (release_w != NULL)
+        er_async_wait_release(release_w);
+      er_service_relock(sys, true);
+    }
+  } else {
+    er_mu_leave(sys, acq);
+    if (cancel != NULL)
+      cancel(cancel_ctx);
+    if (release_w != NULL)
+      er_async_wait_release(release_w);
+  }
+}
+
+static bool er_async_pump(er_scheduler* sys, bool locked) {
+  bool resumed_any = false;
+  bool acq = locked ? false : er_mu_enter(sys);
+  for (;;) {
+    er_async_cancel_fn* cancels = NULL;
+    void** cancel_ctxs = NULL;
+    er_async_expire_timers_locked(sys, &cancels, &cancel_ctxs);
+    if (ax_arrlen(cancels) > 0) {
+      if (locked)
+        er_service_unlock(sys, true);
+      else
+        er_mu_leave(sys, acq);
+      er_run_cancel_list(cancels, cancel_ctxs);
+      if (locked)
+        er_service_relock(sys, true);
+      else
+        acq = er_mu_enter(sys);
+    }
+    er_async_wait* w = sys->async_done_head;
+    if (w == NULL)
+      break;
+    sys->async_done_head = w->next_done;
+    if (sys->async_done_head == NULL)
+      sys->async_done_tail = NULL;
+    w->next_done = NULL;
+
+    er_actor* a = w->actor;
+    er_async_build_fn build = w->build;
+    er_async_drop_fn drop = w->drop_result;
+    void* ctx = w->result_ctx;
+    w->actor = NULL;
+    w->build = NULL;
+    w->drop_result = NULL;
+    w->result_ctx = NULL;
+
+    bool live = a != NULL && a->status == ER_ACTOR_BLOCKED &&
+                a->wait_kind == ER_WAIT_ASYNC && a->async_wait == w;
+    if (live) {
+      a->async_wait = NULL;
+      a->wait_kind = ER_WAIT_NONE;
+      ax_assume(sys->async_inflight_n > 0, "async_inflight_n underflow");
+      sys->async_inflight_n--;
+    }
+
+    if (locked)
+      er_service_unlock(sys, true);
+    else
+      er_mu_leave(sys, acq);
+
+    pl_val resp = 0;
+    bool is_exn = false;
+    if (live && build != NULL)
+      resp = build(a->t, ctx, &is_exn);
+    if (drop != NULL)
+      drop(ctx);
+    er_async_wait_release(w);
+
+    if (locked)
+      er_service_relock(sys, true);
+    else
+      acq = er_mu_enter(sys);
+
+    if (live) {
+      if (is_exn)
+        pl_thread_deposit_exception(a->t, resp);
+      else
+        pl_thread_deposit(a->t, resp);
+      a->status = ER_ACTOR_RUNNABLE;
+      er_enqueue(a);
+      resumed_any = true;
+    }
+  }
+  if (!locked)
+    er_mu_leave(sys, acq);
+  return resumed_any;
+}
+
+static bool er_async_idle(er_scheduler* sys) {
+#ifdef ENKI_WASM
+  for (;;) {
+    if (er_async_pump(sys, false))
+      return true;
+    if (!er_async_outstanding_locked(sys))
+      return false;
+    uint64_t wait_ms = 0;
+    if (!er_async_next_timeout_ms_locked(sys, &wait_ms))
+      return false;
+    if (wait_ms > 50)
+      wait_ms = 50;
+    struct timespec ts = {
+        .tv_sec = (time_t)(wait_ms / 1000u),
+        .tv_nsec = (long)((wait_ms % 1000u) * UINT64_C(1000000)),
+    };
+    (void)nanosleep(&ts, NULL);
+  }
+#else
+  er_mu_lock(sys);
+  while (er_async_outstanding_locked(sys)) {
+    if (er_async_has_ready_locked(sys)) {
+      er_mu_unlock(sys);
+      return er_async_pump(sys, false);
+    }
+    uint64_t wait_ms = 0;
+    bool has_to = er_async_next_timeout_ms_locked(sys, &wait_ms);
+    pl_store_mutator_blocking(sys->store);
+    pl_store_mutator_park(sys->store);
+    if (has_to)
+      (void)ax_cond_timedwait_ms(&sys->cv, &sys->mu, wait_ms);
+    else
+      pthread_cond_wait(&sys->cv, &sys->mu);
+    er_mu_unlock(sys);
+    pl_store_mutator_unpark(sys->store);
+    er_mu_lock(sys);
+  }
+  er_mu_unlock(sys);
+  return false;
+#endif
+}
+
+static void er_async_teardown(er_scheduler* sys) {
+  er_async_cancel_fn* cancels = NULL;
+  void** cancel_ctxs = NULL;
+  er_async_wait* to_release = NULL;
+  bool acq = er_mu_enter(sys);
+  while (sys->async_active_head != NULL) {
+    er_async_wait* w = sys->async_active_head;
+    er_async_unlink_active_locked(sys, w);
+    w->canceled = true;
+    if (w->actor != NULL && w->actor->async_wait == w) {
+      w->actor->async_wait = NULL;
+      w->actor->wait_kind = ER_WAIT_NONE;
+    }
+    w->actor = NULL;
+    if (w->cancel != NULL) {
+      ax_arrpush(cancels, w->cancel);
+      ax_arrpush(cancel_ctxs, w->cancel_ctx);
+      w->cancel = NULL;
+    }
+    w->next_done = to_release;
+    to_release = w;
+  }
+  while (sys->async_done_head != NULL) {
+    er_async_wait* w = sys->async_done_head;
+    sys->async_done_head = w->next_done;
+    if (w->actor != NULL && w->actor->async_wait == w) {
+      w->actor->async_wait = NULL;
+      w->actor->wait_kind = ER_WAIT_NONE;
+    }
+    w->actor = NULL;
+    w->next_done = to_release;
+    to_release = w;
+  }
+  sys->async_done_tail = NULL;
+  sys->async_inflight_n = 0;
+  er_mu_leave(sys, acq);
+  er_run_cancel_list(cancels, cancel_ctxs);
+  while (to_release != NULL) {
+    er_async_wait* next = to_release->next_done;
+    to_release->next_done = NULL;
+    er_async_wait_release(to_release);
+    to_release = next;
+  }
+}
+
+static pl_val er_timer_build_zero(pl_thread* t, void* ctx, bool* is_exn) {
+  AX_UNUSED(t);
+  AX_UNUSED(ctx);
+  *is_exn = false;
+  return 0;
 }
 
 /* ── Effect-name decoding ──────────────────────────────────────────────── */
@@ -445,15 +1353,23 @@ static void er_recv_ready(er_actor* a);
 
 /* Append to the mailbox; wake the receiver if it is parked on Recv. */
 static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
-                       er_actor* const* caps) {
-  er_msg* m = malloc(sizeof(er_msg) + (size_t)ncaps * sizeof(er_actor*));
+                       const er_cap_item* caps, bool locked) {
+  er_msg* m = malloc(sizeof(er_msg) + (size_t)ncaps * sizeof(er_cap_item));
   ax_assume(m != NULL, "oom");
   m->payload = payload;
   m->next = NULL;
   m->ncaps = ncaps;
   for (uint32_t i = 0; i < ncaps; i++)
     m->caps[i] = caps[i];
-  if (to->reaped) { /* nobody will ever read it: do not let it accumulate */
+  if (to->reaped || to->status == ER_ACTOR_HALTED ||
+      to->status == ER_ACTOR_CRASHED) {
+    /* Nobody will ever read it: close owned transferred resources outside mu.
+     */
+    if (ncaps > 0) {
+      er_service_unlock(to->sys, locked);
+      er_msg_drop_caps(m);
+      er_service_relock(to->sys, locked);
+    }
     free(m);
     return;
   }
@@ -462,15 +1378,16 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
   else
     to->mbox_head = m;
   to->mbox_tail = m;
-  /* an http-parked actor is not waiting on Recv; its mail just queues */
-  if (to->status == ER_ACTOR_BLOCKED && to->http == NULL)
+  /* Only a Recv-blocked actor wakes on mail; http/async waits just queue it. */
+  if (to->status == ER_ACTOR_BLOCKED && to->wait_kind == ER_WAIT_RECV)
     er_recv_ready(to);
 }
 
 /*
  * Deliver the mailbox head to a Recv: response is valRow [msg, capsRow]
  * built in the receiver's heap, caps re-minted as fresh receiver-local
- * wormholes. The receiver becomes runnable.
+ * handles (and owned resources attached to the receiver's scope).
+ * The receiver becomes runnable.
  */
 static void er_recv_ready(er_actor* a) {
   er_msg* m = a->mbox_head;
@@ -489,8 +1406,24 @@ static void er_recv_ready(er_actor* a) {
     p[0] = pl_hdr_make(PL_K_APP, 0, 0, PL_APP_CELLS(m->ncaps));
     p[1] = 0;
     for (uint32_t i = 0; i < m->ncaps; i++) {
-      er_capability cap = {.scope = a->sys->scope, .target = m->caps[i]};
-      p[2 + i] = pl_mk_wormhole(t, &er_handle_type, &cap, sizeof(cap));
+      if (m->caps[i].kind == ER_CAP_ACTOR) {
+        er_capability cap = {.scope = a->sys->scope,
+                             .target = m->caps[i].actor};
+        p[2 + i] = pl_mk_handle(t, &er_handle_type, &cap, sizeof(cap));
+      } else if (m->caps[i].kind == ER_CAP_RESOURCE_OWNED) {
+        er_resource* res = m->caps[i].res;
+        /* Transfer ownership ref from er_msg to receiver's scope, and add 1
+         * ref for the newly minted receiver handle wrapper. */
+        er_resource_retain(res);
+        res->owner = a;
+        er_resource_link_locked(&a->scope_head, res);
+        p[2 + i] = er_resource_wrap(t, a->sys->scope, res);
+      } else {
+        er_resource* res = m->caps[i].res;
+        /* Shared authority: transfer er_msg's ref directly to the new wrapper.
+         */
+        p[2 + i] = er_resource_wrap(t, a->sys->scope, res);
+      }
     }
     PL_GC_ALLOW(t);
     capsrow = pl_make(PL_TAG_APP, p);
@@ -505,6 +1438,7 @@ static void er_recv_ready(er_actor* a) {
   free(m);
 
   pl_thread_deposit(t, resp);
+  a->wait_kind = ER_WAIT_NONE;
   a->status = ER_ACTOR_RUNNABLE;
   er_enqueue(a);
 }
@@ -523,24 +1457,88 @@ void er_crash_msg(er_actor* a, const char* msg) {
   er_crash(a);
 }
 
-/* The machine has already evaluated the row spine and each capability at
- * depth zero, allowing suspension. Unwrap only; no nested forcing here. */
-static int64_t er_load_caps(er_actor* a, size_t capslot, er_actor*** out) {
+static void er_actor_cleanup_on_crash(er_scheduler* sys, er_actor* a,
+                                      bool locked) {
+  if (a->adopted)
+    return;
+  er_async_cancel_actor_impl(sys, a, locked);
+  er_resource* owned = er_actor_detach_scope_locked(a);
+  er_msg* mail = a->mbox_head;
+  a->mbox_head = a->mbox_tail = NULL;
+  if (owned != NULL || mail != NULL) {
+    er_service_unlock(sys, locked);
+    er_resource_close_detached_list(owned);
+    er_msg_free_list(mail);
+    er_service_relock(sys, locked);
+  }
+}
+
+/* Two-pass capability validation + transfer (must run under sys->mu in MT).
+ * Pass 1 validates every element (including duplicate owned resources) before
+ * pass 2 mutates any scope or revokes any wrapper. */
+static int64_t er_load_caps_locked(er_actor* a, size_t capslot,
+                                   er_cap_item** out) {
   *out = NULL;
   pl_cell* row = pl_as(PL_TAG_APP, a->t->vstack[capslot]);
   if (row == NULL)
     return 0;
   uint32_t n = pl_app_n(row);
-  er_actor** caps = malloc((size_t)n * sizeof(er_actor*));
-  ax_assume(caps != NULL, "oom");
+  er_cap_item* caps = malloc((size_t)n * sizeof(er_cap_item));
+  er_resource_box** boxes = calloc((size_t)n, sizeof(*boxes));
+  ax_assume(caps != NULL && boxes != NULL, "oom");
+  pl_val* elems = pl_app_args(row);
+
   for (uint32_t i = 0; i < n; i++) {
-    er_actor* target = er_handle_get(a, pl_app_args(row)[i]);
-    if (target == NULL) {
+    er_actor* target = er_handle_get(a, elems[i]);
+    if (target != NULL) {
+      caps[i] = (er_cap_item){.kind = ER_CAP_ACTOR, .actor = target};
+      continue;
+    }
+    er_resource_box* box = er_resource_box_get(a->sys, elems[i]);
+    if (box == NULL || __atomic_load_n(&box->revoked, __ATOMIC_ACQUIRE)) {
+      free(boxes);
       free(caps);
       return -1;
     }
-    caps[i] = target;
+    er_resource* res = box->res;
+    if (__atomic_load_n(&res->closed, __ATOMIC_ACQUIRE)) {
+      free(boxes);
+      free(caps);
+      return -1;
+    }
+    if (res->ownership == ER_RES_OWNED) {
+      if (res->owner != a || !res->in_scope) {
+        free(boxes);
+        free(caps);
+        return -1;
+      }
+      /* Reject duplicate owned resource in the same SendCaps row. */
+      for (uint32_t j = 0; j < i; j++) {
+        if (caps[j].kind == ER_CAP_RESOURCE_OWNED && caps[j].res == res) {
+          free(boxes);
+          free(caps);
+          return -1;
+        }
+      }
+      caps[i] = (er_cap_item){.kind = ER_CAP_RESOURCE_OWNED, .res = res};
+      boxes[i] = box;
+    } else {
+      caps[i] = (er_cap_item){.kind = ER_CAP_RESOURCE_SHARED, .res = res};
+    }
   }
+
+  /* Pass 2: commit ownership transfers and shared-handle retains. */
+  for (uint32_t i = 0; i < n; i++) {
+    if (caps[i].kind == ER_CAP_RESOURCE_OWNED) {
+      er_resource* res = caps[i].res;
+      er_resource_unlink_locked(&a->scope_head, res);
+      res->owner = NULL; /* scope ref moves to er_msg */
+      __atomic_store_n(&boxes[i]->revoked, true, __ATOMIC_RELEASE);
+    } else if (caps[i].kind == ER_CAP_RESOURCE_SHARED) {
+      er_resource_retain(caps[i].res);
+    }
+  }
+  free(boxes);
   *out = caps;
   return n;
 }
@@ -561,7 +1559,7 @@ static void er_service_unlock(er_scheduler* sys, bool locked) {
               "service worker does not hold scheduler mutex");
     er_current_worker->holds_mu = false;
   }
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
 #endif
 }
 
@@ -572,7 +1570,7 @@ static void er_service_relock(er_scheduler* sys, bool locked) {
 #else
   if (!locked)
     return;
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   if (er_current_worker != NULL) {
     ax_assume(!er_current_worker->holds_mu,
               "service worker already holds scheduler mutex");
@@ -602,10 +1600,12 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
 
   if (er_op_is(name, "Recv")) {
     ax_assume(argc == 1, "Recv arity");
-    if (a->mbox_head == NULL)
+    if (a->mbox_head == NULL) {
+      a->wait_kind = ER_WAIT_RECV;
       a->status = ER_ACTOR_BLOCKED; /* park; a deliver will wake us */
-    else
+    } else {
       er_recv_ready(a);
+    }
     return;
   }
 
@@ -614,6 +1614,7 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     er_actor* to = er_handle_get(a, args[0]);
     if (to == NULL) {
       er_crash_msg(a, "invalid actor handle");
+      er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
     pl_val payload;
@@ -623,9 +1624,10 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     er_service_relock(sys, locked);
     if (!ok) {
       er_crash(a);
+      er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
-    er_deliver(to, payload, 0, NULL); /* receiver wakes (and queues) first */
+    er_deliver(to, payload, 0, NULL, locked); /* receiver wakes first */
     pl_thread_deposit(t, 0);
     a->status = ER_ACTOR_RUNNABLE;
     er_enqueue(a);
@@ -637,29 +1639,32 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     er_actor* to = er_handle_get(a, args[0]);
     if (to == NULL) {
       er_crash_msg(a, "invalid actor handle");
+      er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
     /* root msg and caps before any forcing/reserve moves the request */
     size_t base = t->vsp;
     pl_vpush(t, args[1]);
     pl_vpush(t, args[2]);
-    er_actor** caps;
-    er_service_unlock(sys, locked);
-    int64_t ncaps = er_load_caps(a, base + 1, &caps);
     pl_val payload;
-    bool ok = ncaps >= 0 && er_pin_payload(a, t->vstack[base], &payload);
+    er_service_unlock(sys, locked);
+    bool ok = er_pin_payload(a, t->vstack[base], &payload);
     er_service_relock(sys, locked);
+    if (!ok) {
+      t->vsp = base;
+      er_crash(a);
+      er_actor_cleanup_on_crash(sys, a, locked);
+      return;
+    }
+    er_cap_item* caps = NULL;
+    int64_t ncaps = er_load_caps_locked(a, base + 1, &caps);
     t->vsp = base;
     if (ncaps < 0) {
-      er_crash(a);
+      er_crash_msg(a, "invalid capability handle");
+      er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
-    if (!ok) {
-      free(caps);
-      er_crash(a);
-      return;
-    }
-    er_deliver(to, payload, (uint32_t)ncaps, caps);
+    er_deliver(to, payload, (uint32_t)ncaps, caps, locked);
     free(caps);
     pl_thread_deposit(t, 0);
     a->status = ER_ACTOR_RUNNABLE;
@@ -777,25 +1782,62 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     return;
   }
 
-  if (er_op_is(name, "Sleep")) {
+  if (er_op_is(name, "Sleep") || er_op_is(name, "SleepMs")) {
     ax_assume(argc == 1, "Sleep arity");
-    /* Provisional staging op: a synchronous blocking sleep on the scheduler
-     * thread.  The result is the constant 0 (no external data), so it needs
-     * no event-log entry and replay simply skips the wait.  A non-blocking
-     * timer that parks only this actor is the natural settled version. */
+    bool is_ms = er_op_is(name, "SleepMs");
     if (sys->mode != ER_MODE_REPLAY) {
-      uint64_t secs = pl_nat_u64_clamp(args[0]);
-      struct timespec ts = {.tv_sec = (time_t)secs, .tv_nsec = 0}, rem;
-      er_service_unlock(sys, locked);
-      pl_store_mutator_park(sys->store);
-      while (nanosleep(&ts, &rem) == -1 && errno == EINTR)
-        ts = rem;
-      pl_store_mutator_unpark(sys->store);
-      er_service_relock(sys, locked);
+      uint64_t amount = pl_nat_u64_clamp(args[0]);
+      if (amount > 0) {
+        uint64_t ns;
+        if (is_ms) {
+          ns = amount > UINT64_MAX / UINT64_C(1000000)
+                   ? UINT64_MAX
+                   : amount * UINT64_C(1000000);
+        } else {
+          ns = amount > UINT64_MAX / UINT64_C(1000000000)
+                   ? UINT64_MAX
+                   : amount * UINT64_C(1000000000);
+        }
+        uint64_t now = ax_monotonic_ns();
+        uint64_t deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+        er_async_wait* w = er_async_park(sys, a, NULL, NULL);
+        er_async_set_deadline(w, deadline, er_timer_build_zero, NULL, NULL);
+        return;
+      }
     }
     pl_thread_deposit(t, 0);
     a->status = ER_ACTOR_RUNNABLE;
     er_enqueue(a);
+    return;
+  }
+
+  if (er_op_is(name, "CancelWait")) {
+    ax_assume(argc == 1, "CancelWait arity");
+    er_actor* target = er_handle_get(a, args[0]);
+    bool cancelled = target != NULL && target != a
+                         ? er_async_cancel_live_impl(sys, target, locked)
+                         : false;
+    pl_thread_deposit(t, cancelled ? 1 : 0);
+    a->status = ER_ACTOR_RUNNABLE;
+    er_enqueue(a);
+    return;
+  }
+
+  if (er_net_is_op(name)) {
+    bool parked = false;
+    pl_val net_res = 0;
+    er_service_unlock(sys, locked);
+    bool handled = er_net_service(sys, a, name, argc, args, &parked, &net_res);
+    if (!parked)
+      pl_vpush(t, net_res);
+    er_service_relock(sys, locked);
+    ax_assume(handled, "er_net_is_op matched unhandled op");
+    if (!parked) {
+      net_res = pl_vpop(t);
+      pl_thread_deposit(t, net_res);
+      a->status = ER_ACTOR_RUNNABLE;
+      er_enqueue(a);
+    }
     return;
   }
 
@@ -806,7 +1848,9 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
      * (Recv reads the inbox directly, without a capability lookup). */
     er_capability* cap = er_handle_cap(a, h);
     if (cap != NULL)
-      cap->target = NULL;
+      __atomic_store_n(&cap->target, NULL, __ATOMIC_RELEASE);
+    else
+      (void)er_resource_close_handle(a, h);
     pl_thread_deposit(t, 0);
     a->status = ER_ACTOR_RUNNABLE;
     er_enqueue(a);
@@ -853,6 +1897,7 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
   er_service_relock(sys, locked);
 
   er_msg* mail = a->mbox_head;
+  er_resource* owned = er_actor_detach_scope_locked(a);
   pl_thread* t = a->t;
   pl_heap* heap = a->heap;
   a->status = ER_ACTOR_HALTED;
@@ -864,11 +1909,8 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
   a->reaped = true;
 
   er_service_unlock(sys, locked);
-  while (mail != NULL) {
-    er_msg* next = mail->next;
-    free(mail);
-    mail = next;
-  }
+  er_resource_close_detached_list(owned);
+  er_msg_free_list(mail);
   pl_gc_del_root_source(heap, er_actor_roots, a);
   t->host = NULL;
   t->rplan_no_resources = false;
@@ -890,6 +1932,7 @@ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
     break;
   case PL_RUN_EXN:
     er_crash(a);
+    er_actor_cleanup_on_crash(sys, a, locked);
     pl_gc_trim(a->t);
     break;
   case PL_RUN_BLOCKED:
@@ -905,10 +1948,16 @@ static er_run_reason er_deterministic_run(er_scheduler* sys) {
     (void)pl_store_gc_poll(sys->store);
     pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
+    (void)er_async_pump(sys, false);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
-      if (er_http_idle(sys))
-        continue; /* an http completion made someone runnable */
+      if (er_async_pump(sys, false))
+        continue;
+      if (er_http_outstanding(sys) &&
+          (er_http_idle(sys) || er_async_pump(sys, false)))
+        continue; /* an http or async completion made someone runnable */
+      if (er_async_idle(sys))
+        continue;
       for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
         if (it->status == ER_ACTOR_BLOCKED) {
           pl_store_mutator_leave(sys->store);
@@ -1026,9 +2075,9 @@ static void er_actor_rplan_effect(pl_thread* t) {
     er_mt_bind_locked(w, a);
     return;
   }
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   er_mt_bind_locked(w, a);
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
 }
 
 static void er_mt_release_bound_locked(er_mt_worker* w) {
@@ -1045,7 +2094,8 @@ static void er_mt_release_bound_locked(er_mt_worker* w) {
 
 static void er_mt_maybe_complete_locked(er_mt_executor* ex) {
   if (!ex->running || ex->root != NULL || ex->busy_workers != 0 ||
-      er_mt_has_runnable_spawned_locked(ex) || er_http_outstanding(ex->sys))
+      er_mt_has_runnable_spawned_locked(ex) || er_http_outstanding(ex->sys) ||
+      er_async_outstanding_locked(ex->sys))
     return;
   ex->reason = er_run_reason_locked(ex->sys);
   ex->running = false;
@@ -1057,7 +2107,7 @@ static void* er_mt_worker_main(void* arg) {
   er_mt_executor* ex = w->ex;
   er_scheduler* sys = ex->sys;
   er_current_worker = w;
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   w->holds_mu = true;
   for (;;) {
     if (ex->shutdown)
@@ -1093,29 +2143,47 @@ static void* er_mt_worker_main(void* arg) {
     } else {
       a = ex->root == NULL ? er_dequeue(sys) : er_dequeue_spawned(sys);
       if (a == NULL) {
-        ex->busy_workers++;
-        w->holds_mu = false;
-        pthread_mutex_unlock(&sys->mu);
-        pl_store_mutator_enter(sys->store);
-        pthread_mutex_lock(&sys->mu);
-        bool pumped = er_http_mt_pump(sys);
-        pthread_mutex_unlock(&sys->mu);
-        pl_store_mutator_leave(sys->store);
-        (void)pl_store_gc_poll(sys->store);
-        pthread_mutex_lock(&sys->mu);
-        w->holds_mu = true;
-        ex->busy_workers--;
-        /* We dropped mu even when no pump ran. The controller may have
-         * observed busy_workers, or work may have arrived in that interval. */
-        er_mt_notify_controller_locked(ex);
-        if (pumped) {
-          er_mt_maybe_complete_locked(ex);
+        if (er_async_has_ready_locked(sys) ||
+            (sys->curlm != NULL && !sys->http_pumping &&
+             er_http_outstanding(sys))) {
+          ex->busy_workers++;
+          w->holds_mu = false;
+          er_mu_unlock(sys);
+          pl_store_mutator_enter(sys->store);
+          er_mu_lock(sys);
+          w->holds_mu = true;
+          bool pumped = er_async_pump(sys, true);
+          if (!pumped && er_http_outstanding(sys)) {
+            w->holds_mu = false;
+            pumped = er_http_mt_pump(sys);
+            w->holds_mu = true;
+          }
+          w->holds_mu = false;
+          er_mu_unlock(sys);
+          pl_store_mutator_leave(sys->store);
+          (void)pl_store_gc_poll(sys->store);
+          er_mu_lock(sys);
+          w->holds_mu = true;
+          ex->busy_workers--;
+          /* We dropped mu even when no pump ran. The controller may have
+           * observed busy_workers, or work may have arrived in that interval.
+           */
           er_mt_notify_controller_locked(ex);
-          continue;
+          if (pumped) {
+            er_mt_maybe_complete_locked(ex);
+            er_mt_notify_controller_locked(ex);
+            continue;
+          }
         }
         er_mt_maybe_complete_locked(ex);
-        if (ex->running && sys->qhead == NULL)
-          pthread_cond_wait(&sys->cv, &sys->mu);
+        if (ex->running && sys->qhead == NULL &&
+            !er_async_has_ready_locked(sys)) {
+          uint64_t wait_ms = 0;
+          if (er_async_next_timeout_ms_locked(sys, &wait_ms))
+            (void)ax_cond_timedwait_ms(&sys->cv, &sys->mu, wait_ms);
+          else
+            pthread_cond_wait(&sys->cv, &sys->mu);
+        }
         continue;
       }
       ax_assume(!a->adopted, "er_mt_executor_run: adopted actors run under "
@@ -1127,17 +2195,17 @@ static void* er_mt_worker_main(void* arg) {
 
     ex->busy_workers++;
     w->holds_mu = false;
-    pthread_mutex_unlock(&sys->mu);
+    er_mu_unlock(sys);
     pl_store_mutator_enter(sys->store);
     pl_run_status s = pl_thread_run(a->t, sys->cfg.quantum);
-    pthread_mutex_lock(&sys->mu);
+    er_mu_lock(sys);
     w->holds_mu = true;
     er_step(sys, a, s, true);
     w->holds_mu = false;
-    pthread_mutex_unlock(&sys->mu);
+    er_mu_unlock(sys);
     pl_store_mutator_leave(sys->store);
     (void)pl_store_gc_poll(sys->store);
-    pthread_mutex_lock(&sys->mu);
+    er_mu_lock(sys);
     w->holds_mu = true;
     ex->busy_workers--;
     if (w->role == ER_MT_BOUND && w->actor == a &&
@@ -1147,7 +2215,7 @@ static void* er_mt_worker_main(void* arg) {
     er_mt_notify_controller_locked(ex);
   }
   w->holds_mu = false;
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
   er_current_worker = NULL;
   return NULL;
 }
@@ -1171,13 +2239,13 @@ er_mt_executor* er_mt_executor_new(er_scheduler* sys, er_mt_config cfg) {
   ax_assume(pthread_cond_init(&ex->controller_cv, NULL) == 0,
             "pthread_cond_init");
 
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   ax_assume(sys->mt == NULL,
             "er_mt_executor_new: scheduler already has an MT executor");
   sys->mt = ex;
   for (uint32_t i = 0; i < ex->workers; i++)
     er_mt_spawn_general_locked(ex);
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
   return ex;
 }
 
@@ -1185,17 +2253,17 @@ void er_mt_executor_free(er_mt_executor* ex) {
   if (ex == NULL)
     return;
   er_scheduler* sys = ex->sys;
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   ax_assume(!ex->entered && !ex->running && ex->busy_workers == 0,
             "er_mt_executor_free: executor is running");
   ex->shutdown = true;
   er_mt_wake_all_locked(ex);
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
 
   for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next)
     ax_assume(pthread_join(w->thread, NULL) == 0, "pthread_join");
 
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next) {
     if (w->actor == NULL)
       continue;
@@ -1213,7 +2281,7 @@ void er_mt_executor_free(er_mt_executor* ex) {
   }
   ax_assume(sys->mt == ex, "executor detached from scheduler");
   sys->mt = NULL;
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
 
   for (er_mt_worker* w = ex->worker_head; w != NULL;) {
     er_mt_worker* next = w->next;
@@ -1231,7 +2299,7 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   ax_assume(sys->mode == ER_MODE_LIVE,
             "er_mt_executor_run: record/replay requires the deterministic "
             "executor");
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_run: executor already running");
   ex->entered = true;
@@ -1244,7 +2312,7 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
     pthread_cond_wait(&ex->controller_cv, &sys->mu);
   er_run_reason out = ex->reason;
   ex->entered = false;
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
   return out;
 }
 #else
@@ -1279,7 +2347,9 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
 
 /* Abandon the root's parked continuation: unwind to the watermarks the
  * arming recorded, so the embedder can re-arm the thread cleanly. */
-static void er_root_unwind(er_actor* root) {
+static void er_root_unwind(er_actor* root, bool locked) {
+  er_async_cancel_actor_impl(root->sys, root, locked);
+  root->wait_kind = ER_WAIT_NONE;
   pl_thread_abandon(root->t);
   root->status = ER_ACTOR_RUNNABLE;
 }
@@ -1294,12 +2364,18 @@ static er_drive_status er_deterministic_drive(er_scheduler* sys,
     (void)pl_store_gc_poll(sys->store);
     pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
+    (void)er_async_pump(sys, false);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
-      if (er_http_idle(sys))
-        continue; /* an http completion made someone runnable */
+      if (er_async_pump(sys, false))
+        continue;
+      if (er_http_outstanding(sys) &&
+          (er_http_idle(sys) || er_async_pump(sys, false)))
+        continue; /* an http or async completion made someone runnable */
+      if (er_async_idle(sys))
+        continue;
       /* root is parked on Recv and nothing runnable can ever wake it */
-      er_root_unwind(root);
+      er_root_unwind(root, false);
       pl_store_mutator_leave(sys->store);
       return ER_DRIVE_DEADLOCK;
     }
@@ -1320,7 +2396,7 @@ static er_drive_status er_deterministic_drive(er_scheduler* sys,
     case PL_RUN_BLOCKED:
       er_service(sys, a, false);
       if (a->status == ER_ACTOR_CRASHED) {
-        er_root_unwind(root); /* the embedder owns its fate */
+        er_root_unwind(root, false); /* the embedder owns its fate */
         pl_store_mutator_leave(sys->store);
         return ER_DRIVE_EXN; /* exn slots set by the service */
       }
@@ -1349,7 +2425,7 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
 
   er_drive_status out = ER_DRIVE_DEADLOCK;
   bool gc2_active = false;
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_drive: executor already running");
   ex->entered = true;
@@ -1360,12 +2436,12 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
   er_mt_wake_all_locked(ex);
   for (;;) {
     if (root->status == ER_ACTOR_RUNNABLE) {
-      pthread_mutex_unlock(&sys->mu);
+      er_mu_unlock(sys);
       (void)pl_store_gc_poll(sys->store);
       pl_store_mutator_enter(sys->store);
       gc2_active = true;
       pl_run_status s = pl_thread_run(root->t, sys->cfg.root_quantum);
-      pthread_mutex_lock(&sys->mu);
+      er_mu_lock(sys);
       switch (s) {
       case PL_RUN_YIELDED:
         root->status = ER_ACTOR_RUNNABLE;
@@ -1379,37 +2455,39 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       case PL_RUN_BLOCKED:
         er_service(sys, root, true);
         if (root->status == ER_ACTOR_CRASHED) {
-          er_root_unwind(root);
+          er_root_unwind(root, true);
           out = ER_DRIVE_EXN;
           goto done;
         }
         break;
       }
-      pthread_mutex_unlock(&sys->mu);
+      er_mu_unlock(sys);
       pl_store_mutator_leave(sys->store);
       gc2_active = false;
-      pthread_mutex_lock(&sys->mu);
+      er_mu_lock(sys);
       continue;
     }
 
     if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
-        !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys)) {
-      pthread_mutex_unlock(&sys->mu);
+        !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys) &&
+        !er_async_outstanding_locked(sys)) {
+      er_mu_unlock(sys);
       pl_store_mutator_enter(sys->store);
       gc2_active = true;
-      pthread_mutex_lock(&sys->mu);
+      er_mu_lock(sys);
       /* Injection or worker progress may have changed the predicate while
        * we entered the mutator scope, including across a GC handshake. */
       if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
-          !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys)) {
-        er_root_unwind(root);
+          !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys) &&
+          !er_async_outstanding_locked(sys)) {
+        er_root_unwind(root, true);
         out = ER_DRIVE_DEADLOCK;
         goto done;
       }
-      pthread_mutex_unlock(&sys->mu);
+      er_mu_unlock(sys);
       pl_store_mutator_leave(sys->store);
       gc2_active = false;
-      pthread_mutex_lock(&sys->mu);
+      er_mu_lock(sys);
       continue;
     }
 
@@ -1418,9 +2496,9 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
 
 done:
   if (gc2_active) {
-    pthread_mutex_unlock(&sys->mu);
+    er_mu_unlock(sys);
     pl_store_mutator_leave(sys->store);
-    pthread_mutex_lock(&sys->mu);
+    er_mu_lock(sys);
   }
   ex->running = false;
   er_mt_wake_all_locked(ex);
@@ -1428,7 +2506,7 @@ done:
     pthread_cond_wait(&ex->controller_cv, &sys->mu);
   ex->root = NULL;
   ex->entered = false;
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
   return out;
 }
 #else
@@ -1707,11 +2785,11 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload) {
   ax_assume(pl_is_nat63(payload) || pl_store_owns(sys->store, payload),
             "er_scheduler_inject: payload must be a nat63 or store-resident");
 #ifndef ENKI_WASM
-  pthread_mutex_lock(&sys->mu);
+  er_mu_lock(sys);
 #endif
   if (to->status == ER_ACTOR_HALTED || to->status == ER_ACTOR_CRASHED) {
 #ifndef ENKI_WASM
-    pthread_mutex_unlock(&sys->mu);
+    er_mu_unlock(sys);
 #endif
     pl_store_mutator_leave(sys->store);
     return; /* a Chan nobody reads (reaver: send succeeds silently) */
@@ -1732,9 +2810,9 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload) {
                   memcmp(e->data, buf, (size_t)n) == 0,
               "er_log: replay divergence at a host injection");
   }
-  er_deliver(to, payload, 0, NULL);
+  er_deliver(to, payload, 0, NULL, true);
 #ifndef ENKI_WASM
-  pthread_mutex_unlock(&sys->mu);
+  er_mu_unlock(sys);
 #endif
   pl_store_mutator_leave(sys->store);
 }

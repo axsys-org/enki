@@ -220,6 +220,8 @@ static bool save_collect_direct(save_ctx* c, pl_val v, pl_val** out,
         return false;
     return true;
   }
+  case PL_TAG_HANDLE:
+    return save_error(c, "cannot serialize opaque handle");
   default:
     return save_error(c, "Save encountered non-normal tag 0x%llx",
                       (unsigned long long)pl_tag(v));

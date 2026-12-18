@@ -722,6 +722,7 @@ static void er_http_unlink_inflight(er_scheduler* sys, er_http_xfer* x) {
 
 static void er_http_park(er_scheduler* sys, er_actor* a, er_http_xfer* x) {
   a->http = x;
+  a->wait_kind = ER_WAIT_HTTP;
   a->status = ER_ACTOR_BLOCKED;
   x->next_inflight = sys->http_inflight;
   sys->http_inflight = x;
@@ -736,6 +737,7 @@ static void er_http_resume(er_scheduler* sys, er_actor* a, const uint8_t* data,
   pl_thread_deposit(a->t, res);
   if (a->http != NULL) {
     a->http = NULL;
+    a->wait_kind = ER_WAIT_NONE;
     sys->http_parked_n--;
   }
   a->status = ER_ACTOR_RUNNABLE;
@@ -1049,6 +1051,11 @@ size_t er_http_inflight_count(const er_scheduler* sys) {
   return sys->http_inflight_n;
 }
 
+void er_http_wakeup(er_scheduler* sys) {
+  if (sys->curlm != NULL)
+    (void)curl_multi_wakeup(sys->curlm);
+}
+
 /*
  * MT executors (LIVE only): one worker at a time owns the CURLM,
  * releases sys->mu around a bounded curl_multi_poll, then harvests and
@@ -1089,8 +1096,19 @@ static void er_http_wait_for_done(er_scheduler* sys) {
     er_http_harvest(sys);
     if (sys->http_done_head != NULL)
       break;
+    int poll_ms = 1000;
+    pthread_mutex_lock(&sys->mu);
+    if (er_async_has_ready_locked(sys)) {
+      pthread_mutex_unlock(&sys->mu);
+      break;
+    }
+    uint64_t async_ms = 0;
+    if (er_async_next_timeout_ms_locked(sys, &async_ms) &&
+        async_ms < (uint64_t)poll_ms)
+      poll_ms = (int)async_ms;
+    pthread_mutex_unlock(&sys->mu);
     pl_store_mutator_park(sys->store);
-    curl_multi_poll(sys->curlm, NULL, 0, 1000, NULL);
+    curl_multi_poll(sys->curlm, NULL, 0, poll_ms, NULL);
     pl_store_mutator_unpark(sys->store);
   }
 }
@@ -1146,8 +1164,10 @@ bool er_http_idle(er_scheduler* sys) {
 void er_http_teardown(er_scheduler* sys) {
   for (er_http_xfer* x = sys->http_inflight; x != NULL;) {
     er_http_xfer* next = x->next_inflight;
-    if (x->actor != NULL && x->actor->http == x)
+    if (x->actor != NULL && x->actor->http == x) {
       x->actor->http = NULL;
+      x->actor->wait_kind = ER_WAIT_NONE;
+    }
     er_http_xfer_free(sys, x);
     x = next;
   }
@@ -1155,8 +1175,10 @@ void er_http_teardown(er_scheduler* sys) {
   sys->http_inflight_n = 0;
   for (er_http_xfer* x = sys->http_done_head; x != NULL;) {
     er_http_xfer* next = x->next_done;
-    if (x->actor != NULL && x->actor->http == x)
+    if (x->actor != NULL && x->actor->http == x) {
       x->actor->http = NULL;
+      x->actor->wait_kind = ER_WAIT_NONE;
+    }
     er_http_xfer_free(sys, x);
     x = next;
   }

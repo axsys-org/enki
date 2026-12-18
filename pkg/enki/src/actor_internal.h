@@ -16,15 +16,88 @@
 #include "plan/heap.h"
 #include "plan/value.h"
 
+typedef enum {
+  ER_CAP_ACTOR = 0,
+  ER_CAP_RESOURCE_OWNED = 1,
+  ER_CAP_RESOURCE_SHARED = 2,
+} er_cap_kind;
+
+typedef struct er_cap_item {
+  er_cap_kind kind;
+  union {
+    er_actor* actor;
+    er_resource* res;
+  };
+} er_cap_item;
+
 typedef struct er_msg {
   pl_val payload; /* nat63 or store-resident; strong GC2 root */
   struct er_msg* next;
   uint32_t ncaps;
-  er_actor* caps[]; /* actor refs, translated at send */
+  er_cap_item caps[]; /* actor refs or resource ownership/shares */
 } er_msg;
+
+typedef enum {
+  ER_WAIT_NONE = 0,
+  ER_WAIT_RECV,
+  ER_WAIT_HTTP,
+  ER_WAIT_ASYNC,
+} er_wait_kind;
+
+typedef enum {
+  ER_RES_OWNED = 0,
+  ER_RES_SHARED = 1,
+} er_resource_ownership;
+
+struct er_resource {
+  uint64_t scope;
+  const void* kind;
+  void* state;
+  er_resource_close_fn close_fn;
+  er_resource_drop_fn drop_fn;
+  er_resource_ownership ownership;
+  uint32_t refs;
+  bool closed;
+  bool admin_revoked;
+  /* Protected by sys->mu while attached to an actor scope or sys->shared_res */
+  er_actor* owner;
+  struct er_resource* scope_prev;
+  struct er_resource* scope_next;
+  bool in_scope;
+};
+
+struct er_async_wait {
+  er_scheduler* sys;
+  er_actor* actor;
+  er_async_cancel_fn cancel;
+  void* cancel_ctx;
+  er_async_build_fn cancel_build;
+  er_async_drop_fn cancel_drop;
+  void* cancel_result_ctx;
+  er_async_build_fn build;
+  er_async_drop_fn drop_result;
+  void* result_ctx;
+  bool has_deadline;
+  uint64_t deadline_ns;
+  er_async_build_fn timeout_build;
+  er_async_drop_fn timeout_drop;
+  void* timeout_ctx;
+  er_resource* bound_res;
+  er_async_build_fn revoke_build;
+  er_async_drop_fn revoke_drop;
+  void* revoke_ctx;
+  uint32_t refs;
+  bool completed;
+  bool canceled;
+  bool active;
+  struct er_async_wait* next_active;
+  struct er_async_wait* prev_active;
+  struct er_async_wait* next_done;
+};
 
 typedef struct er_http_xfer er_http_xfer; /* http.c */
 typedef struct er_mt_worker er_mt_worker;
+typedef struct er_net_device er_net_device; /* net_abi.c */
 
 struct er_actor {
   er_scheduler* sys;
@@ -32,15 +105,18 @@ struct er_actor {
   pl_heap* heap;
   pl_thread* t;
   er_actor_status status;
+  er_wait_kind wait_kind;
   bool started;
   bool adopted;      /* embedder-owned thread/heap; never HALTED, never freed */
   er_msg* mbox_head; /* arrival-order FIFO (matches reaver's Chan) */
   er_msg* mbox_tail;
-  pl_val self_handle;  /* rooted wormhole; 0 remains a legacy self alias */
-  er_http_xfer* http;  /* non-NULL: parked on a Fetch, not on Recv */
-  bool effectful;      /* has initiated a descriptor-marked host effect */
-  er_mt_worker* owner; /* dedicated MT worker after the first effect */
-  bool reaped;         /* halted: thread, heap, mailbox and self handle freed */
+  pl_val self_handle;        /* rooted handle; 0 remains a legacy self alias */
+  er_http_xfer* http;        /* non-NULL iff wait_kind == ER_WAIT_HTTP */
+  er_async_wait* async_wait; /* non-NULL iff wait_kind == ER_WAIT_ASYNC */
+  er_resource* scope_head;   /* actor-owned resources, closed on exit */
+  bool effectful;            /* has initiated a descriptor-marked host effect */
+  er_mt_worker* owner;       /* dedicated MT worker after the first effect */
+  bool reaped;               /* halted: thread, heap, mailbox and self freed */
   pl_val result; /* a reaped actor's result, store-resident (a GC2 root) */
   er_actor* qnext;
   er_actor* all_next;
@@ -101,7 +177,16 @@ struct er_scheduler {
   er_http_xfer* http_done_tail;
   size_t http_parked_n; /* actors awaiting a fetch (incl. replay) */
   bool http_pumping;    /* MT executors: single CURLM owner */
-  er_mt_executor* mt;   /* at most one persistent MT executor */
+
+  /* Generalized async waits, timers, and scheduler-scoped shared resources. */
+  er_async_wait* async_active_head;
+  er_async_wait* async_done_head;
+  er_async_wait* async_done_tail;
+  size_t async_inflight_n;
+  er_resource* shared_res_head;
+  er_net_device* net;
+
+  er_mt_executor* mt; /* at most one persistent MT executor */
 };
 
 typedef enum {
@@ -146,6 +231,14 @@ void er_enqueue(er_actor* a);
 void er_crash_msg(er_actor* a, const char* msg);
 const er_event* er_replay_next(er_scheduler* sys);
 uint64_t er_mote(const char* s);
+bool er_async_has_ready_locked(const er_scheduler* sys);
+bool er_async_next_timeout_ms_locked(const er_scheduler* sys, uint64_t* out_ms);
+void er_resource_retain(er_resource* res);
+void er_resource_release(er_resource* res);
+er_resource_status er_resource_lookup_retain(const er_actor* a, pl_val handle,
+                                             const void* kind,
+                                             er_resource** out_res);
+bool er_resource_is_alive(const er_resource* res);
 
 /* ── The HTTP driver (http.c) ──────────────────────────────────────────── */
 
@@ -170,6 +263,9 @@ bool er_http_idle(er_scheduler* sys);
 /* Any transfers inflight, completions undeposited, or actors parked? */
 bool er_http_outstanding(const er_scheduler* sys);
 
+/* Wake a thread blocked in curl_multi_poll (thread-safe). */
+void er_http_wakeup(er_scheduler* sys);
+
 /* MT executors: single-owner bounded pump with sys->mu dropped around
  * the curl wait.  True = this call pumped (re-check the queue and call
  * again); false = someone else owns it or there is no http work. */
@@ -178,5 +274,15 @@ bool er_http_mt_pump(er_scheduler* sys);
 /* Abort every transfer and destroy the multi handle (scheduler free).
  * Nothing is deposited and nothing is logged. */
 void er_http_teardown(er_scheduler* sys);
+
+/* ── Shrine network I/O device (net_abi.c / net_stream.c) ──────────────── */
+
+/* Returns true if `name` is a Shrine network op handled by net_abi.c.
+ * When `*parked_out` is false, `*result_out` holds the immediate PLAN result
+ * value built in `a->t`'s heap.  Called WITHOUT sys->mu held. */
+bool er_net_is_op(pl_val name);
+bool er_net_service(er_scheduler* sys, er_actor* a, pl_val name, uint32_t argc,
+                    const pl_val* args, bool* parked_out, pl_val* result_out);
+void er_net_teardown(er_scheduler* sys);
 
 #endif

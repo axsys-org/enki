@@ -12,6 +12,7 @@
   libsodium,
   libblake3,
   secp256k1,
+  libwebsockets,
   python3,
   criterion,
   compiler,
@@ -45,6 +46,7 @@ stdenv.mkDerivation {
     libsodium
     libblake3
     secp256k1
+    libwebsockets
     criterion
   ];
 
