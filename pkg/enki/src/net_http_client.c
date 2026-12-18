@@ -65,6 +65,7 @@ void er_net_http_client_teardown(er_net_device* dev) {
 #include <openssl/x509v3.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -241,8 +242,8 @@ struct er_http_outgoing {
   er_stream_core* req_tx;
   uint64_t tx_body_sent;
   bool tx_final_chunk_queued;
-  bool tx_done;
-  bool tx_failed;
+  _Atomic bool tx_done;
+  _Atomic bool tx_failed;
   bool req_tx_closed_or_aborted;
 
   /* Response RX state */
@@ -271,7 +272,7 @@ struct er_http_outgoing {
   size_t rx_pending_off;
   size_t rx_pending_cap;
   er_stream_core* resp_rx;
-  bool rx_done;
+  _Atomic bool rx_done;
   bool rx_stopped_atomic; /* atomic */
   bool rx_eof_pending;
   bool rx_reset_pending;
