@@ -77,6 +77,11 @@ struct er_async_wait {
   er_async_build_fn build;
   er_async_drop_fn drop_result;
   void* result_ctx;
+  bool mail_interrupt;
+#ifndef ENKI_WASM
+  size_t fd_key; /* borrowed descriptor token + 1, held to last wait ref */
+  int fd;
+#endif
   bool has_deadline;
   uint64_t deadline_ns;
   er_async_build_fn timeout_build;
@@ -114,8 +119,6 @@ struct er_actor {
   er_http_xfer* http;        /* non-NULL iff wait_kind == ER_WAIT_HTTP */
   er_async_wait* async_wait; /* non-NULL iff wait_kind == ER_WAIT_ASYNC */
   er_resource* scope_head;   /* actor-owned resources, closed on exit */
-  bool effectful;            /* has initiated a descriptor-marked host effect */
-  er_mt_worker* owner;       /* dedicated MT worker after the first effect */
   bool reaped;               /* halted: thread, heap, mailbox and self freed */
   pl_val result; /* a reaped actor's result, store-resident (a GC2 root) */
   er_actor* qnext;
@@ -154,6 +157,11 @@ struct er_scheduler {
   pl_store* store;
   er_config cfg;
 #ifndef ENKI_WASM
+  size_t fd_count;
+  struct pollfd* fds;
+  er_async_wait** readers;
+  bool polling;
+  uint64_t polled_ms;
   pthread_mutex_t mu;
   pthread_cond_t cv;
 #endif
@@ -183,6 +191,7 @@ struct er_scheduler {
   er_async_wait* async_done_head;
   er_async_wait* async_done_tail;
   size_t async_inflight_n;
+  uint64_t earliest_ns; /* lower bound, refreshed on expiry */
   er_resource* shared_res_head;
   er_net_device* net;
 
@@ -191,19 +200,19 @@ struct er_scheduler {
 
 typedef enum {
   ER_MT_GENERAL = 0, /* draws actors from the shared run queue */
-  ER_MT_BOUND,       /* runs exactly one effectful actor */
+  ER_MT_BLOCKING,    /* replaced for the current host call */
   ER_MT_SPARE,       /* retained for the next general-worker replacement */
 } er_mt_worker_role;
 
 struct er_mt_worker {
+  void (*call)(void*);
+  void* context;
   er_mt_executor* ex;
 #ifndef ENKI_WASM
   pthread_t thread;
   pthread_cond_t cv;
 #endif
   er_mt_worker_role role;
-  er_actor* actor;
-  bool ready;    /* bound actor is runnable but not in an active slice */
   bool holds_mu; /* this worker currently owns ex->sys->mu */
   er_mt_worker* next;
 };
@@ -217,10 +226,10 @@ struct er_mt_executor {
 #endif
   er_mt_worker* worker_head;
   size_t general_workers;
-  size_t ready_bound;  /* runnable actors on private worker queues */
   size_t busy_workers; /* outside sys->mu in an actor slice or CURLM pump */
   bool entered;        /* a run/drive API call is in progress */
   bool running;        /* workers may execute this generation */
+  bool resident;       /* stay available for future host injections */
   bool shutdown;
   er_run_reason reason;
 };

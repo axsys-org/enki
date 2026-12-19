@@ -10,6 +10,8 @@
 #ifndef ENKI_WASM
 #include <pthread.h>
 #include <unistd.h>
+#include <poll.h>
+#include "axsys/fd.h"
 #endif
 
 #include "actor_internal.h"
@@ -23,6 +25,7 @@
 #include "axsys/allocator.h"
 #include "plan/nat.h"
 #include "plan/rplan.h"
+#include "plan/store.h"
 
 /* Defined with the event-log helpers below; ReadFolder service appears in
  * the scheduler section above that implementation. */
@@ -90,7 +93,7 @@ static void er_mu_leave(er_scheduler* sys, bool acquired) {
  *   - CloseHandle of an unknown handle is a silent no-op (IntMap.delete).
  *   - Recv responds [msg, capsRow]; the empty row is nat 0 (valRow []).
  *   - Cap rows accept live wormholes (or legacy self 0); invalid caps
- *     are an error. Actor handles have no normal form and cannot be saved.
+ *     are an error. Handles can travel as data but cannot be saved.
  */
 
 #define ER_DEFAULT_QUANTUM    4096
@@ -169,6 +172,7 @@ er_scheduler* er_scheduler_new(pl_store* store, er_config cfg) {
   static uint64_t next_scope;
   sys->scope = __atomic_add_fetch(&next_scope, 1, __ATOMIC_RELAXED);
   ax_assume(sys->scope != 0, "capability scope exhausted");
+  sys->earliest_ns = UINT64_MAX;
   sys->store = store;
   sys->cfg = cfg;
   if (sys->cfg.quantum == 0) {
@@ -220,6 +224,8 @@ static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
   a->adopted = adopted;
   pl_gc_add_root_source(heap, er_actor_roots, a);
   a->self_handle = er_actor_handle(a, a);
+  if (!adopted)
+    heap->gc2_owned_roots = 2;
   if (sys->all_tail != NULL)
     sys->all_tail->all_next = a;
   else
@@ -277,6 +283,8 @@ void er_scheduler_free(er_scheduler* sys) {
   }
   er_net_teardown(sys);
 #ifndef ENKI_WASM
+  ax_arrfree(sys->fds);
+  ax_arrfree(sys->readers);
   pthread_cond_destroy(&sys->cv);
   pthread_mutex_destroy(&sys->mu);
 #endif
@@ -319,21 +327,13 @@ static bool er_trace(void) {
   return on;
 }
 
+static void er_lend_heap(er_actor* a) {
+  if (a->heap->gc2_owned_roots == a->heap->nroots)
+    pl_gc_freeze(a->heap);
+}
+
 void er_enqueue(er_actor* a) {
-#ifndef ENKI_WASM
-  if (a->owner != NULL) {
-    if (er_trace())
-      fprintf(stderr, "[trace] wake-bound actor=%llu\n",
-              (unsigned long long)a->id);
-    ax_assume(a->qnext == NULL, "er_enqueue: bound actor is globally queued");
-    if (!a->owner->ready) {
-      a->owner->ready = true;
-      a->owner->ex->ready_bound++;
-    }
-    pthread_cond_signal(&a->owner->cv);
-    return;
-  }
-#endif
+  er_lend_heap(a);
   if (er_trace())
     fprintf(stderr, "[trace] enqueue actor=%llu\n", (unsigned long long)a->id);
 #ifndef ENKI_WASM
@@ -779,6 +779,10 @@ static void er_async_unlink_active_locked(er_scheduler* sys, er_async_wait* w) {
     w->next_active->prev_active = w->prev_active;
   w->prev_active = w->next_active = NULL;
   w->active = false;
+#ifndef ENKI_WASM
+  if (w->fd_key)
+    sys->fd_count--;
+#endif
 }
 
 static void er_async_push_done_locked(er_scheduler* sys, er_async_wait* w) {
@@ -818,6 +822,10 @@ void er_async_wait_release(er_async_wait* wait) {
       wait->revoke_drop(wait->revoke_ctx);
     if (wait->bound_res != NULL)
       er_resource_release(wait->bound_res);
+#ifndef ENKI_WASM
+    if (wait->fd_key)
+      (void)ax_fd_release(wait->fd_key - 1);
+#endif
     free(wait);
   }
 }
@@ -857,8 +865,10 @@ static er_async_wait* er_async_park_internal(er_scheduler* sys, er_actor* a,
     sys->async_active_head->prev_active = w;
   sys->async_active_head = w;
   sys->async_inflight_n++;
-  if (w->has_deadline)
+  if (w->has_deadline && w->deadline_ns < sys->earliest_ns) {
+    sys->earliest_ns = w->deadline_ns;
     er_async_wake_scheduler_locked(sys);
+  }
   er_mu_leave(sys, acq);
   return w;
 }
@@ -937,6 +947,8 @@ void er_async_set_deadline(er_async_wait* wait, uint64_t deadline_ns,
   if (!wait->completed && !wait->canceled) {
     wait->has_deadline = true;
     wait->deadline_ns = deadline_ns;
+    if (deadline_ns < sys->earliest_ns)
+      sys->earliest_ns = deadline_ns;
     wait->timeout_build = on_timeout;
     wait->timeout_drop = drop_timeout;
     wait->timeout_ctx = timeout_ctx;
@@ -1002,37 +1014,110 @@ static bool er_async_outstanding_locked(const er_scheduler* sys) {
 
 bool er_async_next_timeout_ms_locked(const er_scheduler* sys,
                                      uint64_t* out_ms) {
-  bool found = false;
-  uint64_t earliest = 0;
-  for (const er_async_wait* w = sys->async_active_head; w != NULL;
-       w = w->next_active) {
-    if (!w->has_deadline)
-      continue;
-    if (!found || w->deadline_ns < earliest) {
-      earliest = w->deadline_ns;
-      found = true;
-    }
-  }
-  if (!found)
+  if (sys->earliest_ns == UINT64_MAX)
     return false;
   uint64_t now = ax_monotonic_ns();
-  if (earliest <= now)
-    *out_ms = 0;
-  else
-    *out_ms = (earliest - now + UINT64_C(999999)) / UINT64_C(1000000);
+  uint64_t ns = sys->earliest_ns <= now ? 0 : sys->earliest_ns - now;
+  *out_ms = ns / 1000000 + (ns % 1000000 != 0);
   return true;
 }
 
 bool er_async_has_ready_locked(const er_scheduler* sys) {
-  if (sys->async_done_head != NULL)
-    return true;
-  uint64_t now = ax_monotonic_ns();
-  for (const er_async_wait* w = sys->async_active_head; w != NULL;
-       w = w->next_active)
-    if (w->has_deadline && w->deadline_ns <= now)
-      return true;
-  return false;
+  return sys->async_done_head != NULL ||
+         (sys->earliest_ns != UINT64_MAX && sys->earliest_ns <= ax_monotonic_ns());
 }
+
+#ifndef ENKI_WASM
+/* Keep submillisecond precision for absolute animation deadlines. */
+static void er_async_sleep_locked(er_scheduler* sys) {
+  uint64_t ns = sys->earliest_ns;
+  if (ns == UINT64_MAX) {
+    pthread_cond_wait(&sys->cv, &sys->mu);
+    return;
+  }
+#ifdef __APPLE__
+  uint64_t now = ax_monotonic_ns();
+  ns = ns <= now ? 0 : ns - now;
+#endif
+  struct timespec deadline = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
+#ifdef __APPLE__
+  (void)pthread_cond_timedwait_relative_np(&sys->cv, &sys->mu, &deadline);
+#elif defined(__linux__)
+  (void)pthread_cond_clockwait(&sys->cv, &sys->mu, CLOCK_MONOTONIC, &deadline);
+#else
+  uint64_t ms;
+  if (er_async_next_timeout_ms_locked(sys, &ms))
+    (void)ax_cond_timedwait_ms(&sys->cv, &sys->mu, ms);
+#endif
+}
+
+static pl_val er_wait_result(pl_thread* t, void* ctx, bool* is_exn) {
+  AX_UNUSED(t);
+  *is_exn = false;
+  return (uintptr_t)ctx;
+}
+
+static pl_val er_tick(pl_thread* t, void* ctx, bool* is_exn) {
+  AX_UNUSED(t);
+  AX_UNUSED(ctx);
+  *is_exn = false;
+  return ax_monotonic_ns();
+}
+
+/* Poll only borrowed descriptor interests. A retained token keeps the fd
+ * valid across cancellation. Timer and delivery races all settle through
+ * the shared async completion queue. */
+static bool er_wait_pump(er_scheduler* sys, bool locked, bool idle) {
+  if (!sys->fd_count || sys->polling)
+    return false;
+  uint64_t now = ax_monotonic_ns();
+  if (!idle && sys->polled_ms == now / 1000000)
+    return false;
+  sys->polled_ms = now / 1000000;
+  sys->polling = true;
+  ax_arrsetlen(sys->fds, sys->fd_count);
+  ax_arrsetlen(sys->readers, sys->fd_count);
+  size_t count = 0;
+  for (er_async_wait* w = sys->async_active_head; w; w = w->next_active) {
+    if (!w->fd_key)
+      continue;
+    er_async_wait_retain(w);
+    sys->readers[count] = w;
+    sys->fds[count++] = (struct pollfd){.fd = w->fd, .events = POLLIN};
+  }
+  uint64_t timeout = idle && sys->earliest_ns > now ? sys->earliest_ns - now : 0;
+  if (timeout > 4000000)
+    timeout = 4000000;
+  if (timeout) {
+    if (locked)
+      er_mu_unlock(sys);
+    pl_store_mutator_park(sys->store);
+  }
+#ifdef __linux__
+  struct timespec delay = {.tv_nsec = (long)timeout};
+  int rc = ppoll(sys->fds, count, &delay, NULL);
+#else
+  int rc = poll(sys->fds, count, (int)((timeout + 999999) / 1000000));
+#endif
+  if (timeout) {
+    pl_store_mutator_unpark(sys->store);
+    if (locked)
+      er_mu_lock(sys);
+  }
+  for (size_t i = 0; i < count; i++) {
+    er_async_wait* w = sys->readers[i];
+    if (rc > 0 && sys->fds[i].revents) {
+      uintptr_t result = sys->fds[i].revents & POLLNVAL ? 3 : 1;
+      (void)er_async_complete(w, er_wait_result, NULL, (void*)result);
+    }
+    er_async_wait_release(w);
+  }
+  sys->polling = false;
+  return true;
+}
+#else
+#define er_wait_pump(sys, locked, idle) false
+#endif
 
 static void er_async_revoke_resource_locked(er_scheduler* sys, er_resource* res,
                                             er_async_cancel_fn** cancels,
@@ -1063,7 +1148,12 @@ static void er_async_revoke_resource_locked(er_scheduler* sys, er_resource* res,
 static void er_async_expire_timers_locked(er_scheduler* sys,
                                           er_async_cancel_fn** cancels,
                                           void*** cancel_ctxs) {
+  if (sys->earliest_ns == UINT64_MAX)
+    return;
   uint64_t now = ax_monotonic_ns();
+  if (now < sys->earliest_ns)
+    return;
+  sys->earliest_ns = UINT64_MAX;
   for (er_async_wait* w = sys->async_active_head; w != NULL;) {
     er_async_wait* next = w->next_active;
     if (w->has_deadline && w->deadline_ns <= now && !w->completed &&
@@ -1082,6 +1172,8 @@ static void er_async_expire_timers_locked(er_scheduler* sys,
       }
       er_async_unlink_active_locked(sys, w);
       er_async_push_done_locked(sys, w);
+    } else if (w->has_deadline && w->deadline_ns < sys->earliest_ns) {
+      sys->earliest_ns = w->deadline_ns;
     }
     w = next;
   }
@@ -1227,16 +1319,14 @@ static bool er_async_idle(er_scheduler* sys) {
   while (er_async_outstanding_locked(sys)) {
     if (er_async_has_ready_locked(sys)) {
       er_mu_unlock(sys);
-      return er_async_pump(sys, false);
+      if (er_async_pump(sys, false))
+        return true;
+      er_mu_lock(sys);
+      continue;
     }
-    uint64_t wait_ms = 0;
-    bool has_to = er_async_next_timeout_ms_locked(sys, &wait_ms);
     pl_store_mutator_blocking(sys->store);
     pl_store_mutator_park(sys->store);
-    if (has_to)
-      (void)ax_cond_timedwait_ms(&sys->cv, &sys->mu, wait_ms);
-    else
-      pthread_cond_wait(&sys->cv, &sys->mu);
+    er_async_sleep_locked(sys);
     er_mu_unlock(sys);
     pl_store_mutator_unpark(sys->store);
     er_mu_lock(sys);
@@ -1386,7 +1476,11 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
   else
     to->mbox_head = m;
   to->mbox_tail = m;
-  /* Only a Recv-blocked actor wakes on mail; http/async waits just queue it. */
+#ifndef ENKI_WASM
+  if (to->async_wait && to->async_wait->mail_interrupt)
+    (void)er_async_cancel_live_impl(to->sys, to, locked);
+#endif
+  /* Only Recv consumes the message. */
   if (to->status == ER_ACTOR_BLOCKED && to->wait_kind == ER_WAIT_RECV)
     er_recv_ready(to);
 }
@@ -1400,6 +1494,7 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
 static void er_recv_ready(er_actor* a) {
   er_msg* m = a->mbox_head;
   ax_assume(m != NULL, "er_recv_ready: empty mailbox");
+  pl_gc_thaw(a->heap);
   a->mbox_head = m->next;
   if (a->mbox_head == NULL)
     a->mbox_tail = NULL;
@@ -1599,6 +1694,60 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
   uint32_t argc = pl_app_n(p);
   pl_val* args = pl_app_args(p);
 
+  bool until = er_op_is(name, "Until");
+  if (until || er_op_is(name, "Await")) {
+#ifndef ENKI_WASM
+    /* Until takes an absolute monotonic deadline. Mail interrupts either
+     * wait without being consumed. Only live execution observes the clock. */
+    uint64_t key = until ? 0 : pl_nat_u64_clamp(args[0]);
+    int fd = -1;
+    if (sys->mode == ER_MODE_LIVE && !a->mbox_head &&
+        (!key ||
+         (key <= AX_FD_MAX && ax_fd_acquire((size_t)key - 1, &fd) == 0))) {
+      uint64_t now = ax_monotonic_ns();
+      uint64_t deadline = pl_nat_u64_clamp(args[until ? 0 : 1]);
+      if (!until) {
+        if (key && !deadline) {
+          /* A zero-time poll must observe an already readable descriptor. */
+          struct pollfd pfd = {.fd = fd, .events = POLLIN};
+          int rc = poll(&pfd, 1, 0);
+          (void)ax_fd_release((size_t)key - 1);
+          pl_thread_deposit(t, rc < 0 || (pfd.revents & POLLNVAL) ? 3 : rc > 0);
+          a->status = ER_ACTOR_RUNNABLE;
+          er_enqueue(a);
+          return;
+        }
+        if (deadline > UINT32_MAX)
+          deadline = UINT32_MAX;
+        deadline = now + deadline * 1000000;
+      } else if (deadline <= now) {
+        pl_thread_deposit(t, now);
+        a->status = ER_ACTOR_RUNNABLE;
+        er_enqueue(a);
+        return;
+      }
+      er_async_park_opts opts = {
+          .has_deadline = true, .deadline_ns = deadline,
+          .on_timeout = until ? er_tick : er_timer_build_zero,
+          .on_cancel = er_wait_result,
+          .cancel_result_ctx = (void*)(uintptr_t)(until ? 0 : 2)};
+      er_async_wait* w = er_async_park_internal(sys, a, &opts, 1);
+      w->mail_interrupt = true;
+      er_lend_heap(a);
+      if (key) {
+        w->fd_key = key;
+        w->fd = fd;
+        sys->fd_count++;
+        pthread_cond_signal(&sys->cv);
+      }
+      return;
+    }
+#endif
+    pl_thread_deposit(t, until ? 0 : (a->mbox_head ? 2 : 3));
+    a->status = ER_ACTOR_RUNNABLE;
+    er_enqueue(a);
+    return;
+  }
   if (er_op_is(name, "Self")) {
     pl_thread_deposit(t, a->self_handle);
     a->status = ER_ACTOR_RUNNABLE;
@@ -1610,7 +1759,8 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     ax_assume(argc == 1, "Recv arity");
     if (a->mbox_head == NULL) {
       a->wait_kind = ER_WAIT_RECV;
-      a->status = ER_ACTOR_BLOCKED; /* park; a deliver will wake us */
+      a->status = ER_ACTOR_BLOCKED;
+      er_lend_heap(a);
     } else {
       er_recv_ready(a);
     }
@@ -1724,6 +1874,7 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     } else {
       size_t base = t->vsp;
       pl_vpush(t, args[0]);
+      pl_store_mutator_blocking(sys->store);
       er_service_unlock(sys, locked);
       result = pl_rplan_read_bat(t, t->vstack[base]);
       er_service_relock(sys, locked);
@@ -1769,6 +1920,7 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
        * spine may move during collection. */
       size_t base = t->vsp;
       pl_vpush(t, args[0]);
+      pl_store_mutator_blocking(sys->store);
       er_service_unlock(sys, locked);
       ok = pl_rplan_read_folder(t, t->vstack[base], &result);
       er_service_relock(sys, locked);
@@ -1949,6 +2101,32 @@ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
   }
 }
 
+#ifndef ENKI_WASM
+static bool er_more_events(er_scheduler* sys) {
+  return er_http_outstanding(sys) || er_async_outstanding_locked(sys);
+}
+#endif
+
+static bool er_service_idle(er_scheduler* sys) {
+  if (er_wait_pump(sys, false, true))
+    return true;
+  if (er_http_outstanding(sys))
+    return er_http_idle(sys) || er_async_pump(sys, false) || er_async_idle(sys);
+  return er_async_idle(sys);
+}
+
+static er_run_reason er_quiescence(er_scheduler* sys, bool spawned_only) {
+  er_run_reason reason = ER_RUN_IDLE;
+  for (er_actor* it = sys->all_head; it; it = it->all_next) {
+    if ((!spawned_only || (!it->adopted && it->started)) &&
+        er_actor_state(it) == ER_ACTOR_BLOCKED) {
+      reason = ER_RUN_QUIESCENT;
+      break;
+    }
+  }
+  return reason;
+}
+
 static er_run_reason er_deterministic_run(er_scheduler* sys) {
   pl_store_mutator_enter(sys->store);
   for (;;) {
@@ -1957,22 +2135,14 @@ static er_run_reason er_deterministic_run(er_scheduler* sys) {
     pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
     (void)er_async_pump(sys, false);
+    (void)er_wait_pump(sys, false, false);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
-      if (er_async_pump(sys, false))
-        continue;
-      if (er_http_outstanding(sys) &&
-          (er_http_idle(sys) || er_async_pump(sys, false)))
-        continue; /* an http or async completion made someone runnable */
-      if (er_async_idle(sys))
-        continue;
-      for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
-        if (it->status == ER_ACTOR_BLOCKED) {
-          pl_store_mutator_leave(sys->store);
-          return ER_RUN_QUIESCENT;
-        }
+      if (er_service_idle(sys))
+        continue; /* maintenance or an external completion */
+      er_run_reason reason = er_quiescence(sys, false);
       pl_store_mutator_leave(sys->store);
-      return ER_RUN_IDLE;
+      return reason;
     }
     ax_assume(!a->adopted,
               "er_scheduler_run: adopted actors run under er_scheduler_drive");
@@ -1989,30 +2159,23 @@ er_run_reason er_scheduler_run(er_scheduler* sys) {
 
 #ifndef ENKI_WASM
 static er_run_reason er_run_reason_locked(er_scheduler* sys) {
-  for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
-    if (!it->adopted && it->started && it->status == ER_ACTOR_BLOCKED)
-      return ER_RUN_QUIESCENT;
-  return ER_RUN_IDLE;
-}
-
-static bool er_mt_has_runnable_spawned_locked(er_mt_executor* ex) {
-  return ex->sys->qhead != NULL || ex->ready_bound != 0;
+  return er_quiescence(sys, true);
 }
 
 static void er_mt_wake_all_locked(er_mt_executor* ex) {
   pthread_cond_broadcast(&ex->sys->cv);
   pthread_cond_broadcast(&ex->controller_cv);
-  for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next)
-    pthread_cond_signal(&w->cv);
+  if (ex->shutdown)
+    for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next)
+      pthread_cond_signal(&w->cv);
 }
 
-/* A worker state transition may unblock the drive caller, but runnable work
- * already signals its exact destination in er_enqueue (the shared cv for a
- * general actor, the private cv for a bound actor).  Broadcasting the shared
- * cv here woke every general worker after every slice with no additional work.
- */
+/* run waits for completion, which broadcasts separately. A driven
+ * root is signalled directly by er_enqueue. Only the last busy worker
+ * can make the controller's quiescence or shutdown predicate true. */
 static void er_mt_notify_controller_locked(er_mt_executor* ex) {
-  pthread_cond_signal(&ex->controller_cv);
+  if (ex->root && ex->busy_workers == 0)
+    pthread_cond_signal(&ex->controller_cv);
 }
 
 static void* er_mt_worker_main(void* arg);
@@ -2030,80 +2193,67 @@ static void er_mt_spawn_general_locked(er_mt_executor* ex) {
             "pthread_create");
 }
 
-/* Restore the configured shared-pool width after a GENERAL worker becomes
- * dedicated.  Reuse a parked spare before growing to a new peak. */
-static void er_mt_promote_general_locked(er_mt_executor* ex) {
+/* Reuse a parked spare before growing to a new peak of concurrent calls. */
+static er_mt_worker* er_mt_promote_general_locked(er_mt_executor* ex) {
   for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next) {
     if (w->role != ER_MT_SPARE)
       continue;
     w->role = ER_MT_GENERAL;
     ex->general_workers++;
     pthread_cond_signal(&w->cv);
-    return;
+    return w;
   }
   er_mt_spawn_general_locked(ex);
+  return ex->worker_head;
 }
 
-static void er_mt_bind_locked(er_mt_worker* w, er_actor* a) {
-  er_mt_executor* ex = w->ex;
-  ax_assume(a->sys == ex->sys, "effect actor belongs to another scheduler");
-  if (a->owner != NULL) {
-    ax_assume(a->owner == w && w->actor == a && w->role == ER_MT_BOUND,
-              "effect actor has two executor owners");
-    return;
-  }
-  ax_assume(!a->adopted, "the adopted root owns the caller thread");
-  ax_assume(w->role == ER_MT_GENERAL && w->actor == NULL,
-            "only a general worker can bind an actor");
-  ax_assume(!w->ready, "general worker has a private runnable actor");
-  ax_assume(ex->general_workers > 0, "general worker count underflow");
-  ex->general_workers--;
-  w->role = ER_MT_BOUND;
-  w->actor = a;
-  a->owner = w;
-  er_mt_promote_general_locked(ex);
-  ax_assume(ex->general_workers == ex->workers,
-            "effect binding failed to replenish the shared pool");
-}
-
-/* The plan evaluator calls this immediately before every host-effect body.
- * A spawned actor permanently claims its current worker before a direct
- * handler can enter a blocking syscall.  The root already owns its caller. */
+/* Compensate for a potentially blocking host call, including an op whose
+ * body parks a request for er_service. Direct calls yield at the evaluator's
+ * next safe point. Nested C entries finish on the same stack first. */
 static void er_actor_rplan_effect(pl_thread* t) {
   pl_store_mutator_blocking(pl_heap_store(t->heap));
-  er_actor* a = t->host;
-  if (a == NULL)
-    return;
-  a->effectful = true;
   er_mt_worker* w = er_current_worker;
-  if (w == NULL || a->adopted || a->owner == w)
+  er_actor* a = t->host;
+  if (w == NULL || a == NULL || a->adopted || a->sys != w->ex->sys)
     return;
-  er_scheduler* sys = a->sys;
-  if (w->holds_mu) {
-    er_mt_bind_locked(w, a);
+
+  t->fuel = 1;
+  if (w->role == ER_MT_BLOCKING)
+    return;
+  er_mt_executor* ex = w->ex;
+  if (!w->holds_mu)
+    er_mu_lock(ex->sys);
+  if (ex->shutdown) {
+    if (!w->holds_mu)
+      er_mu_unlock(ex->sys);
     return;
   }
-  er_mu_lock(sys);
-  er_mt_bind_locked(w, a);
-  er_mu_unlock(sys);
+  ax_assume(w->role == ER_MT_GENERAL && ex->general_workers > 0,
+            "host call outside the shared pool");
+  w->role = ER_MT_BLOCKING;
+  ex->general_workers--;
+  er_mt_promote_general_locked(ex);
+  ax_assume(ex->general_workers == ex->workers,
+            "host call failed to replenish the shared pool");
+  if (!w->holds_mu)
+    er_mu_unlock(ex->sys);
 }
 
-static void er_mt_release_bound_locked(er_mt_worker* w) {
-  er_actor* a = w->actor;
-  ax_assume(w->role == ER_MT_BOUND && a != NULL && a->owner == w,
-            "releasing an unbound worker");
-  ax_assume(!w->ready, "releasing a runnable bound actor");
-  ax_assume(a->status == ER_ACTOR_HALTED || a->status == ER_ACTOR_CRASHED,
-            "effectful actor released before termination");
-  a->owner = NULL;
-  w->actor = NULL;
-  w->role = ER_MT_SPARE;
+void er_mt_executor_blocking(er_mt_executor* ex, void (*call)(void*), void* ctx) {
+  er_mu_lock(ex->sys);
+  ax_assume(ex->resident && !ex->shutdown && call, "no resident executor");
+  er_mt_worker* w = er_mt_promote_general_locked(ex);
+  ex->general_workers--;
+  w->role = ER_MT_BLOCKING;
+  w->call = call;
+  w->context = ctx;
+  er_mu_unlock(ex->sys);
 }
 
 static void er_mt_maybe_complete_locked(er_mt_executor* ex) {
-  if (!ex->running || ex->root != NULL || ex->busy_workers != 0 ||
-      er_mt_has_runnable_spawned_locked(ex) || er_http_outstanding(ex->sys) ||
-      er_async_outstanding_locked(ex->sys))
+  if (ex->resident || !ex->running || ex->root != NULL ||
+      ex->busy_workers != 0 ||
+      ex->sys->qhead != NULL || er_more_events(ex->sys))
     return;
   ex->reason = er_run_reason_locked(ex->sys);
   ex->running = false;
@@ -2118,107 +2268,92 @@ static void* er_mt_worker_main(void* arg) {
   er_mu_lock(sys);
   w->holds_mu = true;
   for (;;) {
+    if (w->call) {
+      w->holds_mu = false;
+      er_mu_unlock(sys);
+      w->call(w->context);
+      er_mu_lock(sys);
+      w->holds_mu = true;
+      w->call = NULL;
+      w->context = NULL;
+      w->role = ER_MT_SPARE;
+    }
     if (ex->shutdown)
       break;
-    if (!ex->running) {
-      if (w->role == ER_MT_GENERAL)
-        pthread_cond_wait(&sys->cv, &sys->mu);
-      else
-        pthread_cond_wait(&w->cv, &sys->mu);
-      continue;
-    }
-
-    er_actor* a = NULL;
-    if (w->role == ER_MT_BOUND) {
-      a = w->actor;
-      if (a->status == ER_ACTOR_HALTED || a->status == ER_ACTOR_CRASHED) {
-        er_mt_release_bound_locked(w);
-        continue;
-      }
-      if (a->status != ER_ACTOR_RUNNABLE) {
-        er_mt_maybe_complete_locked(ex);
-        if (ex->running)
-          pthread_cond_wait(&w->cv, &sys->mu);
-        continue;
-      }
-      ax_assume(w->ready && ex->ready_bound > 0,
-                "bound runnable actor is not on its private queue");
-      w->ready = false;
-      ex->ready_bound--;
-    } else if (w->role == ER_MT_SPARE) {
+    if (w->role == ER_MT_SPARE) {
       pthread_cond_wait(&w->cv, &sys->mu);
       continue;
-    } else {
-      a = ex->root == NULL ? er_dequeue(sys) : er_dequeue_spawned(sys);
-      if (a == NULL) {
-        if (er_async_has_ready_locked(sys) ||
-            (sys->curlm != NULL && !sys->http_pumping &&
-             er_http_outstanding(sys))) {
-          ex->busy_workers++;
-          w->holds_mu = false;
-          er_mu_unlock(sys);
-          pl_store_mutator_enter(sys->store);
-          er_mu_lock(sys);
-          w->holds_mu = true;
-          bool pumped = er_async_pump(sys, true);
-          if (!pumped && er_http_outstanding(sys)) {
-            w->holds_mu = false;
-            pumped = er_http_mt_pump(sys);
-            w->holds_mu = true;
-          }
-          w->holds_mu = false;
-          er_mu_unlock(sys);
-          pl_store_mutator_leave(sys->store);
-          (void)pl_store_gc_poll(sys->store);
-          er_mu_lock(sys);
-          w->holds_mu = true;
-          ex->busy_workers--;
-          /* We dropped mu even when no pump ran. The controller may have
-           * observed busy_workers, or work may have arrived in that interval.
-           */
-          er_mt_notify_controller_locked(ex);
-          if (pumped) {
-            er_mt_maybe_complete_locked(ex);
-            er_mt_notify_controller_locked(ex);
-            continue;
-          }
-        }
-        er_mt_maybe_complete_locked(ex);
-        if (ex->running && sys->qhead == NULL &&
-            !er_async_has_ready_locked(sys)) {
-          uint64_t wait_ms = 0;
-          if (er_async_next_timeout_ms_locked(sys, &wait_ms))
-            (void)ax_cond_timedwait_ms(&sys->cv, &sys->mu, wait_ms);
-          else
-            pthread_cond_wait(&sys->cv, &sys->mu);
-        }
-        continue;
-      }
-      ax_assume(!a->adopted, "er_mt_executor_run: adopted actors run under "
-                             "er_mt_executor_drive");
-      ax_assume(a->owner == NULL, "bound actor entered the global run queue");
-      if (a->effectful)
-        er_mt_bind_locked(w, a);
+    }
+    if (!ex->running) {
+      pthread_cond_wait(&sys->cv, &sys->mu);
+      continue;
     }
 
+    er_actor* a = ex->root == NULL ? er_dequeue(sys) : er_dequeue_spawned(sys);
+    if (a == NULL) {
+      ex->busy_workers++;
+      w->holds_mu = false;
+      er_mu_unlock(sys);
+      pl_store_mutator_enter(sys->store);
+      er_mu_lock(sys);
+      w->holds_mu = true;
+      bool pumped = er_async_pump(sys, true);
+      w->holds_mu = false;
+      if (!pumped)
+        pumped = er_wait_pump(sys, true, true);
+      if (!sys->qhead && !er_async_has_ready_locked(sys) && er_http_mt_pump(sys))
+        pumped = true;
+      er_mu_unlock(sys);
+      pl_store_mutator_leave(sys->store);
+      (void)pl_store_gc_poll(sys->store);
+      er_mu_lock(sys);
+      w->holds_mu = true;
+      ex->busy_workers--;
+      er_mt_maybe_complete_locked(ex);
+      er_mt_notify_controller_locked(ex);
+      if (pumped)
+        continue;
+      if (ex->running && !ex->shutdown && sys->qhead == NULL &&
+          (!sys->fd_count || sys->polling) &&
+          (!er_http_outstanding(sys) || sys->http_pumping) &&
+          !er_async_has_ready_locked(sys)) {
+        er_async_sleep_locked(sys);
+      }
+      continue;
+    }
     ex->busy_workers++;
+    bool queued = sys->qhead != NULL;
     w->holds_mu = false;
     er_mu_unlock(sys);
-    pl_store_mutator_enter(sys->store);
-    pl_run_status s = pl_thread_run(a->t, sys->cfg.quantum);
-    er_mu_lock(sys);
-    w->holds_mu = true;
-    er_step(sys, a, s, true);
-    w->holds_mu = false;
-    er_mu_unlock(sys);
-    pl_store_mutator_leave(sys->store);
-    (void)pl_store_gc_poll(sys->store);
+    do {
+      ax_assume(!a->adopted, "er_mt_executor_run: adopted actors run under "
+                             "er_mt_executor_drive");
+      pl_store_mutator_enter(sys->store);
+      pl_run_status s = pl_thread_run(a->t, sys->cfg.quantum);
+      if (queued && s == PL_RUN_YIELDED)
+        pl_gc_remember_yield(a->heap);
+      er_mu_lock(sys);
+      w->holds_mu = true;
+      er_step(sys, a, s, true);
+      if (sys->async_inflight_n && er_async_has_ready_locked(sys))
+        (void)er_async_pump(sys, true);
+      (void)er_wait_pump(sys, true, false);
+      /* Claim the next FIFO entry while we still have the lock. Keep the
+       * per-slice safepoint and hand control back when drive stops. */
+      if (w->role == ER_MT_BLOCKING)
+        w->role = ER_MT_SPARE;
+      a = ex->running && !ex->shutdown && w->role == ER_MT_GENERAL
+              ? (ex->root ? er_dequeue_spawned(sys) : er_dequeue(sys))
+              : NULL;
+      queued = sys->qhead != NULL;
+      w->holds_mu = false;
+      er_mu_unlock(sys);
+      pl_store_mutator_leave(sys->store);
+      (void)pl_store_gc_poll(sys->store);
+    } while (a);
     er_mu_lock(sys);
     w->holds_mu = true;
     ex->busy_workers--;
-    if (w->role == ER_MT_BOUND && w->actor == a &&
-        (a->status == ER_ACTOR_HALTED || a->status == ER_ACTOR_CRASHED))
-      er_mt_release_bound_locked(w);
     er_mt_maybe_complete_locked(ex);
     er_mt_notify_controller_locked(ex);
   }
@@ -2262,7 +2397,8 @@ void er_mt_executor_free(er_mt_executor* ex) {
     return;
   er_scheduler* sys = ex->sys;
   er_mu_lock(sys);
-  ax_assume(!ex->entered && !ex->running && ex->busy_workers == 0,
+  ax_assume(ex->resident ||
+                (!ex->entered && !ex->running && ex->busy_workers == 0),
             "er_mt_executor_free: executor is running");
   ex->shutdown = true;
   er_mt_wake_all_locked(ex);
@@ -2272,21 +2408,6 @@ void er_mt_executor_free(er_mt_executor* ex) {
     ax_assume(pthread_join(w->thread, NULL) == 0, "pthread_join");
 
   er_mu_lock(sys);
-  for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next) {
-    if (w->actor == NULL)
-      continue;
-    er_actor* a = w->actor;
-    ax_assume(a->owner == w, "executor teardown lost actor ownership");
-    a->owner = NULL;
-    w->actor = NULL;
-    if (w->ready) {
-      ax_assume(ex->ready_bound > 0, "bound-ready count underflow");
-      ex->ready_bound--;
-      w->ready = false;
-    }
-    if (a->status == ER_ACTOR_RUNNABLE)
-      er_enqueue(a);
-  }
   ax_assume(sys->mt == ex, "executor detached from scheduler");
   sys->mt = NULL;
   er_mu_unlock(sys);
@@ -2301,8 +2422,8 @@ void er_mt_executor_free(er_mt_executor* ex) {
   free(ex);
 }
 
-er_run_reason er_mt_executor_run(er_mt_executor* ex) {
-  ax_assume(ex != NULL, "er_mt_executor_run: executor required");
+static void er_mt_begin(er_mt_executor* ex, bool resident) {
+  ax_assume(ex != NULL, "er_mt_begin: executor required");
   er_scheduler* sys = ex->sys;
   ax_assume(sys->mode == ER_MODE_LIVE,
             "er_mt_executor_run: record/replay requires the deterministic "
@@ -2311,10 +2432,21 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_run: executor already running");
   ex->entered = true;
+  ex->resident = resident;
   ex->root = NULL;
   ex->reason = ER_RUN_IDLE;
   ex->running = true;
   er_mt_wake_all_locked(ex);
+}
+
+void er_mt_executor_listen(er_mt_executor* ex) {
+  er_mt_begin(ex, true);
+  er_mu_unlock(ex->sys);
+}
+
+er_run_reason er_mt_executor_run(er_mt_executor* ex) {
+  er_mt_begin(ex, false);
+  er_scheduler* sys = ex->sys;
   er_mt_maybe_complete_locked(ex);
   while (ex->running)
     pthread_cond_wait(&ex->controller_cv, &sys->mu);
@@ -2373,15 +2505,11 @@ static er_drive_status er_deterministic_drive(er_scheduler* sys,
     pl_store_mutator_enter(sys->store);
     er_http_pump(sys);
     (void)er_async_pump(sys, false);
+    (void)er_wait_pump(sys, false, false);
     er_actor* a = er_dequeue(sys);
     if (a == NULL) {
-      if (er_async_pump(sys, false))
-        continue;
-      if (er_http_outstanding(sys) &&
-          (er_http_idle(sys) || er_async_pump(sys, false)))
-        continue; /* an http or async completion made someone runnable */
-      if (er_async_idle(sys))
-        continue;
+      if (er_service_idle(sys))
+        continue; /* an http completion made someone runnable */
       /* root is parked on Recv and nothing runnable can ever wake it */
       er_root_unwind(root, false);
       pl_store_mutator_leave(sys->store);
@@ -2452,6 +2580,7 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       er_mu_lock(sys);
       switch (s) {
       case PL_RUN_YIELDED:
+        er_lend_heap(root);
         root->status = ER_ACTOR_RUNNABLE;
         break;
       case PL_RUN_DONE:
@@ -2477,8 +2606,7 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
     }
 
     if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
-        !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys) &&
-        !er_async_outstanding_locked(sys)) {
+        sys->qhead == NULL && !er_more_events(sys)) {
       er_mu_unlock(sys);
       pl_store_mutator_enter(sys->store);
       gc2_active = true;
@@ -2486,8 +2614,7 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
       /* Injection or worker progress may have changed the predicate while
        * we entered the mutator scope, including across a GC handshake. */
       if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
-          !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys) &&
-          !er_async_outstanding_locked(sys)) {
+          sys->qhead == NULL && !er_more_events(sys)) {
         er_root_unwind(root, true);
         out = ER_DRIVE_DEADLOCK;
         goto done;

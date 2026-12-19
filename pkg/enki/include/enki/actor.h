@@ -124,19 +124,18 @@ typedef struct er_mt_config {
  * objects created by the API above but may run different scheduler-owned
  * actors on different OS threads.  er_mt_executor_drive keeps the adopted
  * root actor on the caller thread while a persistent worker pool runs spawned
- * actors in parallel.  The first descriptor-marked host effect permanently
- * binds a spawned actor to its current worker.  Profiling-only op-83 work does
- * not bind.  That worker runs no other actor; the executor replaces it in the
- * shared pool so a blocking syscall cannot strand unrelated actors.  Finished
- * dedicated workers are retained as spares and reused by later effectful
- * actors.
+ * actors in parallel.  Mailbox operations (including Spawn and Recv) and
+ * profiling alone stay on the shared pool.  A potentially blocking host
+ * effect temporarily adds a replacement worker.  At the first safe point
+ * after the call, the actor can run on any shared worker again.  The
+ * returning worker stays available as a spare.  The configured width limits
+ * general workers, not the number of concurrent blocking calls.
  *
  * One executor may be attached to a scheduler at a time.  Its threads persist
  * across run/drive calls and are joined by er_mt_executor_free; free the
  * executor before the scheduler.  While it is attached, use its run/drive
- * functions exclusively; effectful actors retain worker affinity between
- * calls.  er_mt_executor_drive has the same adopted-root completion and
- * abandonment contract as er_scheduler_drive.  The deterministic
+ * functions exclusively.  er_mt_executor_drive has the same adopted-root
+ * completion and abandonment contract as er_scheduler_drive.  The deterministic
  * er_scheduler_run / er_scheduler_drive paths remain the replay-capable
  * reference executor after the MT executor is freed; record/replay mode is
  * intentionally rejected here because concurrent direct-effect ordering is
@@ -162,6 +161,16 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root);
  * With the deterministic executor, inject only between run/drive calls.
  */
 void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload);
+
+#ifndef ENKI_WASM
+/* Host-driven live session. Run spawned actors across idle periods until
+ * free, sleeping on the shared queue between injections. Do not mix with
+ * run/drive. Free joins active slices, it does not drain outstanding jobs.
+ * Stop producers and finish any required replies before freeing. */
+void er_mt_executor_listen(er_mt_executor* ex);
+/* Resident only. Host bounds admission. Free joins accepted calls. */
+void er_mt_executor_blocking(er_mt_executor*, void (*call)(void*), void*);
+#endif
 
 /* Live HTTP transfers (op 83 Fetch) registered on this scheduler. */
 size_t er_http_inflight_count(const er_scheduler* sys);

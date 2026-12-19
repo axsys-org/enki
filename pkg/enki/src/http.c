@@ -1068,12 +1068,18 @@ bool er_http_mt_pump(er_scheduler* sys) {
   if (sys->curlm == NULL || sys->http_pumping || !er_http_outstanding(sys))
     return false;
   sys->http_pumping = true;
+  int timeout_ms = sys->fd_count ? 4 : 100;
+  uint64_t async_ms;
+  if (er_async_next_timeout_ms_locked(sys, &async_ms) &&
+      async_ms < (uint64_t)timeout_ms)
+    timeout_ms = (int)async_ms;
   pl_store_mutator_blocking(sys->store);
   pthread_mutex_unlock(&sys->mu);
   int running = 0;
   curl_multi_perform(sys->curlm, &running);
   pl_store_mutator_park(sys->store);
-  curl_multi_poll(sys->curlm, NULL, 0, 100, NULL); /* bounded: stay stealable */
+  curl_multi_poll(sys->curlm, NULL, 0, timeout_ms,
+                  NULL); /* bounded: stay stealable */
   pl_store_mutator_unpark(sys->store);
   curl_multi_perform(sys->curlm, &running);
   pthread_mutex_lock(&sys->mu);

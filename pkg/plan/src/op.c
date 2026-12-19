@@ -1173,7 +1173,7 @@ static pl_val op_load(pl_thread* t, size_t ab) {
 /* coordination effects: the machine blocks instead of executing;
  * deep is the initiation-time payload normalization */
 #define OP82C(name, argc, mask, deep, body)                                    \
-  {82, 0, name, argc, mask, deep, PL_HOST_OP_NONE, true, true, body}
+  {82, 0, name, argc, mask, deep, PL_HOST_OP_NONE, false, true, body}
 /* Evaluator-local op 83 entries: no host-effect worker affinity. */
 #define OP83_LOCAL(name, argc, mask, body)                                     \
   {83, 0, name, argc, mask, 0, PL_HOST_OP_NONE, false, false, body}
@@ -1335,7 +1335,7 @@ const pl_opdesc pl_ops[] = {
      * inside them run as the caller's own execution before the request parks.
      */
     OP83C("ReadFolder", 1, 0b1, 0, pl_op83_read_folder),
-    OP83C("Fetch", 2, 0b11, 0b11, pl_op83_fetch),
+    OP83C_ASYNC("Fetch", 2, 0b11, 0b11, pl_op83_fetch),
     /* Non-binding timer sleep (seconds). Sleep remains index 126. */
     OP83C_ASYNC("Sleep", 1, 0b1, 0, pl_op83_sleep),
     OP83_LOCAL("ZoneStart", 1, 0b1, pl_op83_zone_start),
@@ -1438,6 +1438,11 @@ const pl_opdesc pl_ops[] = {
 #include "../../mesa/include/ops.def"
 #undef MESA_OP
     OP83_LOCAL_DEEP("Snapshot", 1, 0b1, 0b1, op_snapshot),
+    /* Keep the existing Mesa and network indices. These coordination
+     * requests park the caller, never a worker. Only the scheduler can
+     * validate handle ownership and race cancellation with delivery. */
+    OP83C_ASYNC("Await", 2, 0b11, 0, pl_op83_await),
+    OP83C_ASYNC("Until", 1, 0b1, 0, pl_op83_actor_nat),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);

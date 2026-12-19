@@ -536,9 +536,28 @@ static bool boot_run_function(boot_ctx* ctx, pl_val fun, int argc,
    * leaves w->exec NULL and uses the deterministic scheduler; create the
    * persistent worker pool only at this final-program boundary. */
   ax_assume(w->exec == NULL, "boot assembly must be single-threaded");
-  er_mt_executor* exec = er_mt_executor_new(w->sched, (er_mt_config){0});
+  er_mt_config cfg = {0};
+  const char* width = getenv("ENKI_WORKERS");
+  if (width && *width) {
+    char* end;
+    unsigned long n = strtoul(width, &end, 10);
+    if (*end || n < 1 || n > 1024) {
+      boot_emitf(2, "wisp: ENKI_WORKERS must be between 1 and 1024\n");
+      en_root_pop(w, mark);
+      w->env = old_env;
+      ctx->tmp_env_s = env_mark;
+      return false;
+    }
+    cfg.workers = (uint32_t)n;
+  }
+  er_mt_executor* exec = er_mt_executor_new(w->sched, cfg);
   pl_thread_start_call_nf(w->t, w->tmp_v[mark], w->tmp_v[mark + 1]);
+  /* Boot environments and scratch roots stay fixed for the duration of
+   * this drive. Other adopted hosts retain synchronous callback semantics. */
+  w->t->heap->gc2_owned_roots = w->t->heap->nroots;
   er_drive_status ds = er_mt_executor_drive(exec, w->self);
+  pl_gc_thaw(w->t->heap);
+  w->t->heap->gc2_owned_roots = 0;
   er_mt_executor_free(exec);
   en_root_pop(w, mark);
   w->env = old_env;

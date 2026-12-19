@@ -402,8 +402,6 @@ TEST(actor, mt_profile_only_actor_does_not_bind_worker) {
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_IDLE);
   ASSERT_EQ(er_actor_state(a), ER_ACTOR_HALTED);
-  ASSERT_FALSE(a->effectful);
-
   size_t worker_n = 0;
   for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next)
     worker_n++;
@@ -414,7 +412,7 @@ TEST(actor, mt_profile_only_actor_does_not_bind_worker) {
   test_rt_free(&rt);
 }
 
-TEST(actor, mt_bound_spawn_wakes_general_worker_without_broadcast) {
+TEST(actor, mt_spawn_after_blocking_read_returns_to_general_pool) {
   int pipe_fd[2];
   ASSERT_EQ(pipe(pipe_fd), 0);
   size_t read_handle = ax_fd_add(pipe_fd[0]);
@@ -439,19 +437,16 @@ TEST(actor, mt_bound_spawn_wakes_general_worker_without_broadcast) {
   t->vsp = base;
   er_actor_start(parent, actor_fn(t, body));
 
-  /* Recv binds the parent to the only original worker and leaves the
-   * replacement general worker parked between executor generations. */
+  /* Recv suspends the parent without expanding the pool. */
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_QUIESCENT);
   ASSERT_EQ(er_actor_state(parent), ER_ACTOR_BLOCKED);
+  ASSERT_NULL(ex->worker_head->next);
 
-  /* On the second generation the replacement runs sentinel while the bound
-   * parent waits in Read.  The general worker holds sys->mu continuously from
-   * marking sentinel HALTED until it waits on sys->cv, so observing HALTED
-   * under that mutex proves the worker has reached the shared-cv wait. */
+  /* Put the parent first so the sentinel needs the replacement worker. */
+  er_scheduler_inject(sys, parent, 123);
   er_actor* sentinel = er_scheduler_actor(sys);
   er_actor_start(sentinel, actor_fn(er_actor_thread(sentinel), 9));
-  er_scheduler_inject(sys, parent, 123);
   mt_run_task task = {.ex = ex};
   pthread_t runner;
   ASSERT_EQ(pthread_create(&runner, NULL, mt_run_task_main, &task), 0);
@@ -472,6 +467,9 @@ TEST(actor, mt_bound_spawn_wakes_general_worker_without_broadcast) {
 
   ASSERT_EQ(pthread_join(runner, NULL), 0);
   ASSERT_EQ(task.reason, ER_RUN_IDLE);
+  ASSERT_EQ(ex->general_workers, 1);
+  ASSERT_NOT_NULL(ex->worker_head->next);
+  ASSERT_NULL(ex->worker_head->next->next);
   ASSERT_EQ(er_actor_state(parent), ER_ACTOR_HALTED);
   ASSERT_EQ(er_actor_result(parent), 0);
   ASSERT_EQ(er_actor_state(sentinel), ER_ACTOR_HALTED);
@@ -533,10 +531,7 @@ TEST(actor, mt_blocking_effect_replenishes_shared_pool) {
   er_actor_start(a, actor_fn(at, sleep_code(at, 1)));
   er_actor_start(b, actor_fn(bt, sleep_code(bt, 1)));
 
-  /* With one shared worker and no executor affinity/compensation these
-   * sleeps serialize and take at least two seconds.  Each actor's first
-   * RPLAN effect instead claims its worker and immediately replenishes the
-   * shared pool, allowing both blocking syscalls to overlap. */
+  /* Even with one worker the two waits must overlap. */
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   double before = monotonic_seconds();
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_IDLE);
@@ -779,7 +774,7 @@ TEST(actor, mt_deadlock_rechecks_after_concurrent_injection) {
 }
 #endif
 
-TEST(actor, mt_free_detaches_bound_actor) {
+TEST(actor, parked_recv_survives_executor_teardown) {
   test_rt rt = test_rt_new();
   er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
   er_actor* a = er_scheduler_actor(sys);
@@ -789,7 +784,7 @@ TEST(actor, mt_free_detaches_bound_actor) {
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_QUIESCENT);
   ASSERT_EQ(er_actor_state(a), ER_ACTOR_BLOCKED);
-  er_mt_executor_free(ex); /* releases the actor's private worker affinity */
+  er_mt_executor_free(ex);
 
   er_scheduler_inject(sys, a, 77);
   ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
