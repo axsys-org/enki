@@ -39,6 +39,14 @@
 
 #define ARG(i) (t->vstack[ab + (i)])
 
+/* Same closed-value boundary as Send. No mailbox, capability or pin hash. */
+static pl_val op_snapshot(pl_thread* t, size_t ab) {
+  pl_val value = pl_store_snapshot_normal(t, ARG(0));
+  if (!pl_store_is_data(value))
+    pl_raise_msg(t, "Snapshot requires data without handles");
+  return value;
+}
+
 /* ── Small helpers ─────────────────────────────────────────────────────── */
 
 /* Equal compares identity after both evaluator indirections and published
@@ -1429,6 +1437,7 @@ const pl_opdesc pl_ops[] = {
   {83, 0, name, 2, 0, 0b11, PL_HOST_OP_NONE, true, false, pl_op83_mesa},
 #include "../../mesa/include/ops.def"
 #undef MESA_OP
+    OP83_LOCAL_DEEP("Snapshot", 1, 0b1, 0b1, op_snapshot),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
@@ -1576,13 +1585,6 @@ static bool nat_name_eq(pl_val v, const char* s) {
   return true;
 }
 
-enum {
-  PL_MESA_OP_COUNT = 0
-#define MESA_OP(name) +1
-#include "../../mesa/include/ops.def"
-#undef MESA_OP
-};
-
 int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
   pl_opbucket b = pl_op_lookup_bucket(opset, argc);
   for (size_t j = 0; j < b.n; j++) {
@@ -1594,9 +1596,10 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
                           : (pl_is_nat63(name) && d->name == name))
       return (int)i;
   }
-  if (opset == 83 && argc == 2) {
-    for (size_t i = pl_nops - PL_MESA_OP_COUNT; i < pl_nops; i++)
-      if (nat_name_eq(name, pl_ops[i].name_c))
+  if (opset == 83) {
+    /* The tail follows the fixed-index ops, including the Mesa table. */
+    for (size_t i = 184; i < pl_nops; i++)
+      if (pl_ops[i].argc == argc && nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;
   }
   return -1;

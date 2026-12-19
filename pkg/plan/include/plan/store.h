@@ -270,6 +270,16 @@ pl_val pl_pin(pl_thread* t, pl_val v);
  */
 pl_val pl_store_snapshot_normal(pl_thread* t, pl_val v);
 
+/* Only for closed snapshots. Opaque handles are normal values inside an
+ * actor, but must not escape through a data-only host mailbox. Flag 2 is
+ * otherwise used by thunks, which cannot occur in a normal snapshot. */
+#define PL_F_SNAPSHOT_OPAQUE 0x2u
+static inline bool pl_store_is_data(pl_val v) {
+  return pl_is_nat63(v) ||
+         (!pl_is_handle(v) &&
+          !(pl_hdr_flags(pl_ptr(v)[0]) & PL_F_SNAPSHOT_OPAQUE));
+}
+
 /* True when a PIN has a finalized content hash (possibly still staged). */
 bool pl_pin_is_hashed(pl_val pin);
 

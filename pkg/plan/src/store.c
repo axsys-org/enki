@@ -803,7 +803,11 @@ static pl_val snapshot_copy(pl_store* s, pl_snapshot_entry** map, pl_val v) {
               "snapshot: heap proxy has an inline PIN table");
     pl_val proxy = pl_store_mk_proxy(s, 0);
     ax_hmput(*map, v, proxy); /* before the body: preserve graph sharing */
+    pl_ptr(proxy)[0] = pl_hdr_set_flag(pl_ptr(proxy)[0], PL_F_SNAPSHOT_OPAQUE);
     pl_ptr(proxy)[5] = snapshot_copy(s, map, (pl_val)p[5]);
+    if (pl_store_is_data(pl_ptr(proxy)[5]))
+      pl_ptr(proxy)[0] = pl_hdr_make(PL_K_PIN, PL_F_NORMAL | PL_F_PIN_PROXY,
+                                    0, PL_PIN_CELLS(0));
     return proxy;
   }
 
@@ -823,23 +827,34 @@ static pl_val snapshot_copy(pl_store* s, pl_snapshot_entry** map, pl_val v) {
   }
   case PL_TAG_LAW: {
     pl_cell* np = pl_store_alloc(s, PL_LAW_CELLS);
-    np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL, 0, PL_LAW_CELLS);
+    np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL | PL_F_SNAPSHOT_OPAQUE,
+                        0, PL_LAW_CELLS);
     np[1] = pl_law_arity(p);
     out = pl_make(PL_TAG_LAW, np);
     ax_hmput(*map, v, out);
     np[2] = snapshot_copy(s, map, pl_law_name(p));
     np[3] = snapshot_copy(s, map, pl_law_body(p));
+    if (pl_store_is_data(np[2]) && pl_store_is_data(np[3]))
+      np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL, 0, PL_LAW_CELLS);
     return out;
   }
   case PL_TAG_APP: {
     uint32_t n = pl_app_n(p);
     pl_cell* np = pl_store_alloc(s, PL_APP_CELLS(n));
-    np[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, pl_app_need(p), PL_APP_CELLS(n));
+    /* A back edge to an unfinished node must fail closed. Fold the bit
+     * into the existing copy so re-sending a large snapshot stays O(1). */
+    np[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL | PL_F_SNAPSHOT_OPAQUE,
+                        pl_app_need(p), PL_APP_CELLS(n));
     out = pl_make(PL_TAG_APP, np);
     ax_hmput(*map, v, out);
     np[1] = snapshot_copy(s, map, pl_app_head(p));
-    for (uint32_t i = 0; i < n; i++)
+    bool data = pl_store_is_data(np[1]);
+    for (uint32_t i = 0; i < n; i++) {
       np[2 + i] = snapshot_copy(s, map, pl_app_args(p)[i]);
+      data &= pl_store_is_data(np[2 + i]);
+    }
+    if (data)
+      np[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, pl_app_need(p), PL_APP_CELLS(n));
     return out;
   }
   case PL_TAG_PIN:
