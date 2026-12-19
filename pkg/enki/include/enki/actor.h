@@ -78,7 +78,8 @@ pl_thread* er_actor_thread(er_actor* a);
  * the result before the next gc2 safe boundary. Shared-store host operations
  * require a mutator scope (see plan/store.h). Both actors must belong to the
  * same scheduler.
- * Actors live until scheduler teardown; capabilities cannot outlive its scope.
+ * Host pointers remain stable until scheduler teardown. Capabilities
+ * include the creation id and cannot address a reused slot.
  * Each minted handle closes independently; aliases of one handle close
  * together. */
 pl_val er_actor_handle(er_actor* owner, er_actor* target);
@@ -300,10 +301,11 @@ size_t er_async_inflight_count(const er_scheduler* sys);
 
 er_actor_status er_actor_state(const er_actor* a);
 uint64_t er_actor_id(const er_actor* a);
-/* Creation-ordered lookup (spawn order defines ids); NULL if unknown. */
+/* Cold host lookup by monotonic creation id. NULL if unknown. A returned
+ * record remains stable until scheduler teardown. Looking up a recycled
+ * child materializes its halted zero result and retains that record. */
 er_actor* er_scheduler_actor_by_id(er_scheduler* sys, uint64_t id);
-/* Normal-form result of a HALTED actor (the reference discards it; we
- * keep the heap until er_scheduler_free so embedders/tests can read). */
+/* Normal-form result of a HALTED actor. */
 pl_val er_actor_result(er_actor* a);
 
 /*

@@ -138,7 +138,13 @@ void er_http_teardown(er_scheduler* sys) {
 }
 #endif
 
-/* ── Construction ──────────────────────────────────────────────────────── */
+#ifndef ENKI_WASM
+#define ER_POOL_LOCK(sys) pthread_mutex_lock(&(sys)->pool_mu)
+#define ER_POOL_UNLOCK(sys) pthread_mutex_unlock(&(sys)->pool_mu)
+#else
+#define ER_POOL_LOCK(sys) ((void)0)
+#define ER_POOL_UNLOCK(sys) ((void)0)
+#endif
 
 static void er_service_unlock(er_scheduler* sys, bool locked);
 static void er_service_relock(er_scheduler* sys, bool locked);
@@ -150,12 +156,17 @@ static void er_gc2_roots(pl_root_visit visit, void* ctx, void* source) {
 #ifndef ENKI_WASM
   er_mu_lock(sys);
 #endif
-  for (er_actor* a = sys->all_head; a; a = a->all_next) {
+  ER_POOL_LOCK(sys);
+  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++) {
+    er_actor* a = sys->actors[i];
+    if (i + 16 < ax_arrlen(sys->actors))
+      __builtin_prefetch(&sys->actors[i + 16]->mbox_head);
     for (er_msg* m = a->mbox_head; m; m = m->next)
-      visit(&m->payload, ctx);
+      pl_visit_owned(visit, ctx, a, &m->payload);
     if (a->reaped)
-      visit(&a->result, ctx);
+      pl_visit_owned(visit, ctx, a, &a->result);
   }
+  ER_POOL_UNLOCK(sys);
 #ifndef ENKI_WASM
   er_mu_unlock(sys);
 #endif
@@ -168,6 +179,7 @@ er_scheduler* er_scheduler_new(pl_store* store, er_config cfg) {
 #ifndef ENKI_WASM
   ax_assume(pthread_mutex_init(&sys->mu, NULL) == 0, "pthread_mutex_init");
   ax_assume(pthread_cond_init(&sys->cv, NULL) == 0, "pthread_cond_init");
+  ax_assume(pthread_mutex_init(&sys->pool_mu, NULL) == 0, "pool mutex");
 #endif
   static uint64_t next_scope;
   sys->scope = __atomic_add_fetch(&next_scope, 1, __ATOMIC_RELAXED);
@@ -196,6 +208,17 @@ er_scheduler* er_scheduler_new(pl_store* store, er_config cfg) {
     if (sys->cfg.heap_cells == 0)
       sys->cfg.heap_cells = ER_DEFAULT_HEAP_CELLS;
   }
+  if (sys->cfg.heap_cells < PL_HEAP_MIN_CELLS)
+    sys->cfg.heap_cells = PL_HEAP_MIN_CELLS;
+#if defined(__linux__) && !defined(ENKI_WASM)
+  /* Bound idle address space to 32 MiB per scheduler. */
+  if (sys->cfg.heap_cells <= ER_DEFAULT_HEAP_CELLS) {
+    long page = sysconf(_SC_PAGESIZE);
+    size_t bytes = sizeof(pl_cell) * sys->cfg.heap_cells;
+    if (page > 0 && bytes % (size_t)page == 0)
+      sys->spare_slots = (32u << 20) / (2 * bytes);
+  }
+#endif
   ax_assume(sys->cfg.quantum >= 2, "er_scheduler_new: quantum must be >= 2");
   ax_assume(sys->cfg.root_quantum >= 2,
             "er_scheduler_new: root quantum must be >= 2");
@@ -208,12 +231,42 @@ static void er_actor_roots(pl_root_visit visit, void* gc_ctx, void* ctx) {
   visit(&a->self_handle, gc_ctx);
 }
 
-static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
-                             bool adopted) {
-  er_actor* a = calloc(1, sizeof(*a));
-  ax_assume(a != NULL, "oom");
+/* A zero result needs no stored value. Keep addressable host actors
+ * and observable results. Slot reuse happens only
+ * during registration, serialized with capability resolution. */
+static void er_recycle_actor(er_scheduler* sys, er_actor* a) {
+  if (a->observed || a->result)
+    return;
+  sys->actors[a->index] = sys->actors[ax_arrlen(sys->actors) - 1];
+  sys->actors[a->index]->index = a->index;
+  (void)ax_arrpop(sys->actors);
+  a->qnext = sys->vacant;
+  sys->vacant = a;
+}
+
+static er_actor* er_record(er_scheduler* sys, uint64_t id, bool reuse) {
+  er_actor* a = reuse && !sys->tracing ? sys->vacant : NULL;
+  if (a) {
+    sys->vacant = a->qnext;
+    *a = (er_actor){0};
+  } else {
+    a = calloc(1, sizeof(*a));
+    ax_assume(a != NULL, "oom");
+  }
   a->sys = sys;
-  a->id = sys->next_id++;
+  a->id = id;
+  a->index = ax_arrlenu(sys->actors);
+  ax_arrpush(sys->actors, a);
+  return a;
+}
+
+static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
+                             bool adopted, er_actor* parent) {
+  ER_POOL_LOCK(sys);
+  ax_assume(sys->next_id != UINT64_MAX, "actor ids exhausted");
+  er_actor* a = er_record(sys, sys->next_id++, true);
+  a->observed = parent == NULL;
+  ER_POOL_UNLOCK(sys);
   a->heap = heap;
   a->t = t;
   a->t->rplan_no_resources = sys->mode != ER_MODE_LIVE;
@@ -226,28 +279,55 @@ static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
   a->self_handle = er_actor_handle(a, a);
   if (!adopted)
     heap->gc2_owned_roots = 2;
-  if (sys->all_tail != NULL)
-    sys->all_tail->all_next = a;
-  else
-    sys->all_head = a;
-  sys->all_tail = a;
   return a;
 }
 
-er_actor* er_scheduler_actor(er_scheduler* sys) {
-  pl_heap* heap = pl_heap_new(sys->cfg.heap_cells, sys->store);
+static size_t er_reserve_spares(er_scheduler* sys, size_t n) {
+  ER_POOL_LOCK(sys);
+  if (n > sys->spare_slots)
+    n = sys->spare_slots;
+  sys->spare_slots -= n;
+  ER_POOL_UNLOCK(sys);
+  return n;
+}
+
+static void er_return_spares(er_scheduler* sys, pl_heap** heaps, size_t kept,
+                             size_t reserved) {
+  ER_POOL_LOCK(sys);
+  sys->spare_slots += reserved - kept;
+  for (size_t i = 0; i < kept; i++)
+    ax_arrpush(sys->spare_heaps, heaps[i]);
+  ER_POOL_UNLOCK(sys);
+}
+
+static er_actor* er_spawn(er_scheduler* sys, er_actor* parent) {
+  pl_heap* heap = NULL;
+  ER_POOL_LOCK(sys);
+  if (ax_arrlen(sys->spare_heaps)) {
+    heap = ax_arrpop(sys->spare_heaps);
+    sys->spare_slots++;
+  }
+  ER_POOL_UNLOCK(sys);
+  if (heap)
+    pl_heap_attach(heap, sys->store);
+  else
+    heap = pl_heap_new(sys->cfg.heap_cells, sys->store);
   pl_thread* t = pl_thread_new(heap);
   t->rplan_f = true; /* actors exist to perform effects */
   t->rplan_file_root_c = sys->cfg.file_root_c;
   t->rplan_file_mounts = sys->cfg.file_mounts;
   pl_thread_set_host_scope(t, (void*)sys->cfg.file_root_c);
-  return er_register(sys, heap, t, false);
+  return er_register(sys, heap, t, false, parent);
+}
+
+er_actor* er_scheduler_actor(er_scheduler* sys) {
+  return er_spawn(sys, NULL);
 }
 
 er_actor* er_scheduler_adopt(er_scheduler* sys, pl_thread* t) {
   ax_assume(pl_heap_store(t->heap) == sys->store,
             "er_scheduler_adopt: thread heap is not on the system store");
-  return er_register(sys, t->heap, t, true);
+  return er_register(sys, t->heap, t, true, NULL);
 }
 
 static void er_msg_free_list(er_scheduler* sys, er_msg* head);
@@ -264,8 +344,8 @@ void er_scheduler_free(er_scheduler* sys) {
   er_async_teardown(sys);
   er_http_teardown(sys); /* before the actors: transfers reference them */
   er_resource_teardown_scheduler(sys);
-  for (er_actor* a = sys->all_head; a != NULL;) {
-    er_actor* next = a->all_next;
+  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++) {
+    er_actor* a = sys->actors[i];
     er_msg_free_list(sys, a->mbox_head);
     a->mbox_head = a->mbox_tail = NULL;
     if (!a->reaped) { /* a reaped actor already gave these back */
@@ -279,12 +359,21 @@ void er_scheduler_free(er_scheduler* sys) {
       }
     }
     free(a);
-    a = next;
+  }
+  ax_arrfree(sys->actors);
+  while (sys->vacant) {
+    er_actor* a = sys->vacant;
+    sys->vacant = a->qnext;
+    free(a);
   }
   er_net_teardown(sys);
+  while (ax_arrlen(sys->spare_heaps))
+    pl_heap_free(ax_arrpop(sys->spare_heaps));
+  ax_arrfree(sys->spare_heaps);
 #ifndef ENKI_WASM
   ax_arrfree(sys->fds);
   ax_arrfree(sys->readers);
+  pthread_mutex_destroy(&sys->pool_mu);
   pthread_cond_destroy(&sys->cv);
   pthread_mutex_destroy(&sys->mu);
 #endif
@@ -307,10 +396,25 @@ uint64_t er_actor_id(const er_actor* a) {
 }
 
 er_actor* er_scheduler_actor_by_id(er_scheduler* sys, uint64_t id) {
-  for (er_actor* a = sys->all_head; a != NULL; a = a->all_next)
-    if (a->id == id)
-      return a;
-  return NULL;
+  ER_POOL_LOCK(sys);
+  er_actor* a = NULL;
+  if (id < sys->next_id) {
+    /* Lookup is a cold host operation. The only missing ids are finished
+     * zero-result children. Materialize their public state on demand. */
+    for (size_t i = 0; i < ax_arrlenu(sys->actors); i++)
+      if (sys->actors[i]->id == id) {
+        a = sys->actors[i];
+        break;
+      }
+    if (!a) {
+      a = er_record(sys, id, false);
+      a->status = ER_ACTOR_HALTED;
+      a->reaped = true;
+    }
+    a->observed = true;
+  }
+  ER_POOL_UNLOCK(sys);
+  return a;
 }
 
 pl_val er_actor_result(er_actor* a) {
@@ -404,12 +508,12 @@ static er_actor* er_dequeue_spawned(er_scheduler* sys) {
 static const char er_handle_type;
 typedef struct er_capability {
   uint64_t scope;
-  er_actor* target; /* NULL after CloseHandle; accessed atomically */
+  er_ref target; /* NULL slot after CloseHandle */
 } er_capability;
 
 pl_val er_actor_handle(er_actor* owner, er_actor* target) {
   ax_assume(owner->sys == target->sys, "capability crosses scheduler scopes");
-  er_capability cap = {.scope = owner->sys->scope, .target = target};
+  er_capability cap = {.scope = owner->sys->scope, .target = {target, target->id}};
   pl_thread* t = owner->t;
   return pl_mk_handle(t, &er_handle_type, &cap, sizeof(cap));
 }
@@ -425,9 +529,15 @@ static er_capability* er_handle_cap(er_actor* a, pl_val h) {
   return cap;
 }
 
+/* Resolve under scheduler ownership. A closed wrapper is invalid, while
+ * a valid wrapper for a finished actor still names a silent mailbox. */
+static er_actor* er_resolve(er_ref ref) {
+  return ref.slot && ref.slot->id == ref.id ? ref.slot : NULL;
+}
+
 static er_actor* er_handle_get(er_actor* a, pl_val h) {
   er_capability* cap = er_handle_cap(a, h);
-  return cap == NULL ? NULL : __atomic_load_n(&cap->target, __ATOMIC_ACQUIRE);
+  return cap ? er_resolve(cap->target) : NULL;
 }
 
 /* ── Actor-owned resource scopes & shared capabilities ─────────────────── */
@@ -740,8 +850,8 @@ static void er_resource_teardown_scheduler(er_scheduler* sys) {
   for (er_resource* r = shared; r != NULL; r = r->scope_next)
     r->in_scope = false;
   er_resource_close_detached_list(sys, shared);
-  for (er_actor* a = sys->all_head; a != NULL; a = a->all_next) {
-    er_resource* owned = er_actor_detach_scope_locked(a);
+  for (size_t i = 0; i < ax_arrlenu(sys->actors); i++) {
+    er_resource* owned = er_actor_detach_scope_locked(sys->actors[i]);
     er_resource_close_detached_list(sys, owned);
   }
 }
@@ -1451,7 +1561,7 @@ static void er_recv_ready(er_actor* a);
 
 /* Append to the mailbox; wake the receiver if it is parked on Recv. */
 static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
-                       const er_cap_item* caps, bool locked) {
+                       const er_cap_item* caps, bool locked, uint64_t target_id) {
   er_msg* m = malloc(sizeof(er_msg) + (size_t)ncaps * sizeof(er_cap_item));
   ax_assume(m != NULL, "oom");
   m->payload = payload;
@@ -1459,7 +1569,7 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
   m->ncaps = ncaps;
   for (uint32_t i = 0; i < ncaps; i++)
     m->caps[i] = caps[i];
-  if (to->reaped || to->status == ER_ACTOR_HALTED ||
+  if (to->id != target_id || to->reaped || to->status == ER_ACTOR_HALTED ||
       to->status == ER_ACTOR_CRASHED) {
     /* Nobody will ever read it: close owned transferred resources outside mu.
      */
@@ -1592,9 +1702,9 @@ static int64_t er_load_caps_locked(er_actor* a, size_t capslot,
   pl_val* elems = pl_app_args(row);
 
   for (uint32_t i = 0; i < n; i++) {
-    er_actor* target = er_handle_get(a, elems[i]);
-    if (target != NULL) {
-      caps[i] = (er_cap_item){.kind = ER_CAP_ACTOR, .actor = target};
+    er_capability* cap = er_handle_cap(a, elems[i]);
+    if (cap && cap->target.slot) {
+      caps[i] = (er_cap_item){.kind = ER_CAP_ACTOR, .actor = cap->target};
       continue;
     }
     er_resource_box* box = er_resource_box_get(a->sys, elems[i]);
@@ -1647,12 +1757,13 @@ static int64_t er_load_caps_locked(er_actor* a, size_t capslot,
 }
 
 /* An MT service begins under the scheduler mutex so it can mutate actor and
- * queue state.  Actor-private evaluation/store work may block, though, and
- * the actor already owns this worker; drop the global mutex around that work
- * so the replacement pool can keep scheduling unrelated actors. */
+ * queue state.  Drop the mutex around private store work and blocking host
+ * calls so other workers can keep scheduling unrelated actors. Only an
+ * actual host wait should defer GC. In-memory snapshots can drain while
+ * the collector waits for the enclosing mutator scope to finish. */
 static void er_service_unlock(er_scheduler* sys, bool locked) {
-  pl_store_mutator_blocking(sys->store);
 #ifdef ENKI_WASM
+  AX_UNUSED(sys);
   AX_UNUSED(locked);
 #else
   if (!locked)
@@ -1694,6 +1805,112 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
   uint32_t argc = pl_app_n(p);
   pl_val* args = pl_app_args(p);
 
+  if (er_op_is(name, "ActorTrace")) {
+    ax_assume(argc == 2, "ActorTrace arity");
+    er_actor* left = er_handle_get(a, args[0]);
+    er_actor* right = er_handle_get(a, args[1]);
+    if (sys->mode != ER_MODE_LIVE || !left || !right) {
+      er_crash_msg(a, "ActorTrace requires two live capabilities");
+      return;
+    }
+    /* The tracer compares slot addresses across the unlocked handshake. */
+    sys->tracing++;
+    er_service_unlock(sys, locked);
+    pl_store_mutator_park(sys->store);
+    pl_retention report;
+    bool ok = pl_store_retention(sys->store, left, right, &report);
+    pl_store_mutator_unpark(sys->store);
+    er_service_relock(sys, locked);
+    sys->tracing--;
+    if (!ok) {
+      pl_thread_deposit(t, 0);
+    } else {
+      pl_val fields[32 + 128];
+      for (unsigned i = 0; i < 32; i++)
+        fields[i] = report.bytes[i];
+      for (unsigned i = 0; i < 128; i++)
+        fields[32 + i] = report.sources[i];
+      enum { count = sizeof(fields) / sizeof(fields[0]) };
+      pl_gc_reserve(t, PL_APP_CELLS(count));
+      PL_GC_FORBID(t);
+      pl_val result = pl_mk_app_from(t, 0, count, fields);
+      PL_GC_ALLOW(t);
+      pl_thread_deposit(t, result);
+    }
+    a->status = ER_ACTOR_RUNNABLE;
+    er_enqueue(a);
+    return;
+  }
+  if (er_op_is(name, "ActorTrim")) {
+    ax_assume(argc == 1, "ActorTrim arity");
+    if (sys->mode != ER_MODE_LIVE) {
+      er_crash_msg(a, "ActorTrim requires live mode");
+      return;
+    }
+    size_t before = (a->heap->free - a->heap->from) * sizeof(pl_cell);
+    if (pl_is_nat63(args[0]) && before > args[0]) {
+      er_service_unlock(sys, locked);
+      pl_gc_trim(t);
+      er_service_relock(sys, locked);
+    }
+    size_t after = (a->heap->free - a->heap->from) * sizeof(pl_cell);
+    pl_thread_deposit(t, before > after ? before - after : 0);
+    a->status = ER_ACTOR_RUNNABLE;
+    er_enqueue(a);
+    return;
+  }
+  if (er_op_is(name, "ActorStats")) {
+    /* Observations are local to this live process. Replay has no workers
+     * or matching collection schedule, so refuse a nondeterministic read. */
+    if (sys->mode != ER_MODE_LIVE) {
+      er_crash_msg(a, "ActorStats requires live mode");
+      return;
+    }
+    size_t threads = 0;
+    if (sys->mt)
+      for (er_mt_worker* w = sys->mt->worker_head; w; w = w->next)
+        threads++;
+    pl_gc2_stats gc = pl_store_gc_stats(sys->store);
+    size_t n = 0;
+    for (er_msg* m = a->mbox_head; m; m = m->next)
+      n++;
+    pl_val fields[] = {a->id,
+                       a->slices,
+                       n,
+                       (size_t)(a->heap->free - a->heap->from) *
+                           sizeof(pl_cell),
+                       gc.collections,
+                       gc.live_bytes,
+                       sys->mt ? sys->mt->workers : 0,
+                       threads,
+                       gc.allocated_total,
+                       gc.reclaimed_bytes,
+                       gc.pause_ns,
+                       gc.max_pause_ns,
+                       gc.trace_ns,
+                       gc.cycle_ns,
+                       gc.pending_spans,
+                       gc.verified,
+                       gc.excess_bytes,
+                       gc.remembered_hits,
+                       gc.reserve_hits,
+                       gc.young_collections,
+                       gc.allocated_bytes,
+                       gc.external_bytes,
+                       gc.span_bytes,
+                       gc.capacity_bytes,
+                       gc.sweeping,
+                       a->heap->gc1_cycles};
+    enum { count = sizeof(fields) / sizeof(fields[0]) };
+    pl_gc_reserve(t, PL_APP_CELLS(count));
+    PL_GC_FORBID(t);
+    pl_val stats = pl_mk_app_from(t, 0, count, fields);
+    PL_GC_ALLOW(t);
+    pl_thread_deposit(t, stats);
+    a->status = ER_ACTOR_RUNNABLE;
+    er_enqueue(a);
+    return;
+  }
   bool until = er_op_is(name, "Until");
   if (until || er_op_is(name, "Await")) {
 #ifndef ENKI_WASM
@@ -1769,12 +1986,13 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
 
   if (er_op_is(name, "Send")) {
     ax_assume(argc == 2, "Send arity");
-    er_actor* to = er_handle_get(a, args[0]);
-    if (to == NULL) {
+    er_capability* cap = er_handle_cap(a, args[0]);
+    if (!cap || !cap->target.slot) {
       er_crash_msg(a, "invalid actor handle");
       er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
+    er_ref dest = cap->target;
     pl_val payload;
     pl_val payload_arg = args[1];
     er_service_unlock(sys, locked);
@@ -1785,7 +2003,9 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
       er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
-    er_deliver(to, payload, 0, NULL, locked); /* receiver wakes first */
+    er_actor* to = er_resolve(dest);
+    if (to)
+      er_deliver(to, payload, 0, NULL, locked, dest.id); /* receiver wakes first */
     pl_thread_deposit(t, 0);
     a->status = ER_ACTOR_RUNNABLE;
     er_enqueue(a);
@@ -1794,12 +2014,13 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
 
   if (er_op_is(name, "SendCaps")) {
     ax_assume(argc == 3, "SendCaps arity");
-    er_actor* to = er_handle_get(a, args[0]);
-    if (to == NULL) {
+    er_capability* cap = er_handle_cap(a, args[0]);
+    if (!cap || !cap->target.slot) {
       er_crash_msg(a, "invalid actor handle");
       er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
+    er_ref dest = cap->target;
     /* root msg and caps before any forcing/reserve moves the request */
     size_t base = t->vsp;
     pl_vpush(t, args[1]);
@@ -1822,7 +2043,7 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
       er_actor_cleanup_on_crash(sys, a, locked);
       return;
     }
-    er_deliver(to, payload, (uint32_t)ncaps, caps, locked);
+    er_deliver(dest.slot, payload, (uint32_t)ncaps, caps, locked, dest.id);
     free(caps);
     pl_thread_deposit(t, 0);
     a->status = ER_ACTOR_RUNNABLE;
@@ -1841,7 +2062,7 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
       er_crash(a);
       return;
     }
-    er_actor* child = er_scheduler_actor(sys);
+    er_actor* child = er_spawn(sys, a);
     er_actor_start(child, fn); /* child queued before the parent resumes */
     pl_val h = er_actor_handle(a, child);
     pl_thread_deposit(t, h);
@@ -2003,14 +2224,11 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
 
   if (er_op_is(name, "CloseHandle")) {
     ax_assume(argc == 1, "CloseHandle arity");
-    pl_val h = args[0];
-    /* unknown handles are a silent no-op; even handle 0 may be closed
-     * (Recv reads the inbox directly, without a capability lookup). */
-    er_capability* cap = er_handle_cap(a, h);
-    if (cap != NULL)
-      __atomic_store_n(&cap->target, NULL, __ATOMIC_RELEASE);
+    er_capability* cap = er_handle_cap(a, args[0]);
+    if (cap) /* Ordinary close is local, including handle 0. */
+      cap->target.slot = NULL;
     else
-      (void)er_resource_close_handle(a, h);
+      (void)er_resource_close_handle(a, args[0]);
     pl_thread_deposit(t, 0);
     a->status = ER_ACTOR_RUNNABLE;
     er_enqueue(a);
@@ -2029,23 +2247,42 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
 
 /*
  * A halted spawned actor is never resumed and nothing reads its thread or
- * heap again: free them, its unread mailbox and its self handle's root,
- * keeping only the result (snapshotted into the store and rooted by
- * er_gc2_roots) and the actor record that capabilities and ids still name.
- * Without this every actor ever spawned kept its thread stacks and trimmed
- * semispaces until er_scheduler_free, so a program spawning one per request
- * grew without bound.  Capabilities held by other actors keep naming the
- * record; a send to it is dropped in er_deliver.
+ * heap again. Drop the thread, mailbox, self handle and all heap roots.
+ * Only empty, detached mappings are reusable. A nonzero result is
+ * snapshotted into the store and rooted by er_gc2_roots. A private
+ * zero-result slot becomes reusable after teardown. Old capabilities
+ * retain the creation id even when the slot serves a new actor.
  *
  * Runs inside the store mutator scope of the slice that finished, so nothing
  * is collected before the result is rooted.  The collector takes the store's
  * locks and then the scheduler mutex (er_gc2_roots), so nothing here touches
  * the store while it holds that mutex: the snapshot is taken and the thread
- * and heap are freed with it released, as every service does
- * (er_service_unlock), and only the actor record changes under it.  The actor
+ * and heap are released outside it, as in other services. The actor
  * is marked halted together with its result, so nobody sees one without the
  * other.
  */
+static pl_thread* er_detach(er_actor* a, pl_val result) {
+  pl_thread* t = a->t;
+  a->status = ER_ACTOR_HALTED;
+  a->result = result;
+  a->mbox_head = a->mbox_tail = NULL;
+  a->t = NULL;
+  a->heap = NULL;
+  a->reaped = true;
+  return t;
+}
+
+static void er_drop_thread(pl_thread* t) {
+  er_actor* a = t->host;
+  /* Removing the root source finishes any outstanding GC loan first. */
+  pl_gc_del_root_source(t->heap, er_actor_roots, a);
+  a->self_handle = 0;
+  t->host = NULL;
+  t->rplan_no_resources = false;
+  t->rplan_effect_f = NULL;
+  pl_thread_free(t);
+}
+
 static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
   if (a->adopted || a->reaped) {
     a->status = ER_ACTOR_HALTED;
@@ -2058,37 +2295,35 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
 
   er_msg* mail = a->mbox_head;
   er_resource* owned = er_actor_detach_scope_locked(a);
-  pl_thread* t = a->t;
   pl_heap* heap = a->heap;
-  a->status = ER_ACTOR_HALTED;
-  a->result = result;
-  a->mbox_head = a->mbox_tail = NULL;
-  a->self_handle = 0;
-  a->t = NULL;
-  a->heap = NULL;
-  a->reaped = true;
-
+  pl_thread* t = er_detach(a, result);
   er_service_unlock(sys, locked);
   er_resource_close_detached_list(sys, owned);
   er_msg_free_list(sys, mail);
-  pl_gc_del_root_source(heap, er_actor_roots, a);
-  t->host = NULL;
-  t->rplan_no_resources = false;
-  t->rplan_effect_f = NULL;
-  pl_thread_free(t);
-  pl_heap_free(heap);
+  bool recycle = heap->cells == sys->cfg.heap_cells && er_reserve_spares(sys, 1);
+  er_drop_thread(t);
+  if (recycle)
+    heap = pl_heap_recycle(heap);
+  else
+    pl_heap_free(heap);
+  if (recycle)
+    er_return_spares(sys, &heap, heap != NULL, 1);
   er_service_relock(sys, locked);
+  ER_POOL_LOCK(sys);
+  er_recycle_actor(sys, a);
+  ER_POOL_UNLOCK(sys);
 }
 
 /* One scheduling step of a spawned (scheduler-owned) actor. */
 static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
                     bool locked) {
+  a->slices++;
   switch (s) {
   case PL_RUN_YIELDED:
     er_enqueue(a); /* round-robin fairness */
     break;
   case PL_RUN_DONE:
-    er_reap(sys, a, locked); /* the result stays readable (er_actor_result) */
+    er_reap(sys, a, locked);
     break;
   case PL_RUN_EXN:
     er_crash(a);
@@ -2117,13 +2352,16 @@ static bool er_service_idle(er_scheduler* sys) {
 
 static er_run_reason er_quiescence(er_scheduler* sys, bool spawned_only) {
   er_run_reason reason = ER_RUN_IDLE;
-  for (er_actor* it = sys->all_head; it; it = it->all_next) {
+  ER_POOL_LOCK(sys);
+  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++) {
+    er_actor* it = sys->actors[i];
     if ((!spawned_only || (!it->adopted && it->started)) &&
         er_actor_state(it) == ER_ACTOR_BLOCKED) {
       reason = ER_RUN_QUIESCENT;
       break;
     }
   }
+  ER_POOL_UNLOCK(sys);
   return reason;
 }
 
@@ -2870,9 +3108,11 @@ void er_scheduler_record(er_scheduler* sys, er_log* log) {
   ax_assume(er_log_events(log) == 0, "er_scheduler_record: log not empty");
   log->quantum = sys->cfg.quantum;
   sys->mode = ER_MODE_RECORD;
-  for (er_actor* a = sys->all_head; a; a = a->all_next)
-    if (a->t != NULL) /* a reaped actor has no thread */
-      a->t->rplan_no_resources = true;
+  ER_POOL_LOCK(sys);
+  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++)
+    if (er_actor_thread(sys->actors[i]) != NULL)
+      sys->actors[i]->t->rplan_no_resources = true;
+  ER_POOL_UNLOCK(sys);
   sys->rec = log;
   pl_set_io_hook(er_io_hook);
 }
@@ -2884,9 +3124,11 @@ void er_scheduler_replay(er_scheduler* sys, const er_log* log) {
   ax_assume(sys->curlm == NULL && sys->http_inflight_n == 0,
             "er_scheduler_replay: live http transfers exist");
   sys->mode = ER_MODE_REPLAY;
-  for (er_actor* a = sys->all_head; a; a = a->all_next)
-    if (a->t != NULL) /* a reaped actor has no thread */
-      a->t->rplan_no_resources = true;
+  ER_POOL_LOCK(sys);
+  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++)
+    if (er_actor_thread(sys->actors[i]) != NULL)
+      sys->actors[i]->t->rplan_no_resources = true;
+  ER_POOL_UNLOCK(sys);
   sys->play = log;
   sys->cursor = 0;
   pl_set_io_hook(er_io_hook);
@@ -2945,7 +3187,7 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload) {
                   memcmp(e->data, buf, (size_t)n) == 0,
               "er_log: replay divergence at a host injection");
   }
-  er_deliver(to, payload, 0, NULL, true);
+  er_deliver(to, payload, 0, NULL, true, to->id);
 #ifndef ENKI_WASM
   er_mu_unlock(sys);
 #endif

@@ -1145,14 +1145,10 @@ bool er_http_idle(er_scheduler* sys) {
     const er_event* e = er_replay_next(sys);
     ax_assume(e->kind == ER_EV_HTTP && e->op == er_mote("Fetch"),
               "er_log: replay divergence at a Fetch completion");
-    er_actor* a = NULL;
-    for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
-      if (it->http != NULL && it->id == e->actor) {
-        a = it;
-        break;
-      }
-    ax_assume(a != NULL, "er_log: replayed Fetch completion for an actor "
-                         "that is not fetch-parked");
+    er_actor* a = er_scheduler_actor_by_id(sys, e->actor);
+    ax_assume(a != NULL && a->http != NULL,
+              "er_log: replayed Fetch completion for an actor "
+              "that is not fetch-parked");
     ax_assume(memcmp(e->args_hash, a->http->args_hash, 32) == 0,
               "er_log: replay divergence at a Fetch completion");
     er_http_xfer* stub = a->http;

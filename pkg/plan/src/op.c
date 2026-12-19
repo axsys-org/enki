@@ -1443,6 +1443,9 @@ const pl_opdesc pl_ops[] = {
      * validate handle ownership and race cancellation with delivery. */
     OP83C_ASYNC("Await", 2, 0b11, 0, pl_op83_await),
     OP83C_ASYNC("Until", 1, 0b1, 0, pl_op83_actor_nat),
+    OP83C_ASYNC("ActorStats", 1, 0b1, 0, pl_op83_actor_nat),
+    OP83C_ASYNC("ActorTrace", 2, 0b11, 0, pl_op83_async2),
+    OP83C_ASYNC("ActorTrim", 1, 0b1, 0, pl_op83_actor_nat),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);

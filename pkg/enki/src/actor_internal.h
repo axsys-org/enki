@@ -16,6 +16,12 @@
 #include "plan/heap.h"
 #include "plan/value.h"
 
+/* A slot stays allocated until teardown. Its creation id changes on reuse. */
+typedef struct er_ref {
+  er_actor* slot;
+  uint64_t id;
+} er_ref;
+
 typedef enum {
   ER_CAP_ACTOR = 0,
   ER_CAP_RESOURCE_OWNED = 1,
@@ -25,7 +31,7 @@ typedef enum {
 typedef struct er_cap_item {
   er_cap_kind kind;
   union {
-    er_actor* actor;
+    er_ref actor;
     er_resource* res;
   };
 } er_cap_item;
@@ -106,11 +112,14 @@ typedef struct er_net_device er_net_device; /* net_abi.c */
 
 struct er_actor {
   er_scheduler* sys;
+  size_t index;    /* position in the dense root set */
   uint64_t id; /* creation order; deterministic tie-break key */
   pl_heap* heap;
   pl_thread* t;
   er_actor_status status;
   er_wait_kind wait_kind;
+  uint64_t slices;
+  bool observed; /* a raw pointer escaped to the host */
   bool started;
   bool adopted;      /* embedder-owned thread/heap; never HALTED, never freed */
   er_msg* mbox_head; /* arrival-order FIFO (matches reaver's Chan) */
@@ -122,7 +131,6 @@ struct er_actor {
   bool reaped;               /* halted: thread, heap, mailbox and self freed */
   pl_val result; /* a reaped actor's result, store-resident (a GC2 root) */
   er_actor* qnext;
-  er_actor* all_next;
 };
 
 /* ── Event log ─────────────────────────────────────────────────────────── */
@@ -167,9 +175,15 @@ struct er_scheduler {
 #endif
   er_actor* qhead; /* run queue */
   er_actor* qtail;
-  er_actor* all_head; /* every actor, creation order */
-  er_actor* all_tail;
-  uint64_t next_id;
+  er_actor** actors; /* dense live and observable records, under pool_mu */
+  er_actor* vacant;  /* reusable private Spawn records, linked by qnext */
+  uint64_t next_id;  /* creation order, independent of record reuse */
+  size_t tracing;    /* ActorTrace loans stable addresses across unlock */
+  pl_heap** spare_heaps; /* detached, empty, scheduler-sized */
+  size_t spare_slots; /* capacity left, accounting for returns in progress */
+#ifndef ENKI_WASM
+  pthread_mutex_t pool_mu; /* actor records and spare heaps */
+#endif
   uint64_t scope; /* process-unique capability lifetime, not persisted */
   er_mode mode;
   er_log* rec;        /* RECORD sink */
