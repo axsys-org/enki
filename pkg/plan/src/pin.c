@@ -8,6 +8,7 @@
 #include "axsys/sha256.h"
 #include "axsys/ds.h"
 #include "internal.h"
+#include "gc2_internal.h"
 #include "plan/build.h"
 #include "plan/canon.h"
 #include "plan/nat.h"
@@ -638,7 +639,7 @@ static void save_publish_targets(save_ctx* c) {
     save_item* item = &c->items[i];
     pl_cell* p = pl_ptr(item->source);
     if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0)
-      pl_pin_set_target(p, item->canonical);
+      pl_gc2_resolve(c->store, p, item->canonical);
   }
 }
 

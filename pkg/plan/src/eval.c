@@ -1975,6 +1975,8 @@ ret_opent: {
     if (idx < 0)
       pl_raise_msgf(t, "no primop %llu (argc %u)", (unsigned long long)opset,
                     argc);
+    if (!pl_is_nat63(name))
+      t->op_memo_refs = true;
     *memo = (struct pl_op_memo){
         .name = name, .opset = opset, .argc = argc, .idx = idx};
   }
@@ -2525,6 +2527,7 @@ static void pl_thread_unwind_run(pl_thread* t) {
 }
 
 void pl_thread_start(pl_thread* t, pl_val v) {
+  pl_gc_thaw(t->heap);
   ax_assume(!t->suspendable && t->centry_depth == 0,
             "pl_thread_start: thread is running");
   t->base_vsp = t->vsp;
@@ -2563,6 +2566,7 @@ void pl_thread_start_apply(pl_thread* t, pl_val f, size_t argc,
 }
 
 void pl_thread_abandon(pl_thread* t) {
+  pl_gc_thaw(t->heap);
   ax_assume(!t->suspendable && t->centry_depth == 0,
             "pl_thread_abandon: thread is running");
   ax_assume(t->status == PL_RUN_BLOCKED,
@@ -2571,6 +2575,7 @@ void pl_thread_abandon(pl_thread* t) {
 }
 
 void pl_thread_deposit(pl_thread* t, pl_val response) {
+  pl_gc_thaw(t->heap);
   ax_assume(t->status == PL_RUN_BLOCKED,
             "pl_thread_deposit: thread is not blocked");
   /* the machine resumes by RETURNing the response to the pending frame,
@@ -2606,6 +2611,7 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
             "pl_thread_run: thread is not runnable (status %d) — "
             "start it or deposit a response first",
             (int)t->status);
+  pl_gc_thaw(t->heap);
   /* the per-step check pre-decrements, so fuel 1 would yield before the
    * first step and the thread could never progress */
   ax_assume(fuel >= 2, "pl_thread_run: fuel quantum must be >= 2");

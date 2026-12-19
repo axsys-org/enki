@@ -9,6 +9,7 @@
 #include <stdio.h>
 
 pl_cell* pl_native_code_slots;
+uint64_t pl_native_code_revision;
 
 static bool native_unavailable(char* err, size_t cap) {
   if (err != NULL && cap != 0)
@@ -204,6 +205,7 @@ typedef struct native_store {
 } native_store;
 
 pl_cell* pl_native_code_slots;
+uint64_t pl_native_code_revision;
 static pthread_mutex_t native_open_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static bool nerror(char* err, size_t cap, const char* fmt, ...) {

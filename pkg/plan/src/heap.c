@@ -7,10 +7,13 @@
 #include <string.h>
 #ifndef ENKI_WASM
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "axsys/assume.h"
+#include "axsys/ds.h"
 #include "axsys/perf.h"
+#include "gc2_internal.h"
 #include "internal.h"
 #include "plan/store.h"
 #include "store_internal.h"
@@ -216,7 +219,7 @@ static pl_cell* pl_space_alloc(size_t cells) {
   ax_assume(((uintptr_t)(p + cells) & ~PL_ADDR_MASK) == 0,
             "heap address exceeds 56 bits");
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-  /* A semispace is discarded after every collection (pl_space_discard), so
+  /* By default a semispace is discarded after each collection, so
    * each cycle touches the whole of it again.  With 4 KiB pages that is one
    * fault for every 4 KiB allocated: a third of a build's time was spent in
    * the kernel's fault path.  Ask for huge pages where the space is large
@@ -245,6 +248,28 @@ static void pl_space_free(pl_cell* space, size_t cells) {
   (void)munmap(space, cells * sizeof(pl_cell));
 #endif
 }
+
+#ifndef ENKI_WASM
+/* Adjacent native mappings can be discarded or unmapped in one call. */
+static pl_cell* pl_spaces_base(pl_cell* a, pl_cell* b, size_t cells) {
+  if (a + cells == b)
+    return a;
+  return b + cells == a ? b : NULL;
+}
+#endif
+
+static void pl_spaces_free(pl_cell* from, pl_cell* to, size_t cells) {
+#ifndef ENKI_WASM
+  pl_cell* base = pl_spaces_base(from, to, cells);
+  if (base) {
+    pl_space_free(base, cells * 2);
+    return;
+  }
+#endif
+  pl_space_free(from, cells);
+  pl_space_free(to, cells);
+}
+
 static void pl_space_discard(pl_cell* space, size_t cells) {
 #ifdef ENKI_WASM
   (void)space;
@@ -265,43 +290,144 @@ static void pl_space_reuse(pl_cell* space, size_t cells) {
 }
 
 pl_heap* pl_heap_new(size_t cells, pl_store* store) {
-  if (cells < 4096)
-    cells = 4096;
+  if (cells < PL_HEAP_MIN_CELLS)
+    cells = PL_HEAP_MIN_CELLS;
   pl_heap* h = calloc(1, sizeof(*h));
   ax_assume(h != NULL, "oom");
   h->cells = cells;
   h->from = pl_space_alloc(cells);
   h->to = pl_space_alloc(cells);
+  pl_heap_attach(h, store);
+  return h;
+}
+
+void pl_heap_attach(pl_heap* h, pl_store* store) {
+  ax_assume(!h->store && !h->free, "heap already attached");
   h->free = h->from;
-  h->limit = h->from + cells;
+  h->limit = h->from + h->cells;
   h->store = store;
   if (store != NULL) {
     pl_store_lock(store);
-    h->gc2_next = store->heaps;
-    store->heaps = h;
+    h->gc2_index = (size_t)ax_arrlen(store->heaps);
+    ax_arrpush(store->heaps, h);
     pl_store_unlock(store);
   }
-  return h;
+}
+
+void pl_heap_set_reuse_limit(pl_heap* h, size_t cells) {
+#ifndef ENKI_WASM
+  /* A partial discard must start on a page boundary. */
+  long bytes = sysconf(_SC_PAGESIZE);
+  ax_assume(bytes >= (long)sizeof(pl_cell), "invalid native page size");
+  cells -= cells % ((size_t)bytes / sizeof(pl_cell));
+#endif
+  h->reuse_limit = cells;
+}
+
+static void pl_reclaim_space(pl_heap* h) {
+#if defined(__linux__) && !defined(ENKI_WASM)
+  if (h->discard_slot)
+    pl_gc2_reclaim_space(h);
+#else
+  (void)h;
+#endif
+}
+
+static void pl_heap_detach(pl_heap* h) {
+  pl_reclaim_space(h);
+  pl_gc_thaw(h);
+  ax_assume(h->threads == NULL, "free heap before its threads");
+  if (h->store != NULL) {
+    pl_store_lock(h->store);
+    size_t i = h->gc2_index;
+    ax_assume(h->store->heaps[i] == h, "unregistered heap");
+    pl_heap* last = ax_arrpop(h->store->heaps);
+    if (last != h) {
+      h->store->heaps[i] = last;
+      last->gc2_index = i;
+    }
+    pl_store_unlock(h->store);
+  }
+  ax_arrfree(h->gc2_roots);
+  free(h->roots);
+  *h = (pl_heap){.from = h->from, .to = h->to, .cells = h->cells};
 }
 
 void pl_heap_free(pl_heap* h) {
   if (h == NULL)
     return;
-  ax_assume(h->threads == NULL, "free heap before its threads");
-  if (h->store != NULL) {
-    pl_store_lock(h->store);
-    pl_heap** at = &h->store->heaps;
-    while (*at != h) {
-      ax_assume(*at != NULL, "unregistered heap");
-      at = &(*at)->gc2_next;
-    }
-    *at = h->gc2_next;
-    pl_store_unlock(h->store);
-  }
-  pl_space_free(h->from, h->cells);
-  pl_space_free(h->to, h->cells);
-  free(h->roots);
+  pl_heap_detach(h);
+  pl_spaces_free(h->from, h->to, h->cells);
   free(h);
+}
+
+pl_heap* pl_heap_recycle(pl_heap* h) {
+#if defined(__linux__) && !defined(ENKI_WASM)
+  /* Linux private anonymous mappings fault back as zero after DONTNEED.
+   * GC may have left data in either space, including the reuse prefix. */
+  pl_heap_detach(h);
+  pl_cell *a = h->from, *b = h->to;
+  size_t cells = h->cells, bytes = cells * sizeof(pl_cell);
+  pl_cell* base = pl_spaces_base(a, b, cells);
+  bool clean = base ? madvise(base, bytes * 2, MADV_DONTNEED) == 0
+                    : madvise(a, bytes, MADV_DONTNEED) == 0 &&
+                          madvise(b, bytes, MADV_DONTNEED) == 0;
+  if (clean)
+    return h;
+  pl_spaces_free(a, b, cells);
+  free(h);
+#else
+  pl_heap_free(h);
+#endif
+  return NULL;
+}
+
+#if defined(__linux__) && !defined(ENKI_WASM)
+static uintptr_t pl_pair_address(const pl_heap* h) {
+  return (uintptr_t)pl_spaces_base(h->from, h->to, h->cells);
+}
+
+static int pl_pair_order(const void* x, const void* y) {
+  uintptr_t a = pl_pair_address(*(pl_heap* const*)x);
+  uintptr_t b = pl_pair_address(*(pl_heap* const*)y);
+  return (a > b) - (a < b);
+}
+#endif
+
+size_t pl_heap_recycle_batch(pl_heap** heaps, size_t count) {
+  size_t kept = 0;
+#if defined(__linux__) && !defined(ENKI_WASM)
+  if (count > 1)
+    qsort(heaps, count, sizeof(*heaps), pl_pair_order);
+#endif
+  for (size_t i = 0; i < count;) {
+#if defined(__linux__) && !defined(ENKI_WASM)
+    /* Never bridge gaps. A split pair follows the single-heap path. */
+    uintptr_t base = pl_pair_address(heaps[i]);
+    if (base) {
+      size_t end = i;
+      size_t bytes = 0;
+      do {
+        pl_heap* h = heaps[end++];
+        pl_heap_detach(h);
+        bytes += 2 * h->cells * sizeof(pl_cell);
+      } while (end < count && pl_pair_address(heaps[end]) == base + bytes);
+      bool clean = madvise((void*)base, bytes, MADV_DONTNEED) == 0;
+      while (i < end) {
+        pl_heap* h = heaps[i++];
+        if (clean)
+          heaps[kept++] = h;
+        else
+          pl_heap_free(h);
+      }
+      continue;
+    }
+#endif
+    pl_heap* h = pl_heap_recycle(heaps[i++]);
+    if (h)
+      heaps[kept++] = h;
+  }
+  return kept;
 }
 
 pl_store* pl_heap_store(pl_heap* h) {
@@ -321,6 +447,7 @@ void pl_gc_allow(pl_heap* h) {
 /* ── Root sources ──────────────────────────────────────────────────────── */
 
 void pl_gc_add_root_source(pl_heap* h, pl_root_source src, void* src_ctx) {
+  pl_gc_thaw(h);
   if (h->nroots == h->rootcap) {
     h->rootcap = h->rootcap ? h->rootcap * 2 : 8;
     h->roots = realloc(h->roots, h->rootcap * sizeof(*h->roots));
@@ -332,6 +459,9 @@ void pl_gc_add_root_source(pl_heap* h, pl_root_source src, void* src_ctx) {
 void pl_gc_del_root_source(pl_heap* h, pl_root_source src, void* src_ctx) {
   for (size_t i = 0; i < h->nroots; i++) {
     if (h->roots[i].fn == src && h->roots[i].ctx == src_ctx) {
+      pl_gc_thaw(h);
+      if (i < h->gc2_owned_roots)
+        h->gc2_owned_roots = 0;
       h->roots[i] = h->roots[h->nroots - 1];
       h->nroots--;
       return;
@@ -578,21 +708,27 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
 #ifdef PL_CACHE_STATS
   t->cache_stats.gc_collections++;
 #endif
+  pl_gc_thaw(h);
   for (size_t i = 0; i < h->nroots; i++)
     h->roots[i].fn(pl_gc_visit, &gc, h->roots[i].ctx);
   for (pl_thread* th = h->threads; th; th = th->gc2_next) {
     /* Identity cache entries are weak; semispace reuse must not hit them. */
-    memset(th->op_memo, 0, sizeof(th->op_memo));
+    if (th->op_memo_refs) {
+      memset(th->op_memo, 0, sizeof(th->op_memo));
+      th->op_memo_refs = false;
+    }
   }
   pl_cheney_scan(&gc);
   for (size_t i = 0; i < h->nroots; i++)
     if (h->roots[i].fn == pl_thread_roots)
       pl_collect_update_targets(&gc, h->roots[i].ctx);
   h->live_cells = (size_t)(gc.target_free - target);
+  h->gc1_cycles++;
   h->free = gc.target_free;
 }
 
-static void pl_gc_collect(pl_thread* t, pl_heap* h) {
+static void pl_gc_collect(pl_thread* t, pl_heap* h, bool defer) {
+  pl_reclaim_space(h);
   pl_space_reuse(h->to, h->cells);
   pl_collect_into(t, h, h->to);
   pl_cell* old_from = h->from;
@@ -600,10 +736,22 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h) {
   h->to = old_from;
   h->limit = h->from + h->cells;
 
-  pl_space_discard(h->to, h->cells);
+#if defined(__linux__) && !defined(ENKI_WASM)
+  /* Only automatic flips of small, private actor heaps can be deferred.
+   * Explicit collection, trimming and full queues release pages here. */
+  if (defer && h->cells == PL_HEAP_MIN_CELLS && !h->reuse_limit &&
+      h->gc2_owned_roots == 2 && h->nroots == 2 && h->store &&
+      pl_gc2_discard_later(h))
+    return;
+#else
+  (void)defer;
+#endif
+  if (h->cells > h->reuse_limit)
+    pl_space_discard(h->to + h->reuse_limit, h->cells - h->reuse_limit);
 }
 
 static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
+  pl_reclaim_space(h);
   size_t old_cells = h->cells;
   size_t want = h->cells;
   while (want < h->live_cells + need_cells + (h->live_cells / 2) + 4096)
@@ -618,8 +766,7 @@ static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
   h->to = nto;
   h->cells = want;
   h->limit = h->from + want;
-  pl_space_free(old_from, old_cells);
-  pl_space_free(old_to, old_cells);
+  pl_spaces_free(old_from, old_to, old_cells);
 }
 
 void pl_invariant_failed(const char* file, int line, const char* func,
@@ -632,12 +779,14 @@ void pl_invariant_failed(const char* file, int line, const char* func,
 void pl_gc_reserve_slow(pl_thread* t, size_t cells) {
   pl_heap* h = t->heap;
 #ifdef PL_GC_STRESS
-  pl_gc_collect(t, h);
+  pl_gc_collect(t, h, false);
 #endif
   if (ax_likely(h->free + cells <= h->limit))
     return;
-  pl_gc_collect(t, h);
-  if (h->free + cells > h->limit)
+  pl_gc_collect(t, h, true);
+  /* A hot heap needs headroom for the next turn after evacuation. */
+  size_t spare = h->reuse_limit ? h->live_cells / 2 : 0;
+  if (cells + spare > pl_gc_headroom(t))
     pl_gc_grow(t, h, cells);
   ax_assume(h->free + cells <= h->limit, "heap exhausted after grow");
 }
@@ -661,22 +810,25 @@ bool pl_gc_collect_if_pressure(pl_thread* t, size_t allocation_floor_cells) {
                          : allocation_floor_cells;
   if (allocated_cells == 0 || allocated_cells < threshold)
     return false;
-  pl_gc_collect(t, h);
+  pl_gc_collect(t, h, false);
   return true;
 }
 
 void pl_gc_collect_now(pl_thread* t) {
-  pl_gc_collect(t, t->heap);
+  pl_gc_collect(t, t->heap, false);
 }
 
 void pl_gc_trim(pl_thread* t) {
   pl_heap* h = t->heap;
-  pl_gc_collect(t, h);
+  pl_gc_collect(t, h, false);
   size_t want = 4096;
   while (want < h->live_cells + 4096)
     want *= 2;
-  if (want >= h->cells)
+  if (want >= h->cells) {
+    if (h->reuse_limit)
+      pl_space_discard(h->to, h->cells < h->reuse_limit ? h->cells : h->reuse_limit);
     return;
+  }
   size_t old_cells = h->cells;
   pl_cell* old_from = h->from;
   pl_cell* old_to = h->to;
@@ -686,8 +838,7 @@ void pl_gc_trim(pl_thread* t) {
   h->to = pl_space_alloc(want);
   h->cells = want;
   h->limit = next + want;
-  pl_space_free(old_from, old_cells);
-  pl_space_free(old_to, old_cells);
+  pl_spaces_free(old_from, old_to, old_cells);
 }
 
 /* ── Thread ────────────────────────────────────────────────────────────── */
@@ -721,12 +872,15 @@ static void pl_thread_roots(pl_root_visit visit, void* gc_ctx, void* src_ctx) {
 }
 
 pl_thread* pl_thread_new(pl_heap* h) {
+  pl_gc_thaw(h);
   pl_thread* t = calloc(1, sizeof(*t));
   ax_assume(t != NULL, "oom");
   t->heap = h;
-  t->vcap = 4096;
+  /* Every parked continuation keeps both stacks. Start with 14 KiB on
+   * standard builds. Deeper calls grow each stack independently. */
+  t->vcap = 512;
   t->vstack = malloc(t->vcap * sizeof(pl_val));
-  t->fcap = 4096;
+  t->fcap = 256;
   t->fstack = malloc(t->fcap * sizeof(pl_frame));
   ax_assume(t->vstack != NULL && t->fstack != NULL, "oom");
 #ifdef PL_CACHE_STATS
@@ -747,6 +901,7 @@ pl_thread* pl_thread_new(pl_heap* h) {
 void pl_thread_free(pl_thread* t) {
   if (t == NULL)
     return;
+  pl_gc_thaw(t->heap);
   pl_profile_thread_free(t);
 #ifdef PL_CACHE_STATS
   pl_cache_stats_merge(&t->cache_stats);

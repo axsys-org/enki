@@ -1405,6 +1405,7 @@ TEST(exec, update_chain_coalesces_and_survives_gc) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
   size_t base = t->vsp;
+  size_t fcap0 = t->fcap;
   enum { DEPTH = 6000 };
 
   pl_vpush(t, 7);
@@ -1419,7 +1420,7 @@ TEST(exec, update_chain_coalesces_and_survives_gc) {
   ASSERT_EQ(t->fstack[0].kind, PL_F_UPD);
   ASSERT_EQ(t->fstack[0].argc, t->usp + 1);
   ASSERT(t->usp > 1000);
-  ASSERT_EQ(t->fcap, 4096); /* the generic frame stack never grew */
+  ASSERT_EQ(t->fcap, fcap0); /* the generic frame stack never grew */
 
   /* The compact target suffix is an independent GC root source. */
   pl_gc_collect_now(t);
