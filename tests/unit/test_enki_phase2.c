@@ -907,7 +907,7 @@ TEST(phase2, unix_and_tcp_http1_roundtrip_headers_query_and_methods) {
 
     ASSERT_EQ(drive_accept_to(sys, a, 2, UINT64_C(40000000)), ER_DRIVE_DONE);
     ASSERT_EQ(er_actor_state(peer), ER_ACTOR_HALTED);
-    ASSERT(!a->effectful);
+    ASSERT_EQ(er_async_inflight_count(sys), 0);
     ASSERT(res_is_err(pl_thread_result(t), "deadline"));
   }
 

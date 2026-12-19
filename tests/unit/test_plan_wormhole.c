@@ -222,6 +222,15 @@ static void assert_persistence_rejects_handle(pl_store* store) {
   ASSERT_EQ(drive(t), PL_RUN_DONE);
   ASSERT_EQ(pl_thread_result(t), t->vstack[2]);
   ASSERT_FALSE(pl_pin_is_hashed(t->vstack[2]));
+  /* Passing an opaque value through an immutable row or a PIN does
+   * not make it admissible to the data-only host inbox. */
+  for (size_t i = 0; i < 3; i++) {
+    pl_val v = pl_store_snapshot_normal(t, t->vstack[i]);
+    ASSERT_FALSE(pl_store_is_data(v));
+    ASSERT_FALSE(pl_store_is_data(pl_store_snapshot_normal(t, v)));
+  }
+  ASSERT(pl_store_is_data(0));
+  ASSERT(pl_store_is_data(pl_store_snapshot_normal(t, pl_nf(t, pl_pin(t, 12)))));
 
   char err[256] = {0};
   uint8_t hash[32];

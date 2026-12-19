@@ -46,7 +46,7 @@ typedef struct er_mt_executor er_mt_executor;
 typedef enum {
   ER_ACTOR_RUNNABLE = 0, /* in the run queue (or not yet started) */
   ER_ACTOR_BLOCKED,      /* parked on Recv against an empty mailbox */
-  ER_ACTOR_HALTED,       /* (fn 0) reached normal form */
+  ER_ACTOR_HALTED,       /* normalized, or retired on an empty Recv */
   ER_ACTOR_CRASHED, /* uncaught exception or invalid effect; never resumed */
 } er_actor_status;
 
@@ -66,6 +66,9 @@ typedef struct er_config {
 
 er_scheduler* er_scheduler_new(pl_store* store, er_config cfg);
 void er_scheduler_free(er_scheduler* sys);
+/* Optional reclamation fence for a stopped executor. Normal run/drive
+ * returns at logical completion. Scheduler teardown fences automatically. */
+void er_scheduler_wait_cleanup(er_scheduler* sys);
 
 /*
  * Create an actor (unstarted, not in the run queue).  Its thread is
@@ -78,7 +81,8 @@ pl_thread* er_actor_thread(er_actor* a);
  * the result before the next gc2 safe boundary. Shared-store host operations
  * require a mutator scope (see plan/store.h). Both actors must belong to the
  * same scheduler.
- * Actors live until scheduler teardown; capabilities cannot outlive its scope.
+ * Host pointers remain stable until scheduler teardown. Capabilities
+ * include the creation id and cannot address a reused slot.
  * Each minted handle closes independently; aliases of one handle close
  * together. */
 pl_val er_actor_handle(er_actor* owner, er_actor* target);
@@ -112,7 +116,7 @@ typedef enum {
   ER_RUN_QUIESCENT, /* live actors remain, all receive-blocked */
 } er_run_reason;
 
-/* Drive the system until nothing is runnable. */
+/* Drive to quiescence. Retired receivers no longer count as blocked. */
 er_run_reason er_scheduler_run(er_scheduler* sys);
 
 typedef struct er_mt_config {
@@ -124,19 +128,18 @@ typedef struct er_mt_config {
  * objects created by the API above but may run different scheduler-owned
  * actors on different OS threads.  er_mt_executor_drive keeps the adopted
  * root actor on the caller thread while a persistent worker pool runs spawned
- * actors in parallel.  The first descriptor-marked host effect permanently
- * binds a spawned actor to its current worker.  Profiling-only op-83 work does
- * not bind.  That worker runs no other actor; the executor replaces it in the
- * shared pool so a blocking syscall cannot strand unrelated actors.  Finished
- * dedicated workers are retained as spares and reused by later effectful
- * actors.
+ * actors in parallel.  Mailbox operations (including Spawn and Recv) and
+ * profiling alone stay on the shared pool.  A potentially blocking host
+ * effect temporarily adds a replacement worker.  At the first safe point
+ * after the call, the actor can run on any shared worker again.  The
+ * returning worker stays available as a spare.  The configured width limits
+ * general workers, not the number of concurrent blocking calls.
  *
  * One executor may be attached to a scheduler at a time.  Its threads persist
  * across run/drive calls and are joined by er_mt_executor_free; free the
  * executor before the scheduler.  While it is attached, use its run/drive
- * functions exclusively; effectful actors retain worker affinity between
- * calls.  er_mt_executor_drive has the same adopted-root completion and
- * abandonment contract as er_scheduler_drive.  The deterministic
+ * functions exclusively.  er_mt_executor_drive has the same adopted-root
+ * completion and abandonment contract as er_scheduler_drive.  The deterministic
  * er_scheduler_run / er_scheduler_drive paths remain the replay-capable
  * reference executor after the MT executor is freed; record/replay mode is
  * intentionally rejected here because concurrent direct-effect ordering is
@@ -162,6 +165,28 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root);
  * With the deterministic executor, inject only between run/drive calls.
  */
 void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload);
+
+#ifndef ENKI_WASM
+/* Host-driven live session. Run spawned actors across idle periods until
+ * free, sleeping on the shared queue between injections. Do not mix with
+ * run/drive. Free joins active slices, it does not drain outstanding jobs.
+ * Stop producers and finish any required replies before freeing. */
+void er_mt_executor_listen(er_mt_executor* ex);
+/* Resident only. Host bounds admission. Free joins accepted calls. */
+void er_mt_executor_blocking(er_mt_executor*, void (*call)(void*), void*);
+
+/* One passive adopted endpoint per consumer. Never drive it, run its thread,
+ * or consume the fd yourself. Watch returns a borrowed pollable fd (-1 on
+ * failure). A nonempty mailbox stays readable. Drain with take. Each take
+ * keeps its payload rooted until release, the next successful take or
+ * unwatch. The host receives immutable data only, no transferred handles.
+ * One consumer serializes these calls and stops before scheduler teardown.
+ * Unwatch detaches the fd but leaves unread messages queued. */
+int er_mailbox_watch(er_actor* endpoint);
+bool er_mailbox_take(er_actor* endpoint, pl_val* out);
+void er_mailbox_release(er_actor* endpoint);
+void er_mailbox_unwatch(er_actor* endpoint);
+#endif
 
 /* Live HTTP transfers (op 83 Fetch) registered on this scheduler. */
 size_t er_http_inflight_count(const er_scheduler* sys);
@@ -291,10 +316,12 @@ size_t er_async_inflight_count(const er_scheduler* sys);
 
 er_actor_status er_actor_state(const er_actor* a);
 uint64_t er_actor_id(const er_actor* a);
-/* Creation-ordered lookup (spawn order defines ids); NULL if unknown. */
+/* Cold host lookup by monotonic creation id. NULL if unknown. A returned
+ * record remains stable until scheduler teardown. Looking up a recycled
+ * child materializes its halted zero result and retains that record. */
 er_actor* er_scheduler_actor_by_id(er_scheduler* sys, uint64_t id);
-/* Normal-form result of a HALTED actor (the reference discards it; we
- * keep the heap until er_scheduler_free so embedders/tests can read). */
+/* Normal-form result of a HALTED actor, zero for a cancelled actor.
+ * A closed scope makes parked receivers appear halted before reclamation. */
 pl_val er_actor_result(er_actor* a);
 
 /*

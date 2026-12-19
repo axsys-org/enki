@@ -5,6 +5,8 @@
 #ifndef ENKI_WASM
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
+#include "axsys/fd.h"
 #endif
 
 #include "../../pkg/enki/src/actor_internal.h"
@@ -91,8 +93,12 @@ TEST(phase0b, mono_now_is_monotonic_and_sleep_ms_is_non_blocking) {
   uint64_t t0 = ax_monotonic_ns();
   pl_vpush(rt.t, pl_pin(rt.t, 83));
   pl_val name = pl_nat_from_bytes(rt.t, (const uint8_t*)"MonoNow", 7);
-  pl_val r1 = pl_apply(rt.t, rt.t->vstack[0], test_app1(rt.t, name, 0));
-  pl_val r2 = pl_apply(rt.t, rt.t->vstack[0], test_app1(rt.t, name, 0));
+  /* Construct the argument before reading the movable op pin. */
+  pl_val call = test_app1(rt.t, name, 0);
+  pl_vpush(rt.t, pl_apply(rt.t, rt.t->vstack[0], call));
+  call = test_app1(rt.t, name, 0);
+  pl_val r2 = pl_apply(rt.t, rt.t->vstack[0], call);
+  pl_val r1 = rt.t->vstack[1];
   ASSERT(pl_is_nat(r1));
   ASSERT(pl_is_nat(r2));
   ASSERT_GTE(pl_nat_u64_clamp(r1), t0);
@@ -126,7 +132,7 @@ TEST(phase0b, mono_now_is_monotonic_and_sleep_ms_is_non_blocking) {
   ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
   ASSERT_EQ(er_actor_state(sleeper), ER_ACTOR_HALTED);
   ASSERT_EQ(er_actor_state(fast), ER_ACTOR_HALTED);
-  ASSERT_FALSE(sleeper->effectful);
+  ASSERT_EQ(er_async_inflight_count(sys), 0);
   uint64_t fast_ns = pl_nat_u64_clamp(er_actor_result(fast));
   uint64_t sleeper_ns = pl_nat_u64_clamp(er_actor_result(sleeper));
   /* Fast peer ran before the 30ms timer elapsed. */
@@ -163,7 +169,6 @@ TEST(phase0b, mt_sleep_ms_does_not_bind_workers_and_runs_concurrently) {
   for (size_t i = 0; i < 4; i++) {
     ASSERT_EQ(er_actor_state(actors[i]), ER_ACTOR_HALTED);
     ASSERT_EQ(er_actor_result(actors[i]), 0);
-    ASSERT_FALSE(actors[i]->effectful);
   }
   er_mt_executor_free(ex);
   er_scheduler_free(sys);
@@ -317,7 +322,58 @@ static void* revoke_after_delay(void* arg) {
   return NULL;
 }
 
-TEST(phase0b, administrative_revocation_wakes_bound_async_wait) {
+static bool wait_for_state(er_actor* a, er_actor_status status) {
+  uint64_t limit = ax_monotonic_ms() + 3000;
+  do {
+    pthread_mutex_lock(&a->sys->mu);
+    bool ready = a->status == status;
+    pthread_mutex_unlock(&a->sys->mu);
+    if (ready)
+      return true;
+    (void)nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+  } while (ax_monotonic_ms() < limit);
+  return false;
+}
+
+TEST(phase0b, mail_interrupts_resident_fd_wait_without_consuming_the_message) {
+  test_rt rt = test_rt_new();
+  er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
+  er_actor* a = er_scheduler_actor(sys);
+  pl_thread* t = er_actor_thread(a);
+  int pair[2];
+  ASSERT_EQ(pipe(pair), 0);
+  size_t fd = ax_fd_add(pair[0]);
+  pl_val args[] = {fd + 1, 30000};
+  pl_vpush(t, code_effect83(t, ax_s5('A', 'w', 'a', 'i', 't'), 2, args));
+  pl_vpush(t, recv_code(t));
+  er_actor_start(a, actor_fn(t, code_seq(t, t->vstack[0], t->vstack[1])));
+  er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
+  er_mt_executor_listen(ex);
+  ASSERT(wait_for_state(a, ER_ACTOR_BLOCKED));
+  pthread_mutex_lock(&sys->mu);
+  er_wait_kind waiting = a->wait_kind;
+  pthread_mutex_unlock(&sys->mu);
+  ASSERT_EQ(waiting, ER_WAIT_ASYNC);
+  er_scheduler_inject(sys, a, 42);
+  ASSERT(wait_for_state(a, ER_ACTOR_HALTED));
+  er_mt_executor_free(ex);
+  ASSERT_EQ(pl_app_args(pl_ptr(er_actor_result(a)))[0], 42);
+  ASSERT_EQ(sys->async_inflight_n, 0);
+  ASSERT_EQ(sys->fd_count, 0);
+  /* A zero-time poll must see a ready descriptor without parking. */
+  ASSERT_EQ(write(pair[1], "!", 1), 1);
+  er_actor* poller = er_scheduler_adopt(sys, rt.t);
+  args[1] = 0;
+  pl_val poll = code_effect83(rt.t, ax_s5('A', 'w', 'a', 'i', 't'), 2, args);
+  ASSERT_EQ(drive_code(sys, poller, poll), ER_DRIVE_DONE);
+  ASSERT_EQ(pl_thread_result(rt.t), 1);
+  ASSERT_EQ(ax_fd_close(fd), 0);
+  close(pair[1]);
+  er_scheduler_free(sys);
+  test_rt_free(&rt);
+}
+
+static void check_revocation(bool resident) {
   static const char auth_kind;
   test_rt rt = test_rt_new();
   er_scheduler* sys = er_scheduler_new(rt.store, (er_config){.quantum = 4});
@@ -338,19 +394,35 @@ TEST(phase0b, administrative_revocation_wakes_bound_async_wait) {
   *rev_val = 403;
   ASSERT(er_async_bind_resource(w, a, t->vstack[0], async_build_u64,
                                 async_drop_free, rev_val));
+  er_async_wait_retain(w);
 
   revoke_thread_ctx rctx = {.sys = sys, .auth = t->vstack[0], .delay_ms = 15};
   pthread_t th;
   ASSERT_EQ(pthread_create(&th, NULL, revoke_after_delay, &rctx), 0);
 
-  ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
+  if (resident) {
+    er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 2});
+    er_mt_executor_listen(ex);
+    ASSERT(wait_for_state(a, ER_ACTOR_HALTED));
+    er_mt_executor_free(ex);
+  } else {
+    ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
+  }
   ASSERT_EQ(pthread_join(th, NULL), 0);
+  uint64_t late = 200;
+  ASSERT_FALSE(er_async_complete(w, async_build_u64, NULL, &late));
+  er_async_wait_release(w);
   ASSERT_EQ(__atomic_load_n(&cancels, __ATOMIC_ACQUIRE), 1);
   ASSERT_EQ(er_actor_state(a), ER_ACTOR_HALTED);
   ASSERT_EQ(er_actor_result(a), 403);
 
   er_scheduler_free(sys);
   test_rt_free(&rt);
+}
+
+TEST(phase0b, administrative_revocation_wakes_bound_async_wait) {
+  check_revocation(false);
+  check_revocation(true);
 }
 #endif
 
@@ -384,10 +456,28 @@ TEST(phase0b, owned_resource_closes_deterministically_on_halt_crash_and_close) {
   pl_val h_halt =
       er_resource_new_owned(a, &res_kind, &d_halt, dummy_close, dummy_drop);
   ASSERT_EQ(er_resource_get(a, h_halt, &res_kind), &d_halt);
+#ifndef ENKI_WASM
+  /* The owner halting must wake a waiter without an explicit Revoke. */
+  er_actor* waiter = er_scheduler_actor(sys);
+  pl_thread* wt = er_actor_thread(waiter);
+  er_actor_start(waiter, actor_fn(wt, recv_code(wt)));
+  run_until_blocked(wt);
+  sys->qhead = sys->qtail = NULL;
+  waiter->qnext = NULL;
+  uint32_t cancels = 0;
+  er_async_wait* w = er_async_park(sys, waiter, async_inc_cancel, &cancels);
+  uint64_t revoked = 403;
+  ASSERT(er_async_bind_resource(w, a, h_halt, async_build_u64, NULL, &revoked));
+#endif
   er_actor_start(a, actor_fn(er_actor_thread(a), 7));
   ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
   ASSERT_EQ(er_actor_state(a), ER_ACTOR_HALTED);
   ASSERT_EQ(__atomic_load_n(&d_halt.closes, __ATOMIC_ACQUIRE), 1);
+#ifndef ENKI_WASM
+  ASSERT_EQ(er_actor_state(waiter), ER_ACTOR_HALTED);
+  ASSERT_EQ(er_actor_result(waiter), 403);
+  ASSERT_EQ(cancels, 1);
+#endif
 
   /* Case 2: Crashing actor closes owned resource immediately. */
   dummy_res d_crash = {0};

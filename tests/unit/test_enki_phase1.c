@@ -414,9 +414,9 @@ TEST(phase1, stream_backpressure_suspends_and_respects_global_quota) {
   ASSERT_EQ(pthread_join(th1, NULL), 0);
   ASSERT_EQ(pthread_join(th2, NULL), 0);
 
-  /* Neither writer nor reader became effectful/bound. */
-  ASSERT_FALSE(writer->effectful);
-  ASSERT_FALSE(reader->effectful);
+  /* Both stream operations park without growing the shared pool. */
+  ASSERT_NOT_NULL(ex->worker_head->next);
+  ASSERT_NULL(ex->worker_head->next->next);
   ASSERT_EQ(er_actor_state(fast), ER_ACTOR_HALTED);
   ASSERT_EQ(er_actor_state(writer), ER_ACTOR_HALTED);
   ASSERT_EQ(er_actor_state(reader), ER_ACTOR_HALTED);

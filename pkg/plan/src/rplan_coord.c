@@ -65,6 +65,17 @@ pl_val pl_op83_fetch(pl_thread* t, size_t ab) {
   return rp_request(t, ab, 2);
 }
 
+pl_val pl_op83_await(pl_thread* t, size_t ab) {
+  rp_want_nat(t, ARG(0));
+  rp_want_nat(t, ARG(1));
+  return rp_request(t, ab, 2);
+}
+
+pl_val pl_op83_actor_nat(pl_thread* t, size_t ab) {
+  rp_want_nat(t, ARG(0));
+  return rp_request(t, ab, 1);
+}
+
 pl_val pl_op83_sleep(pl_thread* t, size_t ab) {
   rp_want_nat(t, ARG(0));
   return rp_request(t, ab, 1);

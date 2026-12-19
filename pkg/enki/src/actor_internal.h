@@ -16,6 +16,12 @@
 #include "plan/heap.h"
 #include "plan/value.h"
 
+/* A slot stays allocated until teardown. Its creation id changes on reuse. */
+typedef struct er_ref {
+  er_actor* slot;
+  uint64_t id;
+} er_ref;
+
 typedef enum {
   ER_CAP_ACTOR = 0,
   ER_CAP_RESOURCE_OWNED = 1,
@@ -25,7 +31,7 @@ typedef enum {
 typedef struct er_cap_item {
   er_cap_kind kind;
   union {
-    er_actor* actor;
+    er_ref actor;
     er_resource* res;
   };
 } er_cap_item;
@@ -77,6 +83,11 @@ struct er_async_wait {
   er_async_build_fn build;
   er_async_drop_fn drop_result;
   void* result_ctx;
+  bool mail_interrupt;
+#ifndef ENKI_WASM
+  size_t fd_key; /* borrowed descriptor token + 1, held to last wait ref */
+  int fd;
+#endif
   bool has_deadline;
   uint64_t deadline_ns;
   er_async_build_fn timeout_build;
@@ -99,14 +110,44 @@ typedef struct er_http_xfer er_http_xfer; /* http.c */
 typedef struct er_mt_worker er_mt_worker;
 typedef struct er_net_device er_net_device; /* net_abi.c */
 
+/* Only empty Recv waiters can transfer to the sweeper. Active members
+ * validate their numeric ticket against the stable source actor. */
+typedef struct er_scope {
+#ifndef ENKI_WASM
+  pl_retirement batch;
+#else
+  struct er_scope* next;
+#endif
+  er_actor* members;
+  uint64_t ticket;
+  size_t enrolled;
+  bool owner_finished; /* release this slot when its last member leaves */
+} er_scope;
+
 struct er_actor {
   er_scheduler* sys;
+  uint64_t parent; /* spawning actor id + 1, zero for host actors */
+  size_t index;    /* position in the dense root set */
+  /* A source owns one open cancellation scope. Only a child's parent
+   * can enroll it. Membership is independent of delegated handles. */
+  er_scope* owned;
+  er_actor* source;
+  uint64_t joined;
+  er_actor** scope_link;
+  er_actor* scope_next;
   uint64_t id; /* creation order; deterministic tie-break key */
   pl_heap* heap;
   pl_thread* t;
   er_actor_status status;
   er_wait_kind wait_kind;
+  uint64_t slices;
+#ifndef ENKI_WASM
+  int ready[2]; /* pipe for a passive host endpoint, both -1 if unwatched */
+  bool fetch_closed;
+#endif
+  bool observed; /* a raw pointer escaped to the host */
   bool started;
+  bool cancelled; /* retire at a scheduler boundary, never interrupt I/O */
   bool adopted;      /* embedder-owned thread/heap; never HALTED, never freed */
   er_msg* mbox_head; /* arrival-order FIFO (matches reaver's Chan) */
   er_msg* mbox_tail;
@@ -114,12 +155,9 @@ struct er_actor {
   er_http_xfer* http;        /* non-NULL iff wait_kind == ER_WAIT_HTTP */
   er_async_wait* async_wait; /* non-NULL iff wait_kind == ER_WAIT_ASYNC */
   er_resource* scope_head;   /* actor-owned resources, closed on exit */
-  bool effectful;            /* has initiated a descriptor-marked host effect */
-  er_mt_worker* owner;       /* dedicated MT worker after the first effect */
   bool reaped;               /* halted: thread, heap, mailbox and self freed */
   pl_val result; /* a reaped actor's result, store-resident (a GC2 root) */
   er_actor* qnext;
-  er_actor* all_next;
 };
 
 /* ── Event log ─────────────────────────────────────────────────────────── */
@@ -154,14 +192,30 @@ struct er_scheduler {
   pl_store* store;
   er_config cfg;
 #ifndef ENKI_WASM
+  size_t fd_count;
+  struct pollfd* fds;
+  er_async_wait** readers;
+  bool polling;
+  uint64_t polled_ms;
   pthread_mutex_t mu;
   pthread_cond_t cv;
 #endif
   er_actor* qhead; /* run queue */
   er_actor* qtail;
-  er_actor* all_head; /* every actor, creation order */
-  er_actor* all_tail;
-  uint64_t next_id;
+  er_actor** actors; /* dense live and observable records, under pool_mu */
+  er_actor* vacant;  /* reusable private Spawn records, linked by qnext */
+  uint64_t next_id;  /* creation order, independent of record reuse */
+  size_t tracing;    /* ActorTrace loans stable addresses across unlock */
+  pl_heap** spare_heaps; /* detached, empty, scheduler-sized */
+  size_t spare_slots; /* capacity left, accounting for returns in progress */
+#ifndef ENKI_WASM
+  pthread_mutex_t pool_mu; /* spare heaps and outstanding retirements */
+  pthread_cond_t pool_cv;
+  size_t pending;
+#else
+  er_scope* retired; /* cooperative fallback */
+#endif
+  uint64_t next_ticket; /* zero means no cancellation receipt */
   uint64_t scope; /* process-unique capability lifetime, not persisted */
   er_mode mode;
   er_log* rec;        /* RECORD sink */
@@ -171,7 +225,7 @@ struct er_scheduler {
   /* HTTP driver state (http.c).  curlm is a CURLM*, created lazily on
    * the first live/record Fetch and never in replay mode. */
   void* curlm;
-  er_http_xfer* http_inflight; /* singly linked; teardown walk */
+  er_http_xfer* http_inflight; /* intrusive; teardown walk */
   size_t http_inflight_n;
   er_http_xfer* http_done_head; /* completion FIFO, DONE-read order */
   er_http_xfer* http_done_tail;
@@ -183,6 +237,7 @@ struct er_scheduler {
   er_async_wait* async_done_head;
   er_async_wait* async_done_tail;
   size_t async_inflight_n;
+  uint64_t earliest_ns; /* lower bound, refreshed on expiry */
   er_resource* shared_res_head;
   er_net_device* net;
 
@@ -191,19 +246,19 @@ struct er_scheduler {
 
 typedef enum {
   ER_MT_GENERAL = 0, /* draws actors from the shared run queue */
-  ER_MT_BOUND,       /* runs exactly one effectful actor */
+  ER_MT_BLOCKING,    /* replaced for the current host call */
   ER_MT_SPARE,       /* retained for the next general-worker replacement */
 } er_mt_worker_role;
 
 struct er_mt_worker {
+  void (*call)(void*);
+  void* context;
   er_mt_executor* ex;
 #ifndef ENKI_WASM
   pthread_t thread;
   pthread_cond_t cv;
 #endif
   er_mt_worker_role role;
-  er_actor* actor;
-  bool ready;    /* bound actor is runnable but not in an active slice */
   bool holds_mu; /* this worker currently owns ex->sys->mu */
   er_mt_worker* next;
 };
@@ -217,10 +272,10 @@ struct er_mt_executor {
 #endif
   er_mt_worker* worker_head;
   size_t general_workers;
-  size_t ready_bound;  /* runnable actors on private worker queues */
   size_t busy_workers; /* outside sys->mu in an actor slice or CURLM pump */
   bool entered;        /* a run/drive API call is in progress */
   bool running;        /* workers may execute this generation */
+  bool resident;       /* stay available for future host injections */
   bool shutdown;
   er_run_reason reason;
 };
@@ -251,6 +306,7 @@ void er_http_service(er_scheduler* sys, er_actor* a, uint32_t argc,
 
 /* Nonblocking progress: curl_multi_perform + harvest completions.
  * LIVE deposits eagerly; RECORD only accumulates the done FIFO. */
+void er_http_revoke(er_actor* a);
 void er_http_pump(er_scheduler* sys);
 
 /* Empty-run-queue hook.  LIVE: wait in curl_multi_poll and deposit

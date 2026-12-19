@@ -638,8 +638,11 @@ void pl_store_save_unlock(pl_store* s) {
 /* ── Region allocation ─────────────────────────────────────────────────── */
 
 pl_cell* pl_store_try_alloc(pl_store* s, size_t cells) {
+  pl_cell* p = pl_gc2_take(s, cells);
+  if (p)
+    return p;
   pl_store_lock(s);
-  pl_cell* p = pl_gc2_alloc(s, cells);
+  p = pl_gc2_alloc(s, cells);
   pl_store_unlock(s);
   return p;
 }
@@ -717,6 +720,8 @@ pl_val pl_store_intern_get(pl_store* s, const uint8_t hash[32]) {
   memcpy(k.b, hash, 32);
   ptrdiff_t i = ax_hmgeti(s->intern, k);
   pl_val value = i < 0 ? 0 : s->intern[i].value;
+  if (value)
+    pl_gc2_promote(s, value);
   pl_store_unlock(s);
   return value;
 }
@@ -798,7 +803,11 @@ static pl_val snapshot_copy(pl_store* s, pl_snapshot_entry** map, pl_val v) {
               "snapshot: heap proxy has an inline PIN table");
     pl_val proxy = pl_store_mk_proxy(s, 0);
     ax_hmput(*map, v, proxy); /* before the body: preserve graph sharing */
+    pl_ptr(proxy)[0] = pl_hdr_set_flag(pl_ptr(proxy)[0], PL_F_SNAPSHOT_OPAQUE);
     pl_ptr(proxy)[5] = snapshot_copy(s, map, (pl_val)p[5]);
+    if (pl_store_is_data(pl_ptr(proxy)[5]))
+      pl_ptr(proxy)[0] = pl_hdr_make(PL_K_PIN, PL_F_NORMAL | PL_F_PIN_PROXY,
+                                    0, PL_PIN_CELLS(0));
     return proxy;
   }
 
@@ -818,23 +827,34 @@ static pl_val snapshot_copy(pl_store* s, pl_snapshot_entry** map, pl_val v) {
   }
   case PL_TAG_LAW: {
     pl_cell* np = pl_store_alloc(s, PL_LAW_CELLS);
-    np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL, 0, PL_LAW_CELLS);
+    np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL | PL_F_SNAPSHOT_OPAQUE,
+                        0, PL_LAW_CELLS);
     np[1] = pl_law_arity(p);
     out = pl_make(PL_TAG_LAW, np);
     ax_hmput(*map, v, out);
     np[2] = snapshot_copy(s, map, pl_law_name(p));
     np[3] = snapshot_copy(s, map, pl_law_body(p));
+    if (pl_store_is_data(np[2]) && pl_store_is_data(np[3]))
+      np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL, 0, PL_LAW_CELLS);
     return out;
   }
   case PL_TAG_APP: {
     uint32_t n = pl_app_n(p);
     pl_cell* np = pl_store_alloc(s, PL_APP_CELLS(n));
-    np[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, pl_app_need(p), PL_APP_CELLS(n));
+    /* A back edge to an unfinished node must fail closed. Fold the bit
+     * into the existing copy so re-sending a large snapshot stays O(1). */
+    np[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL | PL_F_SNAPSHOT_OPAQUE,
+                        pl_app_need(p), PL_APP_CELLS(n));
     out = pl_make(PL_TAG_APP, np);
     ax_hmput(*map, v, out);
     np[1] = snapshot_copy(s, map, pl_app_head(p));
-    for (uint32_t i = 0; i < n; i++)
+    bool data = pl_store_is_data(np[1]);
+    for (uint32_t i = 0; i < n; i++) {
       np[2 + i] = snapshot_copy(s, map, pl_app_args(p)[i]);
+      data &= pl_store_is_data(np[2 + i]);
+    }
+    if (data)
+      np[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, pl_app_need(p), PL_APP_CELLS(n));
     return out;
   }
   case PL_TAG_PIN:
@@ -1504,6 +1524,9 @@ void pl_store_register_canonical(pl_store* s, pl_val pin) {
   }
   ax_hmput(s->intern, key, pin);
   ax_arrpush(s->pins, pin);
+  if (pl_addr(pin) >= s->native_lo && pl_addr(pin) < s->native_hi &&
+      p[6] >= s->native_code_count)
+    s->native_code_count = p[6] + 1;
   if (pl_tag((pl_val)p[5]) == PL_TAG_LAW)
     pl_store_index_hashed_law_locked(s, pin);
   pl_store_unlock(s);
@@ -1607,12 +1630,17 @@ static pl_val st_ix_expr(pl_store* s, pl_val p66, uint64_t name) {
 }
 
 static void pl_store_init_ix(pl_store* s) {
+  /* Publish both permanent GC2 roots once. Row evaluation must not
+   * queue behind snapshots and weak-table cleanup on every access. */
+  if (__atomic_load_n(&s->ix0_expr, __ATOMIC_ACQUIRE))
+    return;
   pl_store_lock(s);
   if (s->ix0_expr != 0)
     goto done;
   pl_val p66 = pl_store_pin_of_nat(s, 66);
-  s->ix0_expr = st_ix_expr(s, p66, ax_s3('I', 'x', '0'));
+  pl_val ix0 = st_ix_expr(s, p66, ax_s3('I', 'x', '0'));
   s->ix1_expr = st_ix_expr(s, p66, ax_s3('I', 'x', '1'));
+  __atomic_store_n(&s->ix0_expr, ix0, __ATOMIC_RELEASE);
 done:
   pl_store_unlock(s);
 }
@@ -1627,7 +1655,7 @@ pl_val pl_store_ix1_expr(pl_store* s) {
   return s->ix1_expr;
 }
 
-/* Called with the world stopped and store.mu held. Code generations and
+/* Called while all mutators and the sweeper are stopped. Code generations and
  * their lock-free law tables retain their existing store lifetime for now.
  * Their literal graphs must survive even when their original PIN dies. */
 void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
@@ -1648,11 +1676,47 @@ void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
     }
   }
   /* Native images are terminals, but their process-local code slots aren't. */
+  if (!s->native_hi)
+    return;
   for (ptrdiff_t i = 0; i < ax_arrlen(s->pins); i++) {
     uintptr_t p = pl_addr(s->pins[i]);
     if (p >= s->native_lo && p < s->native_hi)
       visit_code(pl_pin_code(pl_ptr(s->pins[i])), ctx);
   }
+}
+
+/* Take a stable view of the insert-only registries after the gate opens.
+ * A law is published last. Its entry and the containing table stay live
+ * across compiler replacement. The original STW traversal is the oracle. */
+void pl_store_trace_programs(pl_store* s, pl_root_visit visit,
+                             void (*visit_code)(const pl_code*, void*), void* ctx) {
+  pl_store_lock(s);
+  size_t n = ax_arrlenu(s->codes), m = ax_arrlenu(s->lawblk_retired);
+  pl_code** codes = n ? malloc(n * sizeof(*codes)) : NULL;
+  pl_lawblk_table** tables = malloc((m + 1) * sizeof(*tables));
+  ax_assume((!n || codes) && tables, "oom");
+  if (n)
+    memcpy(codes, s->codes, n * sizeof(*codes));
+  if (m)
+    memcpy(tables, s->lawblk_retired, m * sizeof(*tables));
+  tables[m] = s->lawblk;
+  pl_store_unlock(s);
+  for (size_t i = 0; i < n; i++)
+    visit_code(codes[i], ctx);
+  for (size_t i = 0; i <= m; i++) {
+    pl_lawblk_table* tb = tables[i];
+    if (!tb)
+      continue;
+    for (size_t k = 0; k < tb->cap; k++) {
+      pl_val law = __atomic_load_n(&tb->slots[k].law, __ATOMIC_ACQUIRE);
+      if (law) {
+        visit(&law, ctx);
+        visit_code(tb->slots[k].code, ctx);
+      }
+    }
+  }
+  free(tables);
+  free(codes);
 }
 
 void pl_store_gc_weak(pl_store* s) {
@@ -1718,6 +1782,7 @@ void pl_store_free(pl_store* s) {
   if (s == NULL)
     return;
   PL_STORE_PROFILE("store.close");
+  pl_store_gc_wait(s); /* The marker borrows store-owned code and tables. */
   pl_store_cache_checkpoint(); /* rows compiled since the last Save */
   if (s->compiler_t != NULL)
     pl_thread_free(s->compiler_t);

@@ -321,6 +321,7 @@ static inline pl_val pl_pin_body(pl_cell* p) {
  * image. The side mapping is published before the store can be used and is
  * released only after all its evaluators have stopped. */
 extern pl_cell* pl_native_code_slots;
+extern uint64_t pl_native_code_revision;
 static inline pl_cell* pl_pin_code_slot(pl_cell* p) {
 #ifndef ENKI_WASM
   uintptr_t addr = (uintptr_t)p & PL_ADDR_MASK;
@@ -350,8 +351,10 @@ static inline void* pl_pin_code(pl_cell* p) {
 static inline void pl_pin_set_code(pl_cell* p, void* code) {
   p = pl_pin_resolved(p);
   ax_assume(!pl_pin_is_proxy(p), "pl_pin_set_code on an unresolved PIN proxy");
-  __atomic_store_n(pl_pin_code_slot(p), (pl_cell)(uintptr_t)code,
-                   __ATOMIC_RELEASE);
+  pl_cell* slot = pl_pin_code_slot(p);
+  __atomic_store_n(slot, (pl_cell)(uintptr_t)code, __ATOMIC_RELEASE);
+  if (slot != &p[6])
+    __atomic_add_fetch(&pl_native_code_revision, 1, __ATOMIC_RELEASE);
 }
 static inline uint32_t pl_pin_npins(pl_cell* p) {
   p = pl_pin_resolved(p);

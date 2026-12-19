@@ -195,6 +195,10 @@ static pl_silo_reader bundle_reader_new(bundle_reader* r) {
       .ctx = r, .read = bundle_read, .rewind = bundle_rewind, .len = r->len};
 }
 
+static bool import_bundle(pl_store* s, bundle_store* b, const uint8_t* bytes,
+                          size_t len, const uint8_t entry_hash[32], pl_val* entry,
+                          char* err, size_t err_cap);
+
 pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
                               const uint8_t entry_hash[32], pl_val* entry,
                               char* err, size_t err_cap) {
@@ -213,6 +217,27 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
                                                 .put_root = bundle_put_root,
                                                 .close = bundle_close});
   s->format = PL_STORE_FORMAT_BUNDLE_V1;
+  if (import_bundle(s, b, bytes, len, entry_hash, entry, err, err_cap))
+    return s;
+  pl_store_free(s);
+  return NULL;
+}
+
+bool pl_store_import_bundle(pl_store* s, const uint8_t* bytes, size_t len,
+                            const uint8_t entry_hash[32], pl_val* entry,
+                            char* err, size_t err_cap) {
+  *entry = 0;
+  bundle_store* b = calloc(1, sizeof(*b));
+  if (!b)
+    return bundle_error(err, err_cap, "out of memory importing bundle");
+  bool ok = import_bundle(s, b, bytes, len, entry_hash, entry, err, err_cap);
+  bundle_close(b);
+  return ok;
+}
+
+static bool import_bundle(pl_store* s, bundle_store* b, const uint8_t* bytes,
+                          size_t len, const uint8_t entry_hash[32], pl_val* entry,
+                          char* err, size_t err_cap) {
   pl_store* scratch = pl_store_new_mem();
   pl_heap* heap = pl_heap_new(1U << 16, s);
   pl_thread* t = pl_thread_new(heap);
@@ -292,10 +317,7 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
   pl_thread_free(t);
   pl_heap_free(heap);
   pl_store_free(scratch);
-  if (!ok) {
-    pl_store_free(s);
+  if (!ok)
     *entry = 0;
-    return NULL;
-  }
-  return s;
+  return ok;
 }

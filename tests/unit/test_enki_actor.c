@@ -1,6 +1,7 @@
 #include "test.h"
 #include "plan/rplan.h"
 #include <limits.h>
+#include <poll.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -402,8 +403,6 @@ TEST(actor, mt_profile_only_actor_does_not_bind_worker) {
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_IDLE);
   ASSERT_EQ(er_actor_state(a), ER_ACTOR_HALTED);
-  ASSERT_FALSE(a->effectful);
-
   size_t worker_n = 0;
   for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next)
     worker_n++;
@@ -414,7 +413,7 @@ TEST(actor, mt_profile_only_actor_does_not_bind_worker) {
   test_rt_free(&rt);
 }
 
-TEST(actor, mt_bound_spawn_wakes_general_worker_without_broadcast) {
+TEST(actor, mt_spawn_after_blocking_read_returns_to_general_pool) {
   int pipe_fd[2];
   ASSERT_EQ(pipe(pipe_fd), 0);
   size_t read_handle = ax_fd_add(pipe_fd[0]);
@@ -439,19 +438,16 @@ TEST(actor, mt_bound_spawn_wakes_general_worker_without_broadcast) {
   t->vsp = base;
   er_actor_start(parent, actor_fn(t, body));
 
-  /* Recv binds the parent to the only original worker and leaves the
-   * replacement general worker parked between executor generations. */
+  /* Recv suspends the parent without expanding the pool. */
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_QUIESCENT);
   ASSERT_EQ(er_actor_state(parent), ER_ACTOR_BLOCKED);
+  ASSERT_NULL(ex->worker_head->next);
 
-  /* On the second generation the replacement runs sentinel while the bound
-   * parent waits in Read.  The general worker holds sys->mu continuously from
-   * marking sentinel HALTED until it waits on sys->cv, so observing HALTED
-   * under that mutex proves the worker has reached the shared-cv wait. */
+  /* Put the parent first so the sentinel needs the replacement worker. */
+  er_scheduler_inject(sys, parent, 123);
   er_actor* sentinel = er_scheduler_actor(sys);
   er_actor_start(sentinel, actor_fn(er_actor_thread(sentinel), 9));
-  er_scheduler_inject(sys, parent, 123);
   mt_run_task task = {.ex = ex};
   pthread_t runner;
   ASSERT_EQ(pthread_create(&runner, NULL, mt_run_task_main, &task), 0);
@@ -472,6 +468,9 @@ TEST(actor, mt_bound_spawn_wakes_general_worker_without_broadcast) {
 
   ASSERT_EQ(pthread_join(runner, NULL), 0);
   ASSERT_EQ(task.reason, ER_RUN_IDLE);
+  ASSERT_EQ(ex->general_workers, 1);
+  ASSERT_NOT_NULL(ex->worker_head->next);
+  ASSERT_NULL(ex->worker_head->next->next);
   ASSERT_EQ(er_actor_state(parent), ER_ACTOR_HALTED);
   ASSERT_EQ(er_actor_result(parent), 0);
   ASSERT_EQ(er_actor_state(sentinel), ER_ACTOR_HALTED);
@@ -533,10 +532,7 @@ TEST(actor, mt_blocking_effect_replenishes_shared_pool) {
   er_actor_start(a, actor_fn(at, sleep_code(at, 1)));
   er_actor_start(b, actor_fn(bt, sleep_code(bt, 1)));
 
-  /* With one shared worker and no executor affinity/compensation these
-   * sleeps serialize and take at least two seconds.  Each actor's first
-   * RPLAN effect instead claims its worker and immediately replenishes the
-   * shared pool, allowing both blocking syscalls to overlap. */
+  /* Even with one worker the two waits must overlap. */
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   double before = monotonic_seconds();
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_IDLE);
@@ -779,7 +775,7 @@ TEST(actor, mt_deadlock_rechecks_after_concurrent_injection) {
 }
 #endif
 
-TEST(actor, mt_free_detaches_bound_actor) {
+TEST(actor, parked_recv_survives_executor_teardown) {
   test_rt rt = test_rt_new();
   er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
   er_actor* a = er_scheduler_actor(sys);
@@ -789,7 +785,7 @@ TEST(actor, mt_free_detaches_bound_actor) {
   er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){.workers = 1});
   ASSERT_EQ(er_mt_executor_run(ex), ER_RUN_QUIESCENT);
   ASSERT_EQ(er_actor_state(a), ER_ACTOR_BLOCKED);
-  er_mt_executor_free(ex); /* releases the actor's private worker affinity */
+  er_mt_executor_free(ex);
 
   er_scheduler_inject(sys, a, 77);
   ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
@@ -892,6 +888,104 @@ static er_drive_status drive_host_code(er_scheduler* sys, er_actor* a,
   t->vsp = base;
   pl_thread_start(t, call);
   return er_scheduler_drive(sys, a);
+}
+
+TEST(actor, passive_mailbox_readiness_and_gc_loan) {
+  test_rt rt = test_rt_new();
+  er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
+  er_actor* inbox = er_scheduler_adopt(sys, rt.t);
+  pl_store_mutator_enter(rt.store);
+  pl_val bytes = pl_nat_from_bytes(rt.t, (const uint8_t*)"immutable", 9);
+  pl_val msg = pl_store_snapshot_normal(rt.t, bytes);
+  er_scheduler_inject(sys, inbox, msg);
+  pl_store_mutator_leave(rt.store);
+  struct pollfd fd = {.fd = er_mailbox_watch(inbox), .events = POLLIN};
+  ASSERT(fd.fd >= 0);
+  ASSERT_EQ(poll(&fd, 1, 0), 1);
+  er_scheduler_inject(sys, inbox, inbox->self_handle);
+  pl_store_gc_collect(rt.store);
+  pl_store_gc_wait(rt.store);
+  pl_val got;
+  ASSERT(er_mailbox_take(inbox, &got));
+  ASSERT_EQ(poll(&fd, 1, 0), 1);
+  /* A rejected capability neither escapes nor releases the data loan. */
+  ASSERT_FALSE(er_mailbox_take(inbox, &got));
+  ASSERT_EQ(poll(&fd, 1, 0), 0);
+  pl_store_gc_collect(rt.store);
+  pl_store_gc_wait(rt.store);
+  ASSERT(pl_store_owns(rt.store, got));
+  ASSERT_EQ(got, msg);
+  er_mailbox_release(inbox);
+  er_scheduler_inject(sys, inbox, 99);
+  er_mailbox_unwatch(inbox);
+  fd.fd = er_mailbox_watch(inbox);
+  ASSERT_EQ(poll(&fd, 1, 0), 1);
+  ASSERT(er_mailbox_take(inbox, &got));
+  ASSERT_EQ(got, 99);
+  ASSERT_EQ(poll(&fd, 1, 0), 0);
+  ASSERT_FALSE(er_mailbox_take(inbox, &got));
+  er_scheduler_free(sys);
+  test_rt_free(&rt);
+}
+
+static pl_val scope_effect(er_scheduler* sys, er_actor* a, const char* name,
+                           size_t n, const pl_val* args) {
+  pl_thread* t = er_actor_thread(a);
+  pl_val op = pl_nat_from_bytes(t, (const uint8_t*)name, strlen(name));
+  er_drive_status status =
+      drive_host_code(sys, a, code_effect83(t, op, n, args));
+  ax_assume(status == ER_DRIVE_DONE, "scope effect failed");
+  return pl_thread_result(t);
+}
+
+TEST(actor, send_authority_does_not_confer_lifecycle_rights) {
+  test_rt rt = test_rt_new();
+  er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
+  pl_thread* t = rt.t;
+  er_actor* parent = er_scheduler_adopt(sys, t);
+  pl_val fn = actor_fn(t, recv_code(t));
+  pl_val spawn = code_effect(t, ax_s5('S', 'p', 'a', 'w', 'n'), 1, &fn);
+  ASSERT_EQ(drive_host_code(sys, parent, spawn), ER_DRIVE_DONE);
+  pl_vpush(t, pl_thread_result(t));
+  er_actor* child = er_scheduler_actor_by_id(sys, 1);
+  ASSERT_NOT_NULL(child);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_BLOCKED);
+  pl_heap* heap = pl_heap_new(256, rt.store);
+  pl_thread* ot = pl_thread_new(heap);
+  er_actor* other = er_scheduler_adopt(sys, ot);
+  pl_vpush(ot, er_actor_handle(other, child));
+  pl_val foreign[] = {0, ot->vstack[0]};
+  ASSERT_EQ(scope_effect(sys, other, "JoinScope", 2, foreign), 0);
+  ASSERT_EQ(scope_effect(sys, other, "RevokeFetch", 1, foreign + 1), 0);
+  ASSERT_EQ(scope_effect(sys, other, "StopParked", 1, foreign + 1), 0);
+
+  /* The old tagged CloseHandle envelope must be inert. */
+  pl_val stop = pl_nat_from_bytes(t, (const uint8_t*)"StopParked", 10);
+  pl_vpush(t, test_app1(t, stop, t->vstack[0]));
+  pl_val close = pl_nat_from_bytes(t, (const uint8_t*)"CloseHandle", 11);
+  ASSERT_EQ(
+      drive_host_code(sys, parent, code_effect(t, close, 1, t->vstack + 1)),
+      ER_DRIVE_DONE);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_BLOCKED);
+  pl_val pair[] = {0, t->vstack[0]};
+  pl_val ticket = scope_effect(sys, parent, "JoinScope", 2, pair);
+  ASSERT(ticket > 0);
+  pl_vpush(ot, er_actor_handle(other, parent));
+  ASSERT_EQ(scope_effect(sys, other, "CancelScope", 1, ot->vstack + 1), 0);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_BLOCKED);
+  ASSERT_EQ(scope_effect(sys, parent, "CancelScope", 1, pair), ticket);
+  er_scheduler_wait_cleanup(sys);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_HALTED);
+  fn = actor_fn(t, recv_code(t));
+  spawn = code_effect(t, ax_s5('S', 'p', 'a', 'w', 'n'), 1, &fn);
+  ASSERT_EQ(drive_host_code(sys, parent, spawn), ER_DRIVE_DONE);
+  pl_vpush(t, pl_thread_result(t));
+  ASSERT_EQ(scope_effect(sys, parent, "StopParked", 1, t->vstack + 2), 1);
+  ASSERT_EQ(scope_effect(sys, parent, "StopParked", 1, t->vstack + 2), 0);
+  er_scheduler_free(sys);
+  pl_thread_free(ot);
+  pl_heap_free(heap);
+  test_rt_free(&rt);
 }
 
 TEST(actor, sendcaps_reminted_in_receiver) {

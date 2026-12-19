@@ -13,6 +13,7 @@
 #include "axsys/sha256.h"
 #include "axsys/util.h"
 #include "internal.h"
+#include "gc2_internal.h"
 #include "plan/build.h"
 #include "plan/canon.h"
 #include "plan/debug.h"
@@ -37,6 +38,14 @@
  */
 
 #define ARG(i) (t->vstack[ab + (i)])
+
+/* Same closed-value boundary as Send. No mailbox, capability or pin hash. */
+static pl_val op_snapshot(pl_thread* t, size_t ab) {
+  pl_val value = pl_store_snapshot_normal(t, ARG(0));
+  if (!pl_store_is_data(value))
+    pl_raise_msg(t, "Snapshot requires data without handles");
+  return value;
+}
 
 /* ── Small helpers ─────────────────────────────────────────────────────── */
 
@@ -872,7 +881,7 @@ static void pl_eq_publish(pl_store* store, pl_val proxy, pl_val target) {
   pl_store_save_lock(store);
   pl_cell* p = pl_ptr(proxy);
   if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0)
-    pl_pin_set_target(p, target);
+    pl_gc2_resolve(store, p, target);
   pl_store_save_unlock(store);
 }
 
@@ -1164,7 +1173,7 @@ static pl_val op_load(pl_thread* t, size_t ab) {
 /* coordination effects: the machine blocks instead of executing;
  * deep is the initiation-time payload normalization */
 #define OP82C(name, argc, mask, deep, body)                                    \
-  {82, 0, name, argc, mask, deep, PL_HOST_OP_NONE, true, true, body}
+  {82, 0, name, argc, mask, deep, PL_HOST_OP_NONE, false, true, body}
 /* Evaluator-local op 83 entries: no host-effect worker affinity. */
 #define OP83_LOCAL(name, argc, mask, body)                                     \
   {83, 0, name, argc, mask, 0, PL_HOST_OP_NONE, false, false, body}
@@ -1326,7 +1335,7 @@ const pl_opdesc pl_ops[] = {
      * inside them run as the caller's own execution before the request parks.
      */
     OP83C("ReadFolder", 1, 0b1, 0, pl_op83_read_folder),
-    OP83C("Fetch", 2, 0b11, 0b11, pl_op83_fetch),
+    OP83C_ASYNC("Fetch", 2, 0b11, 0b11, pl_op83_fetch),
     /* Non-binding timer sleep (seconds). Sleep remains index 126. */
     OP83C_ASYNC("Sleep", 1, 0b1, 0, pl_op83_sleep),
     OP83_LOCAL("ZoneStart", 1, 0b1, pl_op83_zone_start),
@@ -1428,6 +1437,19 @@ const pl_opdesc pl_ops[] = {
   {83, 0, name, 2, 0, 0b11, PL_HOST_OP_NONE, true, false, pl_op83_mesa},
 #include "../../mesa/include/ops.def"
 #undef MESA_OP
+    OP83_LOCAL_DEEP("Snapshot", 1, 0b1, 0b1, op_snapshot),
+    /* Keep the existing Mesa and network indices. These coordination
+     * requests park the caller, never a worker. Only the scheduler can
+     * validate handle ownership and race cancellation with delivery. */
+    OP83C_ASYNC("Await", 2, 0b11, 0, pl_op83_await),
+    OP83C_ASYNC("Until", 1, 0b1, 0, pl_op83_actor_nat),
+    OP83C_ASYNC("ActorStats", 1, 0b1, 0, pl_op83_actor_nat),
+    OP83C_ASYNC("ActorTrace", 2, 0b11, 0, pl_op83_async2),
+    OP83C_ASYNC("ActorTrim", 1, 0b1, 0, pl_op83_actor_nat),
+    OP83C_ASYNC("RevokeFetch", 1, 0b1, 0, pl_op83_async1),
+    OP83C_ASYNC("StopParked", 1, 0b1, 0, pl_op83_async1),
+    OP83C_ASYNC("JoinScope", 2, 0b11, 0, pl_op83_async2),
+    OP83C_ASYNC("CancelScope", 1, 0b1, 0, pl_op83_async1),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);
@@ -1575,13 +1597,6 @@ static bool nat_name_eq(pl_val v, const char* s) {
   return true;
 }
 
-enum {
-  PL_MESA_OP_COUNT = 0
-#define MESA_OP(name) +1
-#include "../../mesa/include/ops.def"
-#undef MESA_OP
-};
-
 int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
   pl_opbucket b = pl_op_lookup_bucket(opset, argc);
   for (size_t j = 0; j < b.n; j++) {
@@ -1593,9 +1608,10 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
                           : (pl_is_nat63(name) && d->name == name))
       return (int)i;
   }
-  if (opset == 83 && argc == 2) {
-    for (size_t i = pl_nops - PL_MESA_OP_COUNT; i < pl_nops; i++)
-      if (nat_name_eq(name, pl_ops[i].name_c))
+  if (opset == 83) {
+    /* The tail follows the fixed-index ops, including the Mesa table. */
+    for (size_t i = 184; i < pl_nops; i++)
+      if (pl_ops[i].argc == argc && nat_name_eq(name, pl_ops[i].name_c))
         return (int)i;
   }
   return -1;

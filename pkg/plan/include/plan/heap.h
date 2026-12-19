@@ -232,6 +232,7 @@ struct pl_thread {
   uint64_t profile_run_mark;
   uint64_t profile_lane;
   bool profile_json_named;
+  bool op_memo_refs; /* op_memo may contain a pointer-valued name */
 
   /* The reference vMode: op 82 (rplan I/O) is callable only in RPLAN
    * mode (REPL / snapshot execution), never while assembling modules. */
@@ -370,8 +371,29 @@ static inline void pl_cache_stat_env_roots(pl_thread* t, size_t slots) {
 #define pl_cache_stat_env_roots(t, slots)                         ((void)0)
 #endif
 
+#define PL_HEAP_MIN_CELLS 4096
 pl_heap* pl_heap_new(size_t cells, pl_store* store);
+/* Consumes a threadless heap. Returns a detached, empty heap after both
+ * spaces reset to zero, or frees it and returns NULL. The only valid next
+ * operations on a recycled heap are pl_heap_attach and pl_heap_free. */
+pl_heap* pl_heap_recycle(pl_heap* h);
+/* Consumes all inputs, packing only reset heaps into the returned prefix. */
+size_t pl_heap_recycle_batch(pl_heap** heaps, size_t count);
+void pl_heap_attach(pl_heap* h, pl_store* store);
 void pl_heap_free(pl_heap* h);
+/* Allow an interactive heap to reuse faulted pages across GC1 flips. The
+ * limit is a prefix in cells per space. Zero restores default discard. */
+void pl_heap_set_reuse_limit(pl_heap* h, size_t cells);
+/* Scheduler-owned yielded continuation, still inside its mutator scope.
+ * Only the thread and its actor may supply roots. */
+void pl_gc_remember_yield(pl_heap* h);
+/* A frozen owner lends GC2 read access to its whole continuation, including
+ * its registered root callbacks. Thaw inside the mutator scope before any
+ * change, including updates to the callbacks' external state. */
+void pl_gc_freeze(pl_heap* h);
+/* Opt in to publishing the edges now while the heap is hot. */
+void pl_gc_publish(pl_heap* h);
+void pl_gc_thaw(pl_heap* h);
 pl_store* pl_heap_store(pl_heap* h);
 
 pl_thread* pl_thread_new(pl_heap* h);
@@ -394,10 +416,19 @@ struct pl_heap {
   size_t cells; /* per-space size */
   size_t live_cells;
   pl_store* store;
-  pl_heap* gc2_next;
+  size_t gc2_index;
+  /* A scheduler-owned actor can remember store edges at Recv or yield.
+   * Invalidate before deposit, local GC, root changes or resumption. */
+  pl_val* gc2_roots;
+  bool gc2_frozen, gc2_valid;
+  uint16_t discard_slot; /* last deferred inactive space, one-based */
+  struct gc2_job* gc2_job;
+  size_t gc2_owned_roots; /* scheduler contract, zero for untrusted hosts */
   pl_thread* threads;
   pl_root_entry* roots;
   size_t nroots, rootcap;
+  size_t reuse_limit;
+  uint64_t gc1_cycles; /* evacuations, including growth and trimming */
 #ifndef NDEBUG
   int forbid_depth;
 #endif

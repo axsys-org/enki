@@ -76,10 +76,11 @@ typedef struct pl_store {
   pthread_mutex_t mu;
 #endif
   struct pl_gc2* gc2;
-  pl_heap* heaps; /* registered gc1 heaps; protected by mu */
+  pl_heap** heaps; /* dense GC1 registry, protected by mu */
   uint8_t* lo;
   uint8_t* hi;
   uintptr_t native_lo, native_hi;
+  size_t native_code_count; /* highest registered dense PIN id plus one */
   pl_intern_entry* intern;             /* stb_ds hashmap: hash -> PIN val */
   pl_code_targets_entry* code_targets; /* law hash -> all runtime PINs */
   pl_code_cache_entry* code_cache;     /* active generation: hash -> code */
@@ -121,6 +122,11 @@ bool pl_store_bundle_encode(pl_val entry, uint8_t** bytes, size_t* len,
 pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
                               const uint8_t entry_hash[32], pl_val* entry,
                               char* err, size_t err_cap);
+/* Load a trusted bundle before starting workers, without replacing the
+ * destination's backend or durable root. A failure can leave interned PINs. */
+bool pl_store_import_bundle(pl_store* s, const uint8_t* bytes, size_t len,
+                            const uint8_t entry_hash[32], pl_val* entry,
+                            char* err, size_t err_cap);
 /* NULL on failure (path must be an existing directory). */
 pl_store* pl_store_new_lmdb(const char* path, size_t map_size);
 /* Canonical Silo streams in pins.pack. Ice stages index entries locally;
@@ -146,7 +152,7 @@ bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
                         size_t cap);
 void pl_store_free(pl_store* s);
 
-/* GC2: non-moving, STW mark / concurrent sweep. Heap root sources are
+/* GC2: non-moving, root handshake / concurrent trace and sweep. Heap root sources are
  * included automatically. Register host values that survive a collection;
  * intern/code-target registries are weak, not lifetime handles.
  *
@@ -156,7 +162,7 @@ void pl_store_free(pl_store* s);
  * for another mutator; never call collect/poll inside a scope. The actor
  * executors supply their own scopes.
  * No collection occurs merely because an allocator was called. poll is a
- * safe-boundary operation; collect requests a synchronous mark handshake.
+ * safe-boundary operation; collect requests a synchronous root handshake.
  * Root callbacks run stopped and must not allocate, enter, or modify roots.
  * All attached heaps must be idle outside a scope. Registration and teardown
  * must also occur within a scope when another thread can collect. */
@@ -187,7 +193,41 @@ void pl_store_gc_collect(pl_store* s);
 void pl_store_gc_run_finalizers(pl_store* s);
 /* Update estimated foreign bytes retained by a resource wormhole. */
 void pl_store_gc_charge(pl_store* s, pl_val resource, size_t bytes);
-void pl_store_gc_wait(pl_store* s); /* wait for concurrent sweep */
+void pl_store_gc_wait(pl_store* s); /* wait for trace and sweep */
+
+#ifndef ENKI_WASM
+/* Transfer a detached resource batch to the existing sweep thread. The
+ * callback runs outside allocator locks and owns its node. It must bound
+ * its work, bracket heap access with a mutator scope, and never wait for
+ * a collection. The submitter must fence completion before store teardown. */
+typedef struct pl_retirement {
+  struct pl_retirement* next;
+  void (*dispose)(struct pl_retirement*);
+} pl_retirement;
+void pl_store_retire(pl_store* s, pl_retirement* batch);
+#endif
+/* On-demand full epoch. A bucket counts allocator bytes once, indexed by
+ * the OR of all paths to the object: heap A/B (1/2), mail or result A/B
+ * (4/8), and every other root including late promotions (16). Owner tokens
+ * are opaque and must be stable for the duration of the call. */
+typedef struct pl_retention {
+  size_t bytes[32];
+  /* For A shared outside B, a disjoint breakdown by all remaining paths.
+   * OR of other actors (1), host (2), programs (4), reply (8), current
+   * publication (16), queued publication (32) and late promotion (64). */
+  size_t sources[128];
+} pl_retention;
+typedef enum pl_delivery_root {
+  PL_ROOT_REPLY,
+  PL_ROOT_CURRENT,
+  PL_ROOT_QUEUED,
+} pl_delivery_root;
+void pl_visit_delivery(pl_root_visit visit, void* ctx, pl_delivery_root kind,
+                       pl_val* slot);
+bool pl_store_retention(pl_store* s, const void* a, const void* b,
+                        pl_retention* out);
+void pl_visit_owned(pl_root_visit visit, void* ctx, const void* owner,
+                    pl_val* slot);
 /* Allocation budget between cycles; 0 disables automatic requests. Explicit
  * requests still work. Default: 64 MiB, or the last live size if larger. */
 void pl_store_gc_set_threshold(pl_store* s, size_t bytes);
@@ -195,6 +235,10 @@ typedef struct pl_gc2_stats {
   size_t capacity_bytes, allocated_bytes, live_bytes, span_bytes;
   size_t external_bytes; /* includes pending native finalizers */
   uint64_t collections, reclaimed_bytes;
+  uint64_t allocated_total, pause_start_ns, pause_ns, max_pause_ns, trace_ns, cycle_ns;
+  uint64_t verified, excess_bytes, remembered_hits, reserve_hits, young_collections;
+  uint64_t deferred, max_deferred_ns;
+  size_t pending_spans;
   bool sweeping;
 } pl_gc2_stats;
 pl_gc2_stats pl_store_gc_stats(pl_store* s);
@@ -225,6 +269,16 @@ pl_val pl_pin(pl_thread* t, pl_val v);
  * call.
  */
 pl_val pl_store_snapshot_normal(pl_thread* t, pl_val v);
+
+/* Only for closed snapshots. Opaque handles are normal values inside an
+ * actor, but must not escape through a data-only host mailbox. Flag 2 is
+ * otherwise used by thunks, which cannot occur in a normal snapshot. */
+#define PL_F_SNAPSHOT_OPAQUE 0x2u
+static inline bool pl_store_is_data(pl_val v) {
+  return pl_is_nat63(v) ||
+         (!pl_is_handle(v) &&
+          !(pl_hdr_flags(pl_ptr(v)[0]) & PL_F_SNAPSHOT_OPAQUE));
+}
 
 /* True when a PIN has a finalized content hash (possibly still staged). */
 bool pl_pin_is_hashed(pl_val pin);

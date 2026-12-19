@@ -113,6 +113,8 @@ pl_val pl_op82_close_handle(pl_thread* t, size_t ab);
  */
 pl_val pl_op83_read_folder(pl_thread* t, size_t ab);
 pl_val pl_op83_fetch(pl_thread* t, size_t ab);
+pl_val pl_op83_await(pl_thread* t, size_t ab);
+pl_val pl_op83_actor_nat(pl_thread* t, size_t ab);
 pl_val pl_op83_sleep(pl_thread* t, size_t ab);
 pl_val pl_op83_mono_now(pl_thread* t, size_t ab);
 pl_val pl_op83_sleep_ms(pl_thread* t, size_t ab);

@@ -103,6 +103,66 @@ TEST(gc2, shared_cycles_and_multiple_heaps) {
   test_rt_free(&rt);
 }
 
+static void drop_resource(void* ctx) {
+  (*(unsigned*)ctx)++;
+}
+
+TEST(gc2, published_resource_survives_heap_handoff) {
+  test_rt rt = test_rt_new();
+  unsigned drops = 0;
+  pl_val handle = pl_mk_resource(rt.t, &drops, NULL, 0, drop_resource, &drops);
+  pl_store_gc_charge(rt.store, handle, 4096);
+  pl_vpush(rt.t, test_app1(rt.t, 0, handle));
+  pl_gc_publish(rt.heap);
+  collect_wait(rt.store);
+  ASSERT_EQ(drops, 0);
+
+  /* A mutator may reclaim the loan while the marker is running. The
+   * old edge stays live until the next cut even if the owner drops it. */
+  pl_store_gc_collect(rt.store);
+  pl_store_mutator_enter(rt.store);
+  pl_gc_thaw(rt.heap);
+  rt.t->vsp = 0;
+  pl_gc_publish(rt.heap);
+  pl_store_mutator_leave(rt.store);
+  pl_store_gc_wait(rt.store);
+  ASSERT_EQ(drops, 0);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).external_bytes, 4096);
+  collect_wait(rt.store);
+  ASSERT_EQ(drops, 1);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).external_bytes, 0);
+  test_rt_free(&rt);
+  ASSERT_EQ(drops, 1);
+}
+
+TEST(gc2, recycling_clears_both_spaces_and_remembered_edges) {
+  test_rt rt = test_rt_new();
+  pl_heap* heaps[8];
+  for (size_t i = 0; i < 8; i++) {
+    pl_heap* h = heaps[i] = pl_heap_new(PL_HEAP_MIN_CELLS, rt.store);
+    pl_thread* t = pl_thread_new(h);
+    pl_vpush(t, test_app1(t, 0, app(rt.store, i)));
+    pl_gc_collect_now(t);
+    pl_gc_publish(h);
+    pl_thread_free(t);
+  }
+  size_t kept = pl_heap_recycle_batch(heaps, 8);
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0);
+  for (size_t i = 0; i < kept; i++) {
+    pl_heap* h = heaps[i];
+    pl_heap_attach(h, rt.store);
+    ASSERT_EQ(h->free, h->from);
+    ASSERT_EQ(h->nroots, 0);
+    for (size_t k = 0; k < h->cells; k++) {
+      ASSERT_EQ(h->from[k], 0);
+      ASSERT_EQ(h->to[k], 0);
+    }
+    pl_heap_free(h);
+  }
+  test_rt_free(&rt);
+}
+
 TEST(gc2, resolved_proxy_discards_old_body) {
   test_rt rt = test_rt_new();
   pl_val body = app(rt.store, 23);
