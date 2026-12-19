@@ -40,6 +40,35 @@ TEST(bundle, closure_round_trip_and_read_only) {
   free(blob);
 }
 
+TEST(bundle, import_preserves_destination) {
+  uint8_t* blob = NULL;
+  size_t len = 0;
+  ASSERT(test_bundle_make(&blob, &len));
+  char err[256] = {0};
+  en_bundle b;
+  ASSERT(en_bundle_validate(blob, len, &b, err, sizeof(err)), "%s", err);
+
+  test_rt rt = test_rt_new();
+  void* backend = rt.store->be.ctx;
+  uint8_t initial[32] = {1}, actual[32] = {0};
+  ASSERT(pl_store_put_root(rt.store, initial));
+  pl_val entry = 0;
+  ASSERT(pl_store_import_bundle(rt.store, b.payload, b.payload_len, b.entry_hash,
+                               &entry, err, sizeof(err)), "%s", err);
+  ASSERT_EQ(memcmp(pl_pin_hash(entry), b.entry_hash, 32), 0);
+  ASSERT_EQ(rt.store->be.ctx, backend);
+  ASSERT(pl_store_get_root(rt.store, actual));
+  ASSERT_EQ(memcmp(initial, actual, 32), 0);
+  ASSERT(!pl_store_import_bundle(rt.store, b.payload, b.payload_len, initial,
+                                &entry, err, sizeof(err)));
+  ASSERT_EQ(entry, 0);
+  ASSERT_EQ(rt.store->be.ctx, backend);
+  ASSERT(pl_store_get_root(rt.store, actual));
+  ASSERT_EQ(memcmp(initial, actual, 32), 0);
+  test_rt_free(&rt);
+  free(blob);
+}
+
 TEST(bundle, every_single_bit_corruption_and_truncation) {
   uint8_t* blob = NULL;
   size_t len = 0;
