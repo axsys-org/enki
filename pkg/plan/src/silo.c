@@ -789,8 +789,13 @@ static bool decode_contiguous_nat(silo_dec* d, uint64_t len, pl_val* out,
   return nat_accum_finish(d, &a, out, info);
 }
 
+static bool decode_spine(silo_dec* d, uint32_t depth, pl_val* out,
+                         silo_node_info* info, uint64_t pending);
+
 static bool decode_node(silo_dec* d, uint32_t depth, pl_val* out,
-                        silo_node_info* info);
+                        silo_node_info* info) {
+  return decode_spine(d, depth, out, info, 0);
+}
 
 static bool decode_medium(silo_dec* d, uint8_t width, pl_val* out,
                           silo_node_info* info) {
@@ -1117,8 +1122,8 @@ fail:
   return false;
 }
 
-static bool decode_node(silo_dec* d, uint32_t depth, pl_val* out,
-                        silo_node_info* info) {
+static bool decode_spine(silo_dec* d, uint32_t depth, pl_val* out,
+                         silo_node_info* info, uint64_t pending) {
   if (depth > PL_SILO_MAX_DEPTH)
     return silo_error(d->err, d->err_cap, "Silo nesting exceeds %u",
                       PL_SILO_MAX_DEPTH);
@@ -1146,66 +1151,52 @@ static bool decode_node(silo_dec* d, uint32_t depth, pl_val* out,
     uint8_t n = opcode >> 3;
     pl_val head = 0;
     silo_node_info head_info;
-    if (!decode_node(d, depth + 1, &head, &head_info))
+    if (!decode_spine(d, depth + 1, &head, &head_info, pending + n))
       return false;
     if (d->canonical && head_info.kind == SILO_NODE_APP &&
         head_info.wire_app_n != 15)
       return silo_error(d->err, d->err_cap,
                         "noncanonical APP spine flattening");
 
-    pl_val* args = NULL;
+    /* The wire format splits long applications into groups of 15. Only
+     * the innermost chunk allocates. Its still-private APP has room for
+     * every outer chunk, so decode directly into the final argument slots. */
+    pl_cell* p = NULL;
+    uint32_t prefix = 0;
     if (d->build) {
-      args = malloc((size_t)n * sizeof(*args));
-      if (args == NULL)
-        return silo_error(d->err, d->err_cap, "out of memory for APP args");
+      if (head_info.kind == SILO_NODE_APP) {
+        p = pl_ptr(head);
+        prefix = pl_app_n(p);
+        head = pl_app_head(p);
+      }
+      if (pending + n + prefix > UINT32_MAX - 2u)
+        return silo_error(d->err, d->err_cap, "decoded APP is too large");
+      uint32_t total = prefix + n;
+      uint64_t arity = pl_arity(head);
+      uint64_t need = arity > total ? arity - total : 0;
+      if (need >= (UINT64_C(1) << 20))
+        return silo_error(d->err, d->err_cap,
+                          "decoded APP need exceeds runtime limit");
+      if (!p) {
+        p = decode_alloc(d, PL_APP_CELLS(total + pending));
+        if (!p)
+          return false;
+        p[1] = head;
+      }
+      p[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, (uint32_t)need,
+                         PL_APP_CELLS(total));
     }
     for (uint8_t i = 0; i < n; i++) {
-      pl_val arg = 0;
+      pl_val ignored;
       silo_node_info arg_info;
-      if (!decode_node(d, depth + 1, &arg, &arg_info)) {
-        free(args);
+      if (!decode_node(d, depth + 1, p ? p + 2 + prefix + i : &ignored,
+                       &arg_info))
         return false;
-      }
-      if (d->build)
-        args[i] = arg;
     }
     info->kind = SILO_NODE_APP;
     info->wire_app_n = n;
-    if (!d->build)
-      return true;
-
-    uint64_t inner_n = 0;
-    pl_val flat_head = head;
-    pl_cell* hp = pl_as(PL_TAG_APP, head);
-    if (hp != NULL) {
-      inner_n = pl_app_n(hp);
-      flat_head = pl_app_head(hp);
-    }
-    uint64_t total = inner_n + n;
-    if (total == 0 || total > UINT32_MAX - 2u) {
-      free(args);
-      return silo_error(d->err, d->err_cap, "decoded APP is too large");
-    }
-    uint64_t arity = pl_arity(flat_head);
-    uint64_t need64 = (arity == 0 || arity <= total) ? 0 : arity - total;
-    if (need64 >= (UINT64_C(1) << 20)) {
-      free(args);
-      return silo_error(d->err, d->err_cap,
-                        "decoded APP need exceeds runtime limit");
-    }
-    pl_cell* p = decode_alloc(d, PL_APP_CELLS((uint32_t)total));
-    if (p == NULL) {
-      free(args);
-      return false;
-    }
-    p[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, (uint32_t)need64,
-                       PL_APP_CELLS((uint32_t)total));
-    p[1] = flat_head;
-    if (hp != NULL)
-      memcpy(p + 2, pl_app_args(hp), (size_t)inner_n * sizeof(pl_val));
-    memcpy(p + 2 + inner_n, args, (size_t)n * sizeof(pl_val));
-    free(args);
-    *out = pl_make(PL_TAG_APP, p);
+    if (p)
+      *out = pl_make(PL_TAG_APP, p);
     return true;
   }
 
