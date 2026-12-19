@@ -264,6 +264,49 @@ TEST(silo, canonical_app_chunks_and_law_order) {
   test_rt_free(&rt);
 }
 
+TEST(silo, wide_spine_allocates_only_its_final_extent) {
+  test_rt rt = test_rt_new();
+  mem_stream m = {0};
+  enum { N = 2049, INNER = 31 };
+  pl_val args[N];
+  for (uint32_t i = 0; i < N; i++)
+    args[i] = i % 63;
+  pl_gc_reserve(rt.t, PL_APP_CELLS(N) + PL_APP_CELLS(INNER));
+  PL_GC_FORBID(rt.t);
+  /* A nested argument starts a fresh spine, even at a chunk boundary. */
+  args[15] = pl_mk_app_from(rt.t, 3, INNER, args);
+  pl_val app = pl_mk_app_from(rt.t, 0, N, args);
+  PL_GC_ALLOW(rt.t);
+  encode(&m, app, NULL, 0);
+  pl_silo_scan accepted = {0};
+  char err[192] = {0};
+  ASSERT(scan(&m, true, &accepted, err), "%s", err);
+  pl_silo_reader reader = {
+      .ctx = &m, .read = mem_read, .rewind = mem_rewind, .len = m.len};
+  pl_val value = 0;
+  size_t before = pl_store_gc_stats(rt.store).allocated_bytes;
+  ASSERT(pl_silo_build_stream(&reader, rt.store, &accepted, NULL, &value, err,
+                              sizeof(err)),
+         "%s", err);
+  /* One rounded large extent plus the inner APP, no decoded prefixes. */
+  ASSERT(pl_store_gc_stats(rt.store).allocated_bytes - before <= 65536 + 512);
+  ASSERT_EQ(pl_app_n(pl_ptr(value)), N);
+  for (uint32_t i = 0; i < N; i++) {
+    pl_val arg = pl_app_args(pl_ptr(value))[i];
+    if (i != 15) {
+      ASSERT_EQ(arg, args[i]);
+      continue;
+    }
+    ASSERT_EQ(pl_app_n(pl_ptr(arg)), INNER);
+    ASSERT_EQ(pl_app_head(pl_ptr(arg)), 3);
+    for (uint32_t k = 0; k < INNER; k++)
+      ASSERT_EQ(pl_app_args(pl_ptr(arg))[k], k);
+  }
+  pl_silo_scan_free(&accepted);
+  free(m.bytes);
+  test_rt_free(&rt);
+}
+
 TEST(silo, direct_pin_table_is_canonical) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
