@@ -244,7 +244,7 @@ er_actor* er_scheduler_adopt(er_scheduler* sys, pl_thread* t) {
   return er_register(sys, t->heap, t, true);
 }
 
-static void er_msg_free_list(er_msg* head);
+static void er_msg_free_list(er_scheduler* sys, er_msg* head);
 static void er_resource_teardown_scheduler(er_scheduler* sys);
 static void er_async_teardown(er_scheduler* sys);
 
@@ -260,7 +260,7 @@ void er_scheduler_free(er_scheduler* sys) {
   er_resource_teardown_scheduler(sys);
   for (er_actor* a = sys->all_head; a != NULL;) {
     er_actor* next = a->all_next;
-    er_msg_free_list(a->mbox_head);
+    er_msg_free_list(sys, a->mbox_head);
     a->mbox_head = a->mbox_tail = NULL;
     if (!a->reaped) { /* a reaped actor already gave these back */
       pl_gc_del_root_source(a->heap, er_actor_roots, a);
@@ -636,11 +636,31 @@ static void er_run_cancel_list(er_async_cancel_fn* cancels, void** ctxs) {
   ax_arrfree(ctxs);
 }
 
-static void er_resource_close_detached_list(er_resource* head) {
+/* One close edge, including owner retirement and a failed SendCaps. A
+ * wait cannot bind after the edge, and callbacks run outside the lock. */
+static void er_resource_retire(er_scheduler* sys, er_resource* res, bool locked) {
+  er_async_cancel_fn* cancels = NULL;
+  void** cancel_ctxs = NULL;
+  bool acq = locked ? false : er_mu_enter(sys);
+  bool first = !__atomic_exchange_n(&res->closed, true, __ATOMIC_ACQ_REL);
+  if (first)
+    er_async_revoke_resource_locked(sys, res, &cancels, &cancel_ctxs);
+  if (locked)
+    er_service_unlock(sys, true);
+  else
+    er_mu_leave(sys, acq);
+  if (first && res->close_fn)
+    res->close_fn(res->state);
+  er_run_cancel_list(cancels, cancel_ctxs);
+  if (locked)
+    er_service_relock(sys, true);
+}
+
+static void er_resource_close_detached_list(er_scheduler* sys, er_resource* head) {
   while (head != NULL) {
     er_resource* next = head->scope_next;
     head->scope_prev = head->scope_next = NULL;
-    er_resource_close_once(head);
+    er_resource_retire(sys, head, false);
     er_resource_release(head);
     head = next;
   }
@@ -657,8 +677,6 @@ static bool er_resource_close_box_impl(er_scheduler* sys, er_resource_box* box,
   if (!admin_revoke && res->ownership == ER_RES_SHARED)
     return true; /* CloseHandle on a shared wrapper revokes only this wrapper */
 
-  er_async_cancel_fn* cancels = NULL;
-  void** cancel_ctxs = NULL;
   bool detached = false;
   bool acq = locked ? false : er_mu_enter(sys);
   if (res->in_scope) {
@@ -671,21 +689,10 @@ static bool er_resource_close_box_impl(er_scheduler* sys, er_resource_box* box,
       detached = true;
     }
   }
-  er_async_revoke_resource_locked(sys, res, &cancels, &cancel_ctxs);
-  if (locked) {
-    er_service_unlock(sys, true);
-    er_resource_close_once(res);
-    er_run_cancel_list(cancels, cancel_ctxs);
-    if (detached)
-      er_resource_release(res);
-    er_service_relock(sys, true);
-  } else {
-    er_mu_leave(sys, acq);
-    er_resource_close_once(res);
-    er_run_cancel_list(cancels, cancel_ctxs);
-    if (detached)
-      er_resource_release(res);
-  }
+  er_mu_leave(sys, acq);
+  er_resource_retire(sys, res, locked);
+  if (detached)
+    er_resource_release(res);
   return true;
 }
 
@@ -732,17 +739,17 @@ static void er_resource_teardown_scheduler(er_scheduler* sys) {
   sys->shared_res_head = NULL;
   for (er_resource* r = shared; r != NULL; r = r->scope_next)
     r->in_scope = false;
-  er_resource_close_detached_list(shared);
+  er_resource_close_detached_list(sys, shared);
   for (er_actor* a = sys->all_head; a != NULL; a = a->all_next) {
     er_resource* owned = er_actor_detach_scope_locked(a);
-    er_resource_close_detached_list(owned);
+    er_resource_close_detached_list(sys, owned);
   }
 }
 
-static void er_msg_drop_caps(er_msg* m) {
+static void er_msg_drop_caps(er_scheduler* sys, er_msg* m) {
   for (uint32_t i = 0; i < m->ncaps; i++) {
     if (m->caps[i].kind == ER_CAP_RESOURCE_OWNED) {
-      er_resource_close_once(m->caps[i].res);
+      er_resource_retire(sys, m->caps[i].res, false);
       er_resource_release(m->caps[i].res);
     } else if (m->caps[i].kind == ER_CAP_RESOURCE_SHARED) {
       er_resource_release(m->caps[i].res);
@@ -750,10 +757,10 @@ static void er_msg_drop_caps(er_msg* m) {
   }
 }
 
-static void er_msg_free_list(er_msg* head) {
+static void er_msg_free_list(er_scheduler* sys, er_msg* head) {
   while (head != NULL) {
     er_msg* next = head->next;
-    er_msg_drop_caps(head);
+    er_msg_drop_caps(sys, head);
     free(head);
     head = next;
   }
@@ -951,8 +958,9 @@ bool er_async_bind_resource(er_async_wait* wait, const er_actor* a,
       __atomic_load_n(&box->res->closed, __ATOMIC_ACQUIRE))
     return false;
   bool acq = er_mu_enter(sys);
-  bool ok = !wait->completed && !wait->canceled &&
-            !__atomic_load_n(&box->res->closed, __ATOMIC_ACQUIRE);
+  bool ok = !wait->completed && !wait->canceled && !wait->bound_res &&
+            !__atomic_load_n(&box->revoked, __ATOMIC_ACQUIRE) &&
+            er_resource_is_alive(box->res);
   if (ok) {
     er_resource_retain(box->res);
     wait->bound_res = box->res;
@@ -1367,7 +1375,7 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
      */
     if (ncaps > 0) {
       er_service_unlock(to->sys, locked);
-      er_msg_drop_caps(m);
+      er_msg_drop_caps(to->sys, m);
       er_service_relock(to->sys, locked);
     }
     free(m);
@@ -1467,8 +1475,8 @@ static void er_actor_cleanup_on_crash(er_scheduler* sys, er_actor* a,
   a->mbox_head = a->mbox_tail = NULL;
   if (owned != NULL || mail != NULL) {
     er_service_unlock(sys, locked);
-    er_resource_close_detached_list(owned);
-    er_msg_free_list(mail);
+    er_resource_close_detached_list(sys, owned);
+    er_msg_free_list(sys, mail);
     er_service_relock(sys, locked);
   }
 }
@@ -1909,8 +1917,8 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
   a->reaped = true;
 
   er_service_unlock(sys, locked);
-  er_resource_close_detached_list(owned);
-  er_msg_free_list(mail);
+  er_resource_close_detached_list(sys, owned);
+  er_msg_free_list(sys, mail);
   pl_gc_del_root_source(heap, er_actor_roots, a);
   t->host = NULL;
   t->rplan_no_resources = false;

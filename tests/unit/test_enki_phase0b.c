@@ -384,10 +384,28 @@ TEST(phase0b, owned_resource_closes_deterministically_on_halt_crash_and_close) {
   pl_val h_halt =
       er_resource_new_owned(a, &res_kind, &d_halt, dummy_close, dummy_drop);
   ASSERT_EQ(er_resource_get(a, h_halt, &res_kind), &d_halt);
+#ifndef ENKI_WASM
+  /* The owner halting must wake a waiter without an explicit Revoke. */
+  er_actor* waiter = er_scheduler_actor(sys);
+  pl_thread* wt = er_actor_thread(waiter);
+  er_actor_start(waiter, actor_fn(wt, recv_code(wt)));
+  run_until_blocked(wt);
+  sys->qhead = sys->qtail = NULL;
+  waiter->qnext = NULL;
+  uint32_t cancels = 0;
+  er_async_wait* w = er_async_park(sys, waiter, async_inc_cancel, &cancels);
+  uint64_t revoked = 403;
+  ASSERT(er_async_bind_resource(w, a, h_halt, async_build_u64, NULL, &revoked));
+#endif
   er_actor_start(a, actor_fn(er_actor_thread(a), 7));
   ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
   ASSERT_EQ(er_actor_state(a), ER_ACTOR_HALTED);
   ASSERT_EQ(__atomic_load_n(&d_halt.closes, __ATOMIC_ACQUIRE), 1);
+#ifndef ENKI_WASM
+  ASSERT_EQ(er_actor_state(waiter), ER_ACTOR_HALTED);
+  ASSERT_EQ(er_actor_result(waiter), 403);
+  ASSERT_EQ(cancels, 1);
+#endif
 
   /* Case 2: Crashing actor closes owned resource immediately. */
   dummy_res d_crash = {0};
