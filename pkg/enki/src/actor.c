@@ -10,6 +10,7 @@
 #ifndef ENKI_WASM
 #include <pthread.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <poll.h>
 #include "axsys/fd.h"
 #endif
@@ -138,6 +139,109 @@ void er_http_teardown(er_scheduler* sys) {
 }
 #endif
 
+/* Host mailbox readiness and asynchronous waits. */
+static void er_msg_drop_caps(er_scheduler* sys, er_msg* m);
+
+#ifndef ENKI_WASM
+/* One byte represents the nonempty state of this FIFO. Only the empty
+ * transition removes it. No application callbacks under the queue lock. */
+static void er_signal_mail(er_actor* a) {
+  if (a->ready[1] < 0)
+    return;
+  ssize_t n;
+  do {
+    n = write(a->ready[1], "!", 1);
+  } while (n < 0 && errno == EINTR);
+  ax_assume(n == 1, "mailbox readiness write");
+}
+
+int er_mailbox_watch(er_actor* a) {
+  if (!a || !a->adopted)
+    return -1;
+  pthread_mutex_lock(&a->sys->mu);
+  if (a->ready[0] < 0) {
+    int p[2];
+    if (pipe(p) == 0) {
+      if (fcntl(p[0], F_SETFD, FD_CLOEXEC) < 0 ||
+          fcntl(p[1], F_SETFD, FD_CLOEXEC) < 0 ||
+          fcntl(p[0], F_SETFL, O_NONBLOCK) < 0 ||
+          fcntl(p[1], F_SETFL, O_NONBLOCK) < 0) {
+        close(p[0]);
+        close(p[1]);
+      } else {
+        a->ready[0] = p[0];
+        a->ready[1] = p[1];
+        if (a->mbox_head)
+          er_signal_mail(a);
+      }
+    }
+  }
+  int fd = a->ready[0];
+  pthread_mutex_unlock(&a->sys->mu);
+  return fd;
+}
+
+bool er_mailbox_take(er_actor* a, pl_val* out) {
+  if (!a || !a->adopted || !out)
+    return false;
+  er_scheduler* sys = a->sys;
+  pl_store_mutator_enter(sys->store);
+  pthread_mutex_lock(&sys->mu);
+  bool ok = false;
+  while (a->ready[0] >= 0 && a->mbox_head) {
+    er_msg* m = a->mbox_head;
+    /* Host endpoints receive data, never authority. Keep the prior loan
+     * alive while skipping a rejected envelope. */
+    ok = !m->ncaps && pl_store_is_data(m->payload);
+    if (ok)
+      *out = a->result = m->payload;
+    a->mbox_head = m->next;
+    if (!a->mbox_head) {
+      a->mbox_tail = NULL;
+      char token;
+      ssize_t n;
+      do {
+        n = read(a->ready[0], &token, 1);
+      } while (n < 0 && errno == EINTR);
+      ax_assume(n == 1, "mailbox readiness read");
+    }
+    if (ok) {
+      free(m);
+      break;
+    }
+    pthread_mutex_unlock(&sys->mu);
+    er_msg_drop_caps(sys, m);
+    free(m);
+    pthread_mutex_lock(&sys->mu);
+  }
+  pthread_mutex_unlock(&sys->mu);
+  pl_store_mutator_leave(sys->store);
+  return ok;
+}
+
+void er_mailbox_release(er_actor* a) {
+  if (!a || !a->adopted)
+    return;
+  pthread_mutex_lock(&a->sys->mu);
+  a->result = 0;
+  pthread_mutex_unlock(&a->sys->mu);
+}
+
+void er_mailbox_unwatch(er_actor* a) {
+  if (!a || !a->adopted)
+    return;
+  pthread_mutex_lock(&a->sys->mu);
+  a->result = 0;
+  if (a->ready[0] >= 0) {
+    close(a->ready[0]);
+    close(a->ready[1]);
+    a->ready[0] = a->ready[1] = -1;
+  }
+  pthread_mutex_unlock(&a->sys->mu);
+}
+#endif
+
+
 /* Native reclamation can finish on the sweeper even with a serial
  * executor. Never enter the store or wait for a GC loan with pool_mu. */
 #ifndef ENKI_WASM
@@ -165,7 +269,7 @@ static void er_gc2_roots(pl_root_visit visit, void* ctx, void* source) {
       __builtin_prefetch(&sys->actors[i + 16]->mbox_head);
     for (er_msg* m = a->mbox_head; m; m = m->next)
       pl_visit_owned(visit, ctx, a, &m->payload);
-    if (a->reaped)
+    if (a->reaped || a->adopted)
       pl_visit_owned(visit, ctx, a, &a->result);
   }
   ER_POOL_UNLOCK(sys);
@@ -262,6 +366,9 @@ static er_actor* er_record(er_scheduler* sys, uint64_t id, bool reuse) {
   }
   a->sys = sys;
   a->id = id;
+#ifndef ENKI_WASM
+  a->ready[0] = a->ready[1] = -1;
+#endif
   a->index = ax_arrlenu(sys->actors);
   ax_arrpush(sys->actors, a);
   return a;
@@ -375,6 +482,10 @@ void er_scheduler_free(er_scheduler* sys) {
   er_resource_teardown_scheduler(sys);
   for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++) {
     er_actor* a = sys->actors[i];
+#ifndef ENKI_WASM
+    if (a->ready[0] >= 0)
+      er_mailbox_unwatch(a);
+#endif
     er_msg_free_list(sys, a->mbox_head);
     a->mbox_head = a->mbox_tail = NULL;
     if (!a->reaped) { /* a reaped actor already gave these back */
@@ -1643,12 +1754,17 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
     free(m);
     return;
   }
+#ifndef ENKI_WASM
+  bool empty = to->mbox_head == NULL;
+#endif
   if (to->mbox_tail != NULL)
     to->mbox_tail->next = m;
   else
     to->mbox_head = m;
   to->mbox_tail = m;
 #ifndef ENKI_WASM
+  if (empty)
+    er_signal_mail(to);
   if (to->async_wait && to->async_wait->mail_interrupt)
     (void)er_async_cancel_live_impl(to->sys, to, locked);
 #endif

@@ -174,6 +174,18 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload);
 void er_mt_executor_listen(er_mt_executor* ex);
 /* Resident only. Host bounds admission. Free joins accepted calls. */
 void er_mt_executor_blocking(er_mt_executor*, void (*call)(void*), void*);
+
+/* One passive adopted endpoint per consumer. Never drive it, run its thread,
+ * or consume the fd yourself. Watch returns a borrowed pollable fd (-1 on
+ * failure). A nonempty mailbox stays readable. Drain with take. Each take
+ * keeps its payload rooted until release, the next successful take or
+ * unwatch. The host receives immutable data only, no transferred handles.
+ * One consumer serializes these calls and stops before scheduler teardown.
+ * Unwatch detaches the fd but leaves unread messages queued. */
+int er_mailbox_watch(er_actor* endpoint);
+bool er_mailbox_take(er_actor* endpoint, pl_val* out);
+void er_mailbox_release(er_actor* endpoint);
+void er_mailbox_unwatch(er_actor* endpoint);
 #endif
 
 /* Live HTTP transfers (op 83 Fetch) registered on this scheduler. */

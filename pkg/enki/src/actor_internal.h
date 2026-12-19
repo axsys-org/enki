@@ -142,6 +142,7 @@ struct er_actor {
   er_wait_kind wait_kind;
   uint64_t slices;
 #ifndef ENKI_WASM
+  int ready[2]; /* pipe for a passive host endpoint, both -1 if unwatched */
   bool fetch_closed;
 #endif
   bool observed; /* a raw pointer escaped to the host */

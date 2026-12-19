@@ -1,6 +1,7 @@
 #include "test.h"
 #include "plan/rplan.h"
 #include <limits.h>
+#include <poll.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -887,6 +888,44 @@ static er_drive_status drive_host_code(er_scheduler* sys, er_actor* a,
   t->vsp = base;
   pl_thread_start(t, call);
   return er_scheduler_drive(sys, a);
+}
+
+TEST(actor, passive_mailbox_readiness_and_gc_loan) {
+  test_rt rt = test_rt_new();
+  er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
+  er_actor* inbox = er_scheduler_adopt(sys, rt.t);
+  pl_store_mutator_enter(rt.store);
+  pl_val bytes = pl_nat_from_bytes(rt.t, (const uint8_t*)"immutable", 9);
+  pl_val msg = pl_store_snapshot_normal(rt.t, bytes);
+  er_scheduler_inject(sys, inbox, msg);
+  pl_store_mutator_leave(rt.store);
+  struct pollfd fd = {.fd = er_mailbox_watch(inbox), .events = POLLIN};
+  ASSERT(fd.fd >= 0);
+  ASSERT_EQ(poll(&fd, 1, 0), 1);
+  er_scheduler_inject(sys, inbox, inbox->self_handle);
+  pl_store_gc_collect(rt.store);
+  pl_store_gc_wait(rt.store);
+  pl_val got;
+  ASSERT(er_mailbox_take(inbox, &got));
+  ASSERT_EQ(poll(&fd, 1, 0), 1);
+  /* A rejected capability neither escapes nor releases the data loan. */
+  ASSERT_FALSE(er_mailbox_take(inbox, &got));
+  ASSERT_EQ(poll(&fd, 1, 0), 0);
+  pl_store_gc_collect(rt.store);
+  pl_store_gc_wait(rt.store);
+  ASSERT(pl_store_owns(rt.store, got));
+  ASSERT_EQ(got, msg);
+  er_mailbox_release(inbox);
+  er_scheduler_inject(sys, inbox, 99);
+  er_mailbox_unwatch(inbox);
+  fd.fd = er_mailbox_watch(inbox);
+  ASSERT_EQ(poll(&fd, 1, 0), 1);
+  ASSERT(er_mailbox_take(inbox, &got));
+  ASSERT_EQ(got, 99);
+  ASSERT_EQ(poll(&fd, 1, 0), 0);
+  ASSERT_FALSE(er_mailbox_take(inbox, &got));
+  er_scheduler_free(sys);
+  test_rt_free(&rt);
 }
 
 static pl_val scope_effect(er_scheduler* sys, er_actor* a, const char* name,
