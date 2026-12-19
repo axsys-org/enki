@@ -1446,6 +1446,10 @@ const pl_opdesc pl_ops[] = {
     OP83C_ASYNC("ActorStats", 1, 0b1, 0, pl_op83_actor_nat),
     OP83C_ASYNC("ActorTrace", 2, 0b11, 0, pl_op83_async2),
     OP83C_ASYNC("ActorTrim", 1, 0b1, 0, pl_op83_actor_nat),
+    OP83C_ASYNC("RevokeFetch", 1, 0b1, 0, pl_op83_async1),
+    OP83C_ASYNC("StopParked", 1, 0b1, 0, pl_op83_async1),
+    OP83C_ASYNC("JoinScope", 2, 0b11, 0, pl_op83_async2),
+    OP83C_ASYNC("CancelScope", 1, 0b1, 0, pl_op83_async1),
 };
 
 const size_t pl_nops = sizeof(pl_ops) / sizeof(pl_ops[0]);

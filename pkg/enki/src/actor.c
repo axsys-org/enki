@@ -138,6 +138,8 @@ void er_http_teardown(er_scheduler* sys) {
 }
 #endif
 
+/* Native reclamation can finish on the sweeper even with a serial
+ * executor. Never enter the store or wait for a GC loan with pool_mu. */
 #ifndef ENKI_WASM
 #define ER_POOL_LOCK(sys) pthread_mutex_lock(&(sys)->pool_mu)
 #define ER_POOL_UNLOCK(sys) pthread_mutex_unlock(&(sys)->pool_mu)
@@ -180,6 +182,7 @@ er_scheduler* er_scheduler_new(pl_store* store, er_config cfg) {
   ax_assume(pthread_mutex_init(&sys->mu, NULL) == 0, "pthread_mutex_init");
   ax_assume(pthread_cond_init(&sys->cv, NULL) == 0, "pthread_cond_init");
   ax_assume(pthread_mutex_init(&sys->pool_mu, NULL) == 0, "pool mutex");
+  ax_assume(pthread_cond_init(&sys->pool_cv, NULL) == 0, "pool condition");
 #endif
   static uint64_t next_scope;
   sys->scope = __atomic_add_fetch(&next_scope, 1, __ATOMIC_RELAXED);
@@ -231,12 +234,16 @@ static void er_actor_roots(pl_root_visit visit, void* gc_ctx, void* ctx) {
   visit(&a->self_handle, gc_ctx);
 }
 
-/* A zero result needs no stored value. Keep addressable host actors
- * and observable results. Slot reuse happens only
+/* A zero result needs no stored value. Keep addressable host actors,
+ * observable results and active scope owners. Slot reuse happens only
  * during registration, serialized with capability resolution. */
 static void er_recycle_actor(er_scheduler* sys, er_actor* a) {
   if (a->observed || a->result)
     return;
+  if (a->owned) {
+    a->owned->owner_finished = true;
+    return;
+  }
   sys->actors[a->index] = sys->actors[ax_arrlen(sys->actors) - 1];
   sys->actors[a->index]->index = a->index;
   (void)ax_arrpop(sys->actors);
@@ -266,6 +273,7 @@ static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
   ax_assume(sys->next_id != UINT64_MAX, "actor ids exhausted");
   er_actor* a = er_record(sys, sys->next_id++, true);
   a->observed = parent == NULL;
+  a->parent = parent ? parent->id + 1 : 0;
   ER_POOL_UNLOCK(sys);
   a->heap = heap;
   a->t = t;
@@ -330,6 +338,26 @@ er_actor* er_scheduler_adopt(er_scheduler* sys, pl_thread* t) {
   return er_register(sys, t->heap, t, true, NULL);
 }
 
+static void er_dispose_scope(er_scope* scope);
+
+void er_scheduler_wait_cleanup(er_scheduler* sys) {
+#ifndef ENKI_WASM
+  ER_POOL_LOCK(sys);
+  if (sys->pending) {
+    pl_store_mutator_blocking(sys->store);
+    while (sys->pending)
+      pthread_cond_wait(&sys->pool_cv, &sys->pool_mu);
+  }
+  ER_POOL_UNLOCK(sys);
+#else
+  while (sys->retired) {
+    er_scope* scope = sys->retired;
+    sys->retired = scope->next;
+    er_dispose_scope(scope);
+  }
+#endif
+}
+
 static void er_msg_free_list(er_scheduler* sys, er_msg* head);
 static void er_resource_teardown_scheduler(er_scheduler* sys);
 static void er_async_teardown(er_scheduler* sys);
@@ -339,6 +367,7 @@ void er_scheduler_free(er_scheduler* sys) {
     return;
   ax_assume(sys->mt == NULL,
             "er_scheduler_free: free the MT executor before the scheduler");
+  er_scheduler_wait_cleanup(sys);
   pl_store_mutator_enter(sys->store);
   pl_store_gc_del_roots(sys->store, er_gc2_roots, sys);
   er_async_teardown(sys);
@@ -358,6 +387,7 @@ void er_scheduler_free(er_scheduler* sys) {
         pl_heap_free(a->heap);
       }
     }
+    free(a->owned);
     free(a);
   }
   ax_arrfree(sys->actors);
@@ -373,6 +403,7 @@ void er_scheduler_free(er_scheduler* sys) {
 #ifndef ENKI_WASM
   ax_arrfree(sys->fds);
   ax_arrfree(sys->readers);
+  pthread_cond_destroy(&sys->pool_cv);
   pthread_mutex_destroy(&sys->pool_mu);
   pthread_cond_destroy(&sys->cv);
   pthread_mutex_destroy(&sys->mu);
@@ -383,12 +414,22 @@ void er_scheduler_free(er_scheduler* sys) {
 
 /* ── Small accessors ───────────────────────────────────────────────────── */
 
+static bool er_cancelled(const er_actor* a) {
+  return a->cancelled ||
+         (a->source && (!a->source->owned ||
+                        a->source->owned->ticket != a->joined));
+}
+
+static bool er_retired(const er_actor* a) {
+  return a->wait_kind == ER_WAIT_RECV && er_cancelled(a);
+}
+
 pl_thread* er_actor_thread(er_actor* a) {
-  return a->t;
+  return er_retired(a) ? NULL : a->t;
 }
 
 er_actor_status er_actor_state(const er_actor* a) {
-  return a->status;
+  return er_retired(a) ? ER_ACTOR_HALTED : a->status;
 }
 
 uint64_t er_actor_id(const er_actor* a) {
@@ -418,6 +459,8 @@ er_actor* er_scheduler_actor_by_id(er_scheduler* sys, uint64_t id) {
 }
 
 pl_val er_actor_result(er_actor* a) {
+  if (er_retired(a))
+    return 0;
   ax_assume(a->status == ER_ACTOR_HALTED, "er_actor_result: not halted");
   return a->reaped ? a->result : pl_thread_result(a->t);
 }
@@ -1559,6 +1602,25 @@ static bool er_pin_payload(er_actor* a, pl_val v, pl_val* out) {
 
 static void er_recv_ready(er_actor* a);
 
+static void er_link_parked(er_actor* a) {
+  er_scope* scope = a->source->owned;
+  a->scope_link = &scope->members;
+  a->scope_next = scope->members;
+  if (scope->members)
+    scope->members->scope_link = &a->scope_next;
+  scope->members = a;
+}
+
+static void er_unlink_parked(er_actor* a) {
+  if (!a->scope_link)
+    return;
+  *a->scope_link = a->scope_next;
+  if (a->scope_next)
+    a->scope_next->scope_link = a->scope_link;
+  a->scope_link = NULL;
+  a->scope_next = NULL;
+}
+
 /* Append to the mailbox; wake the receiver if it is parked on Recv. */
 static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
                        const er_cap_item* caps, bool locked, uint64_t target_id) {
@@ -1569,7 +1631,7 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
   m->ncaps = ncaps;
   for (uint32_t i = 0; i < ncaps; i++)
     m->caps[i] = caps[i];
-  if (to->id != target_id || to->reaped || to->status == ER_ACTOR_HALTED ||
+  if (to->id != target_id || er_cancelled(to) || to->reaped || to->status == ER_ACTOR_HALTED ||
       to->status == ER_ACTOR_CRASHED) {
     /* Nobody will ever read it: close owned transferred resources outside mu.
      */
@@ -1604,6 +1666,7 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
 static void er_recv_ready(er_actor* a) {
   er_msg* m = a->mbox_head;
   ax_assume(m != NULL, "er_recv_ready: empty mailbox");
+  er_unlink_parked(a);
   pl_gc_thaw(a->heap);
   a->mbox_head = m->next;
   if (a->mbox_head == NULL)
@@ -1658,7 +1721,28 @@ static void er_recv_ready(er_actor* a) {
 
 /* ── Coordination-effect service ───────────────────────────────────────── */
 
+static void er_leave_scope(er_actor* a) {
+  if (!a->source)
+    return;
+  a->cancelled = er_cancelled(a);
+  if (!a->cancelled) {
+    er_unlink_parked(a);
+    er_actor* owner = a->source;
+    if (--owner->owned->enrolled == 0) {
+      ER_POOL_LOCK(a->sys);
+      bool finished = owner->owned->owner_finished;
+      free(owner->owned);
+      owner->owned = NULL;
+      if (finished)
+        er_recycle_actor(a->sys, owner);
+      ER_POOL_UNLOCK(a->sys);
+    }
+  }
+  a->source = NULL;
+}
+
 static void er_crash(er_actor* a) {
+  er_leave_scope(a);
   a->status = ER_ACTOR_CRASHED; /* never resumed */
 }
 
@@ -1791,6 +1875,89 @@ static void er_service_relock(er_scheduler* sys, bool locked) {
     er_current_worker->holds_mu = true;
   }
 #endif
+}
+
+static void er_reap(er_scheduler* sys, er_actor* a, bool locked, bool stopped);
+
+/* One scope being drained, one ready. Apply pressure before opening a
+ * new scope and check again at the cut for concurrent producers. No
+ * scheduler or GC lock is held while the sweep thread catches up. */
+static void er_retirement_room(er_scheduler* sys, bool locked) {
+#ifndef ENKI_WASM
+  enum { limit = 2 };
+  ER_POOL_LOCK(sys);
+  while (sys->pending >= limit) {
+    ER_POOL_UNLOCK(sys);
+    er_service_unlock(sys, locked);
+    pl_store_mutator_park(sys->store);
+    ER_POOL_LOCK(sys);
+    while (sys->pending >= limit)
+      pthread_cond_wait(&sys->pool_cv, &sys->pool_mu);
+    ER_POOL_UNLOCK(sys);
+    pl_store_mutator_unpark(sys->store);
+    er_service_relock(sys, locked);
+    ER_POOL_LOCK(sys);
+  }
+  ER_POOL_UNLOCK(sys);
+#else
+  AX_UNUSED(sys);
+  AX_UNUSED(locked);
+#endif
+}
+
+static pl_val er_join_scope(er_actor* parent, er_actor* owner, er_actor* child) {
+  if (!owner || !child || child->parent != parent->id + 1 || child == owner ||
+      child->source || child->cancelled || child->reaped ||
+      child->status == ER_ACTOR_CRASHED || er_cancelled(owner) || owner->reaped ||
+      owner->status == ER_ACTOR_CRASHED)
+    return 0;
+  if (!owner->owned) {
+    owner->owned = calloc(1, sizeof(er_scope));
+    ax_assume(owner->owned != NULL, "oom");
+  }
+  er_scope* scope = owner->owned;
+  if (!scope->enrolled) {
+    ax_assume(owner->sys->next_ticket < PL_NAT63_MAX, "scope tickets exhausted");
+    scope->ticket = ++owner->sys->next_ticket;
+  }
+  scope->enrolled++;
+  child->source = owner;
+  child->joined = scope->ticket;
+  if (child->wait_kind == ER_WAIT_RECV)
+    er_link_parked(child);
+  return scope->ticket;
+}
+
+#ifndef ENKI_WASM
+static void er_dispose_batch(pl_retirement* batch) {
+  er_dispose_scope((er_scope*)batch);
+}
+#endif
+
+/* After the cut nobody can deliver to, unlink, or execute a parked member.
+ * The sweeper takes the entire list. Live members own their current slice. */
+static pl_val er_cancel_scope(er_actor* owner) {
+  er_scope* scope = owner->owned;
+  if (!scope || !scope->enrolled)
+    return 0;
+  er_scheduler* sys = owner->sys;
+  pl_val ticket = scope->ticket;
+  owner->owned = NULL;
+  if (!scope->members) {
+    free(scope);
+    return ticket;
+  }
+#ifndef ENKI_WASM
+  ER_POOL_LOCK(sys);
+  sys->pending++;
+  ER_POOL_UNLOCK(sys);
+  scope->batch.dispose = er_dispose_batch;
+  pl_store_retire(sys->store, &scope->batch);
+#else
+  scope->next = sys->retired;
+  sys->retired = scope;
+#endif
+  return ticket;
 }
 
 /* Service the request parked by PL_RUN_BLOCKED.  The request spine and
@@ -1976,6 +2143,8 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     ax_assume(argc == 1, "Recv arity");
     if (a->mbox_head == NULL) {
       a->wait_kind = ER_WAIT_RECV;
+      if (a->source)
+        er_link_parked(a);
       a->status = ER_ACTOR_BLOCKED;
       er_lend_heap(a);
     } else {
@@ -2222,14 +2391,54 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
     return;
   }
 
-  if (er_op_is(name, "CloseHandle")) {
-    ax_assume(argc == 1, "CloseHandle arity");
-    er_capability* cap = er_handle_cap(a, args[0]);
-    if (cap) /* Ordinary close is local, including handle 0. */
-      cap->target.slot = NULL;
-    else
-      (void)er_resource_close_handle(a, args[0]);
-    pl_thread_deposit(t, 0);
+  if (er_op_is(name, "CloseHandle") || er_op_is(name, "StopParked") ||
+      er_op_is(name, "JoinScope") || er_op_is(name, "CancelScope") ||
+      er_op_is(name, "RevokeFetch")) {
+    ax_assume(argc == (er_op_is(name, "JoinScope") ? 2u : 1u), "capability op arity");
+    pl_val reply = 0;
+#ifndef ENKI_WASM
+    if (er_op_is(name, "RevokeFetch")) {
+      er_actor* child = er_handle_get(a, args[0]);
+      if (sys->mode == ER_MODE_LIVE && child && child->parent == a->id + 1) {
+        er_http_revoke(child);
+        reply = 1;
+      }
+    } else
+#endif
+    if (er_op_is(name, "JoinScope")) {
+      er_actor* source = er_handle_get(a, args[0]);
+      if (source && !source->owned) {
+        er_retirement_room(sys, locked);
+        source = er_handle_get(a, args[0]);
+      }
+      er_actor* child = er_handle_get(a, args[1]);
+      reply = er_join_scope(a, source, child);
+    } else if (er_op_is(name, "CancelScope")) {
+      if (er_handle_get(a, args[0]) == a) {
+        if (a->owned && a->owned->members)
+          er_retirement_room(sys, locked);
+        reply = er_cancel_scope(a);
+      }
+    } else if (er_op_is(name, "StopParked")) {
+      er_capability* cap = er_handle_cap(a, args[0]);
+      /* Race delivery under the scheduler lock. Only Spawn grants the
+       * parent this right. Leave the handle usable if delivery won. */
+      er_actor* child = cap ? er_resolve(cap->target) : NULL;
+      if (child && child->parent == a->id + 1 && child->wait_kind == ER_WAIT_RECV &&
+          !er_cancelled(child)) {
+        cap->target.slot = NULL;
+        child->wait_kind = ER_WAIT_NONE;
+        er_reap(sys, child, locked, true);
+        reply = 1;
+      }
+    } else if (er_op_is(name, "CloseHandle")) {
+      er_capability* cap = er_handle_cap(a, args[0]);
+      if (cap) /* Ordinary close is local, including handle 0. */
+        cap->target.slot = NULL;
+      else
+        (void)er_resource_close_handle(a, args[0]);
+    }
+    pl_thread_deposit(t, reply);
     a->status = ER_ACTOR_RUNNABLE;
     er_enqueue(a);
     return;
@@ -2263,8 +2472,9 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
  */
 static pl_thread* er_detach(er_actor* a, pl_val result) {
   pl_thread* t = a->t;
+  er_leave_scope(a);
   a->status = ER_ACTOR_HALTED;
-  a->result = result;
+  a->result = a->cancelled ? 0 : result;
   a->mbox_head = a->mbox_tail = NULL;
   a->t = NULL;
   a->heap = NULL;
@@ -2283,16 +2493,19 @@ static void er_drop_thread(pl_thread* t) {
   pl_thread_free(t);
 }
 
-static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
+static void er_reap(er_scheduler* sys, er_actor* a, bool locked, bool stopped) {
   if (a->adopted || a->reaped) {
     a->status = ER_ACTOR_HALTED;
     return;
   }
   pl_val result = 0;
-  er_service_unlock(sys, locked);
-  (void)er_pin_payload(a, pl_thread_result(a->t), &result);
-  er_service_relock(sys, locked);
+  if (!stopped) {
+    er_service_unlock(sys, locked);
+    (void)er_pin_payload(a, pl_thread_result(a->t), &result);
+    er_service_relock(sys, locked);
+  }
 
+  /* A join or cancellation can race the unlocked result snapshot. */
   er_msg* mail = a->mbox_head;
   er_resource* owned = er_actor_detach_scope_locked(a);
   pl_heap* heap = a->heap;
@@ -2314,16 +2527,81 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
   ER_POOL_UNLOCK(sys);
 }
 
+/* Only the sweeper touches a closed receiver's detached thread and
+ * list links. Its source and ticket reject late delivery until reuse,
+ * then the capability's creation id rejects it before dereference. */
+static void er_dispose_scope(er_scope* scope) {
+  enum { batch_size = 512 };
+  er_scheduler* sys = scope->members->sys;
+  pl_heap* heaps[batch_size];
+  er_actor* actors[batch_size];
+  er_resource* owned[batch_size];
+  size_t count = 0, n = 0;
+  pl_store_mutator_enter(sys->store);
+  bool acquired = er_mu_enter(sys);
+  while (scope->members && count < batch_size) {
+    er_actor* a = actors[count] = scope->members;
+    owned[count++] = er_actor_detach_scope_locked(a);
+    scope->members = a->scope_next;
+  }
+  er_mu_leave(sys, acquired);
+  for (size_t i = 0; i < count; i++) {
+    er_actor* a = actors[i];
+    pl_heap* h = a->heap;
+    er_resource_close_detached_list(sys, owned[i]);
+    er_drop_thread(a->t);
+    a->scope_link = NULL;
+    a->scope_next = NULL;
+    a->heap = NULL;
+    a->t = NULL;
+    a->reaped = true;
+    if (h->cells == sys->cfg.heap_cells)
+      heaps[n++] = h;
+    else
+      pl_heap_free(h);
+  }
+  ER_POOL_LOCK(sys);
+  for (size_t i = 0; i < count; i++)
+    er_recycle_actor(sys, actors[i]);
+  ER_POOL_UNLOCK(sys);
+  size_t reserved = er_reserve_spares(sys, n);
+  while (n > reserved)
+    pl_heap_free(heaps[--n]);
+  size_t kept = pl_heap_recycle_batch(heaps, reserved);
+  pl_store_mutator_leave(sys->store);
+  er_return_spares(sys, heaps, kept, reserved);
+  if (scope->members) {
+#ifndef ENKI_WASM
+    pl_store_retire(sys->store, &scope->batch);
+#else
+    scope->next = sys->retired;
+    sys->retired = scope;
+#endif
+    return;
+  }
+  free(scope);
+#ifndef ENKI_WASM
+  ER_POOL_LOCK(sys);
+  sys->pending--;
+  pthread_cond_broadcast(&sys->pool_cv);
+  ER_POOL_UNLOCK(sys);
+#endif
+}
+
 /* One scheduling step of a spawned (scheduler-owned) actor. */
 static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
                     bool locked) {
   a->slices++;
+  if (er_cancelled(a)) {
+    er_reap(sys, a, locked, true);
+    return;
+  }
   switch (s) {
   case PL_RUN_YIELDED:
     er_enqueue(a); /* round-robin fairness */
     break;
   case PL_RUN_DONE:
-    er_reap(sys, a, locked);
+    er_reap(sys, a, locked, false);
     break;
   case PL_RUN_EXN:
     er_crash(a);
@@ -2343,6 +2621,9 @@ static bool er_more_events(er_scheduler* sys) {
 #endif
 
 static bool er_service_idle(er_scheduler* sys) {
+#ifdef ENKI_WASM
+  er_scheduler_wait_cleanup(sys);
+#endif
   if (er_wait_pump(sys, false, true))
     return true;
   if (er_http_outstanding(sys))
@@ -3164,7 +3445,8 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload) {
 #ifndef ENKI_WASM
   er_mu_lock(sys);
 #endif
-  if (to->status == ER_ACTOR_HALTED || to->status == ER_ACTOR_CRASHED) {
+  if (to->status == ER_ACTOR_HALTED || to->status == ER_ACTOR_CRASHED ||
+      er_retired(to)) {
 #ifndef ENKI_WASM
     er_mu_unlock(sys);
 #endif

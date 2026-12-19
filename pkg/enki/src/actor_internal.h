@@ -110,17 +110,43 @@ typedef struct er_http_xfer er_http_xfer; /* http.c */
 typedef struct er_mt_worker er_mt_worker;
 typedef struct er_net_device er_net_device; /* net_abi.c */
 
+/* Only empty Recv waiters can transfer to the sweeper. Active members
+ * validate their numeric ticket against the stable source actor. */
+typedef struct er_scope {
+#ifndef ENKI_WASM
+  pl_retirement batch;
+#else
+  struct er_scope* next;
+#endif
+  er_actor* members;
+  uint64_t ticket;
+  size_t enrolled;
+  bool owner_finished; /* release this slot when its last member leaves */
+} er_scope;
+
 struct er_actor {
   er_scheduler* sys;
+  uint64_t parent; /* spawning actor id + 1, zero for host actors */
   size_t index;    /* position in the dense root set */
+  /* A source owns one open cancellation scope. Only a child's parent
+   * can enroll it. Membership is independent of delegated handles. */
+  er_scope* owned;
+  er_actor* source;
+  uint64_t joined;
+  er_actor** scope_link;
+  er_actor* scope_next;
   uint64_t id; /* creation order; deterministic tie-break key */
   pl_heap* heap;
   pl_thread* t;
   er_actor_status status;
   er_wait_kind wait_kind;
   uint64_t slices;
+#ifndef ENKI_WASM
+  bool fetch_closed;
+#endif
   bool observed; /* a raw pointer escaped to the host */
   bool started;
+  bool cancelled; /* retire at a scheduler boundary, never interrupt I/O */
   bool adopted;      /* embedder-owned thread/heap; never HALTED, never freed */
   er_msg* mbox_head; /* arrival-order FIFO (matches reaver's Chan) */
   er_msg* mbox_tail;
@@ -182,8 +208,13 @@ struct er_scheduler {
   pl_heap** spare_heaps; /* detached, empty, scheduler-sized */
   size_t spare_slots; /* capacity left, accounting for returns in progress */
 #ifndef ENKI_WASM
-  pthread_mutex_t pool_mu; /* actor records and spare heaps */
+  pthread_mutex_t pool_mu; /* spare heaps and outstanding retirements */
+  pthread_cond_t pool_cv;
+  size_t pending;
+#else
+  er_scope* retired; /* cooperative fallback */
 #endif
+  uint64_t next_ticket; /* zero means no cancellation receipt */
   uint64_t scope; /* process-unique capability lifetime, not persisted */
   er_mode mode;
   er_log* rec;        /* RECORD sink */
@@ -193,7 +224,7 @@ struct er_scheduler {
   /* HTTP driver state (http.c).  curlm is a CURLM*, created lazily on
    * the first live/record Fetch and never in replay mode. */
   void* curlm;
-  er_http_xfer* http_inflight; /* singly linked; teardown walk */
+  er_http_xfer* http_inflight; /* intrusive; teardown walk */
   size_t http_inflight_n;
   er_http_xfer* http_done_head; /* completion FIFO, DONE-read order */
   er_http_xfer* http_done_tail;
@@ -274,6 +305,7 @@ void er_http_service(er_scheduler* sys, er_actor* a, uint32_t argc,
 
 /* Nonblocking progress: curl_multi_perform + harvest completions.
  * LIVE deposits eagerly; RECORD only accumulates the done FIFO. */
+void er_http_revoke(er_actor* a);
 void er_http_pump(er_scheduler* sys);
 
 /* Empty-run-queue hook.  LIVE: wait in curl_multi_poll and deposit

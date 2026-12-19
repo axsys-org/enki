@@ -8,9 +8,9 @@
  * actor parks (er_actor.http != NULL distinguishes it from a Recv
  * park), the transfer runs on the scheduler's CURLM multi handle while
  * other actors execute, and completion deposits a Result value built in
- * the caller's heap.  There is no request id and no cancel: the parked
- * suspension is the identity of the request, and scheduler teardown
- * aborts whatever is still in flight.
+ * the caller's heap. The parked suspension identifies the request.
+ * RevokeFetch lets its parent cancel the transfer and deny future requests
+ * by this child. The pump owns curl handles through completion or teardown.
  *
  * Result   = (0 response) | (1 errCode)
  * Response = [status urlBar headersRow body]   (final response only)
@@ -78,6 +78,7 @@ enum {
   ER_HTTP_REDIRECTS = 5,
   ER_HTTP_TOO_LARGE = 6,
   ER_HTTP_PROTOCOL = 7,
+  ER_HTTP_CANCELLED = 8,
 };
 
 typedef struct er_http_hdr {
@@ -108,6 +109,7 @@ struct er_http_xfer {
   er_http_hdr* resp_headers; /* stb_ds; reset at each new status line */
   uint8_t args_hash[32];
   struct er_http_xfer* next_inflight;
+  struct er_http_xfer** link; /* incoming edge; unlink by actor in O(1) */
   struct er_http_xfer* next_done;
 };
 
@@ -711,12 +713,10 @@ static void er_http_xfer_free(er_scheduler* sys, er_http_xfer* x) {
 }
 
 static void er_http_unlink_inflight(er_scheduler* sys, er_http_xfer* x) {
-  er_http_xfer** at = &sys->http_inflight;
-  while (*at != NULL && *at != x)
-    at = &(*at)->next_inflight;
-  ax_assume(*at == x, "er_http: transfer not in flight");
-  *at = x->next_inflight;
-  x->next_inflight = NULL;
+  ax_assume(x->link && *x->link == x, "er_http: transfer not in flight");
+  *x->link = x->next_inflight;
+  if (x->next_inflight) x->next_inflight->link = x->link;
+  x->link = NULL;
   sys->http_inflight_n--;
 }
 
@@ -725,6 +725,8 @@ static void er_http_park(er_scheduler* sys, er_actor* a, er_http_xfer* x) {
   a->wait_kind = ER_WAIT_HTTP;
   a->status = ER_ACTOR_BLOCKED;
   x->next_inflight = sys->http_inflight;
+  x->link = &sys->http_inflight;
+  if (x->next_inflight) x->next_inflight->link = &x->next_inflight;
   sys->http_inflight = x;
   sys->http_inflight_n++;
   sys->http_parked_n++;
@@ -791,10 +793,28 @@ static int er_http_seek(void* ud, curl_off_t offset, int origin) {
              : CURL_SEEKFUNC_CANTSEEK;
 }
 
+/* Under the scheduler lock, move this transfer to the completion FIFO.
+ * Only the pump touches the easy handle, including when DONE races us. */
+void er_http_revoke(er_actor* a) {
+  a->fetch_closed = true;
+  er_http_xfer* x = a->http;
+  if (!x || !x->link) return;
+  er_scheduler* sys = a->sys;
+  er_http_unlink_inflight(sys, x);
+  x->next_done = sys->http_done_head;
+  sys->http_done_head = x;
+  if (!sys->http_done_tail) sys->http_done_tail = x;
+  curl_multi_wakeup(sys->curlm);
+}
+
 static void er_http_dispatch(er_scheduler* sys, er_actor* a, er_http_parsed* p,
                              const uint8_t hash[32]) {
   CURLM* m = er_curlm(sys);
   er_http_curlm_settle(sys);
+  if (a->fetch_closed) {
+    er_http_resume(sys, a, (uint8_t[]){1, ER_HTTP_CANCELLED}, 2);
+    return;
+  }
   er_http_xfer* x = calloc(1, sizeof(*x));
   ax_assume(x != NULL, "oom");
   x->actor = a;
@@ -994,6 +1014,7 @@ static void er_http_harvest(er_scheduler* sys) {
     er_http_xfer* x = NULL;
     curl_easy_getinfo(e, CURLINFO_PRIVATE, &x);
     ax_assume(x != NULL, "er_http: DONE easy handle without a transfer");
+    if (!x->link) continue; /* already queued for cancellation */
     x->result = msg->data.result;
     long status = 0;
     curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status);
@@ -1022,6 +1043,11 @@ static void er_http_deposit_head(er_scheduler* sys) {
   sys->http_done_head = x->next_done;
   if (sys->http_done_head == NULL)
     sys->http_done_tail = NULL;
+  if (x->actor->fetch_closed) {
+    er_http_resume(sys, x->actor, (uint8_t[]){1, ER_HTTP_CANCELLED}, 2);
+    er_http_xfer_free(sys, x);
+    return;
+  }
   uint64_t n;
   uint8_t* data = er_http_result_encode(x, &n);
   if (sys->mode == ER_MODE_RECORD)

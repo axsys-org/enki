@@ -889,6 +889,66 @@ static er_drive_status drive_host_code(er_scheduler* sys, er_actor* a,
   return er_scheduler_drive(sys, a);
 }
 
+static pl_val scope_effect(er_scheduler* sys, er_actor* a, const char* name,
+                           size_t n, const pl_val* args) {
+  pl_thread* t = er_actor_thread(a);
+  pl_val op = pl_nat_from_bytes(t, (const uint8_t*)name, strlen(name));
+  er_drive_status status =
+      drive_host_code(sys, a, code_effect83(t, op, n, args));
+  ax_assume(status == ER_DRIVE_DONE, "scope effect failed");
+  return pl_thread_result(t);
+}
+
+TEST(actor, send_authority_does_not_confer_lifecycle_rights) {
+  test_rt rt = test_rt_new();
+  er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
+  pl_thread* t = rt.t;
+  er_actor* parent = er_scheduler_adopt(sys, t);
+  pl_val fn = actor_fn(t, recv_code(t));
+  pl_val spawn = code_effect(t, ax_s5('S', 'p', 'a', 'w', 'n'), 1, &fn);
+  ASSERT_EQ(drive_host_code(sys, parent, spawn), ER_DRIVE_DONE);
+  pl_vpush(t, pl_thread_result(t));
+  er_actor* child = er_scheduler_actor_by_id(sys, 1);
+  ASSERT_NOT_NULL(child);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_BLOCKED);
+  pl_heap* heap = pl_heap_new(256, rt.store);
+  pl_thread* ot = pl_thread_new(heap);
+  er_actor* other = er_scheduler_adopt(sys, ot);
+  pl_vpush(ot, er_actor_handle(other, child));
+  pl_val foreign[] = {0, ot->vstack[0]};
+  ASSERT_EQ(scope_effect(sys, other, "JoinScope", 2, foreign), 0);
+  ASSERT_EQ(scope_effect(sys, other, "RevokeFetch", 1, foreign + 1), 0);
+  ASSERT_EQ(scope_effect(sys, other, "StopParked", 1, foreign + 1), 0);
+
+  /* The old tagged CloseHandle envelope must be inert. */
+  pl_val stop = pl_nat_from_bytes(t, (const uint8_t*)"StopParked", 10);
+  pl_vpush(t, test_app1(t, stop, t->vstack[0]));
+  pl_val close = pl_nat_from_bytes(t, (const uint8_t*)"CloseHandle", 11);
+  ASSERT_EQ(
+      drive_host_code(sys, parent, code_effect(t, close, 1, t->vstack + 1)),
+      ER_DRIVE_DONE);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_BLOCKED);
+  pl_val pair[] = {0, t->vstack[0]};
+  pl_val ticket = scope_effect(sys, parent, "JoinScope", 2, pair);
+  ASSERT(ticket > 0);
+  pl_vpush(ot, er_actor_handle(other, parent));
+  ASSERT_EQ(scope_effect(sys, other, "CancelScope", 1, ot->vstack + 1), 0);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_BLOCKED);
+  ASSERT_EQ(scope_effect(sys, parent, "CancelScope", 1, pair), ticket);
+  er_scheduler_wait_cleanup(sys);
+  ASSERT_EQ(er_actor_state(child), ER_ACTOR_HALTED);
+  fn = actor_fn(t, recv_code(t));
+  spawn = code_effect(t, ax_s5('S', 'p', 'a', 'w', 'n'), 1, &fn);
+  ASSERT_EQ(drive_host_code(sys, parent, spawn), ER_DRIVE_DONE);
+  pl_vpush(t, pl_thread_result(t));
+  ASSERT_EQ(scope_effect(sys, parent, "StopParked", 1, t->vstack + 2), 1);
+  ASSERT_EQ(scope_effect(sys, parent, "StopParked", 1, t->vstack + 2), 0);
+  er_scheduler_free(sys);
+  pl_thread_free(ot);
+  pl_heap_free(heap);
+  test_rt_free(&rt);
+}
+
 TEST(actor, sendcaps_reminted_in_receiver) {
   test_rt rt = test_rt_new();
   pl_store_gc_set_threshold(rt.store, 1);

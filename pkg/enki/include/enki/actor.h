@@ -46,7 +46,7 @@ typedef struct er_mt_executor er_mt_executor;
 typedef enum {
   ER_ACTOR_RUNNABLE = 0, /* in the run queue (or not yet started) */
   ER_ACTOR_BLOCKED,      /* parked on Recv against an empty mailbox */
-  ER_ACTOR_HALTED,       /* (fn 0) reached normal form */
+  ER_ACTOR_HALTED,       /* normalized, or retired on an empty Recv */
   ER_ACTOR_CRASHED, /* uncaught exception or invalid effect; never resumed */
 } er_actor_status;
 
@@ -66,6 +66,9 @@ typedef struct er_config {
 
 er_scheduler* er_scheduler_new(pl_store* store, er_config cfg);
 void er_scheduler_free(er_scheduler* sys);
+/* Optional reclamation fence for a stopped executor. Normal run/drive
+ * returns at logical completion. Scheduler teardown fences automatically. */
+void er_scheduler_wait_cleanup(er_scheduler* sys);
 
 /*
  * Create an actor (unstarted, not in the run queue).  Its thread is
@@ -113,7 +116,7 @@ typedef enum {
   ER_RUN_QUIESCENT, /* live actors remain, all receive-blocked */
 } er_run_reason;
 
-/* Drive the system until nothing is runnable. */
+/* Drive to quiescence. Retired receivers no longer count as blocked. */
 er_run_reason er_scheduler_run(er_scheduler* sys);
 
 typedef struct er_mt_config {
@@ -305,7 +308,8 @@ uint64_t er_actor_id(const er_actor* a);
  * record remains stable until scheduler teardown. Looking up a recycled
  * child materializes its halted zero result and retains that record. */
 er_actor* er_scheduler_actor_by_id(er_scheduler* sys, uint64_t id);
-/* Normal-form result of a HALTED actor. */
+/* Normal-form result of a HALTED actor, zero for a cancelled actor.
+ * A closed scope makes parked receivers appear halted before reclamation. */
 pl_val er_actor_result(er_actor* a);
 
 /*
