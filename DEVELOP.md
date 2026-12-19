@@ -32,38 +32,40 @@ backed by 64 KiB buddy blocks; objects larger than 4096 bytes receive their
 own buddy extent. Empty spans are discarded and coalesced. Live objects never
 move. Actor semispaces continue to use their existing mappings.
 
-GC2 marks while store mutators are stopped, removes dead weak index entries,
-then resumes execution and sweeps in a background thread. Allocators can help
-sweep when they need a span. Unswept spans are excluded from allocation lists;
-new allocations use fresh or already-swept spans and cannot be reclaimed by
-that cycle. The next mark waits for the previous sweep to complete. Slab
-metadata and buddy splitting/coalescing are serialized by the GC2 mutex.
+Native GC2 pauses store mutators to capture roots and detach the current
+spans. Mutators then resume while a background thread traces the graph and
+sweeps. New allocations use fresh or already swept spans. Mutator scopes
+flush unused slot reservations on exit, park and allocation checkpoints.
+Rollback requires `store.mu` across the entire transaction.
 
-Roots include every registered gc1 heap's root sources, actor mailboxes,
-registered host root sources, runtime singletons, and code dependencies. The
-marker walks only *reachable* gc1 objects, so garbage in an actor heap does
-not retain store objects. Shared graphs must remain closed over gc2/gc3.
-A resolved proxy contributes its canonical target, not its obsolete body.
-Interned PINs, the canonical-PIN list, and code-target indexes are weak and
-are pruned before execution resumes. The operation identity cache is cleared
-to prevent hits on reused addresses.
+Roots include registered heaps, mailboxes, host callbacks, runtime
+singletons and code. A private heap can only reference its own gc1 objects
+and shared values. Shared graphs must remain closed over gc2/gc3. Native
+images are terminals with separately traced code slots. Code generations
+and retired tables live until store teardown. Weak PIN lookups and PIN
+updates publish edges under the store lock before final weak-index pruning.
 
-Native images are gc2 terminals. Their process-local code slots are traced
-separately. Existing retained code generations and law-block tables still
-have store lifetime, and their literal graphs remain strong roots. GC2 does
-not collect code generations, compact live spans, or reclaim persistent data.
+`pl_gc_freeze` lends a parked heap and its root callbacks to the background
+marker. `pl_gc_publish` also records reachable shared edges immediately for
+reuse across cycles. Call `pl_gc_thaw` inside a mutator scope **before**
+changing the heap or callback state. Thaw finishes any outstanding scan of
+that heap. Unfrozen heaps and registered host sources are scanned during
+the pause. `pl_heap_recycle_batch` consumes detached actors' threadless heaps
+and returns a reusable prefix with both semispaces cleared.
 
-Actor executors check allocation pressure between slices. The default budget
-is the larger of 64 MiB and the previous gc2 live size. Embedders can set the
-allocation floor with `pl_store_gc_set_threshold`; zero disables automatic
-requests. `pl_store_gc_request` requests a cycle, `pl_store_gc_poll` attempts
-one at a safe boundary, and `pl_store_gc_collect` waits for a mark handshake.
-`pl_store_gc_wait` waits for sweeping; `pl_store_gc_stats` reports allocated,
-marked-live and span bytes, collections, and reclaimed bytes. Allocations
-never initiate a collection themselves. Exhaustion in an infallible builder
-aborts; decoders use the fallible allocation path and roll back unpublished
-objects. Allocation checkpoints are opaque tokens, not byte offsets, and
-require `store.mu` across the whole transaction.
+Executors call `pl_store_gc_poll` between slices. The allocation budget is
+the larger of the last live size and a floor (64 MiB native, 8 MiB WASM).
+Set the floor via `pl_store_gc_set_threshold` or native `ENKI_GC2_BYTES`.
+Zero disables automatic requests. `pl_store_gc_request` schedules a cycle.
+With at least 16 MiB of survivors, up to three automatic cycles can retain
+the previous full cycle's survivors and trace younger allocations.
+
+`pl_store_gc_collect` forces a full root capture. `pl_store_gc_wait` waits
+through tracing and sweeping and runs queued resource finalizers outside
+collector locks. `pl_store_gc_stats` separates pause and trace time.
+`pl_store_retention` runs a full attribution pass on demand. Native
+`ENKI_GC2=classic` marks synchronously, as does WASM. `ENKI_GC2=verify`
+also marks synchronously and checks for missing live objects during sweep.
 
 A host sharing a store with active executors must use
 `pl_store_mutator_enter` / `pl_store_mutator_leave` around the entire operation,
@@ -91,7 +93,7 @@ graphs, gc1-to-gc2 reachability, weak interning/reload, proxy resolution,
 mailboxes, code literals, rollback, native code side roots, mutator handoff,
 blocking-effect deferral, and allocation during concurrent sweeping.
 
-GC2 microbenchmarks measured on macOS arm64 with Clang 22.1.1, release
+Historical GC2 microbenchmarks (synchronous mark) on macOS arm64, Clang 22.1.1, release
 `-O3 -flto`, without SLJIT, on 2026-11-02 compare the working tree with the
 arena at commit `8961a1d`. Seven measured processes per case alternated the
 two builds after one warmup. One million 24-byte APP objects took 7.63 ms

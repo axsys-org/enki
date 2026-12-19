@@ -13,6 +13,7 @@
 #include "axsys/sha256.h"
 #include "axsys/util.h"
 #include "internal.h"
+#include "gc2_internal.h"
 #include "plan/build.h"
 #include "plan/canon.h"
 #include "plan/debug.h"
@@ -872,7 +873,7 @@ static void pl_eq_publish(pl_store* store, pl_val proxy, pl_val target) {
   pl_store_save_lock(store);
   pl_cell* p = pl_ptr(proxy);
   if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0)
-    pl_pin_set_target(p, target);
+    pl_gc2_resolve(store, p, target);
   pl_store_save_unlock(store);
 }
 
