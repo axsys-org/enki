@@ -355,3 +355,129 @@ TEST(store_tsan, silo_staging_reads_and_checkpoints_are_serialized) {
   }
   (void)rmdir(dir);
 }
+
+typedef struct native_save_worker {
+  pl_store* store;
+  pl_val shared_canonical;
+  pl_val* shared_proxies;
+  size_t shared_count;
+  bool* start;
+  unsigned wid;
+  bool ok;
+} native_save_worker;
+
+static void* native_save_thread(void* arg) {
+  native_save_worker* w = arg;
+  pl_heap* h = pl_heap_new(1 << 15, w->store);
+  pl_thread* t = pl_thread_new(h);
+  while (!__atomic_load_n(w->start, __ATOMIC_ACQUIRE)) {
+  }
+  char err[192] = {0};
+  /* 1. Race on shared snapshot proxies (identical + concurrent publication). */
+  for (size_t i = 0; i < w->shared_count && w->ok; i++) {
+    pl_val p = w->shared_proxies[i];
+    uint8_t hash[32];
+    if (!pl_store_save_pin(w->store, p, hash, err, sizeof(err))) {
+      fprintf(stderr, "native shared save_pin failed: %s\n", err);
+      w->ok = false;
+      break;
+    }
+    pl_val target = pl_pin_proxy_target(pl_ptr(p));
+    if (target == 0 || !pl_pin_is_hashed(target)) {
+      w->ok = false;
+      break;
+    }
+  }
+  /* 2. Concurrent distinct nested proxies + deduplicated-hash proxy edge case
+   *    (body holds BOTH shared_canonical AND a fresh proxy with equal content).
+   */
+  for (unsigned i = 0; i < 32 && w->ok; i++) {
+    t->vsp = 0;
+    pl_vpush(t, pl_pin(t, 777)); /* same value as shared_canonical */
+    pl_val dup_proxy = t->vstack[0];
+    pl_val inner = test_app2(t, 0, w->wid * 1000u + i, dup_proxy);
+    pl_vpush(t, inner);
+    pl_val outer_body = test_app2(t, 0, w->shared_canonical, t->vstack[1]);
+    pl_vpush(t, pl_pin(t, outer_body));
+    uint8_t hash[32];
+    if (!pl_store_save_pin(w->store, t->vstack[2], hash, err, sizeof(err))) {
+      fprintf(stderr, "native nested save_pin failed: %s\n", err);
+      w->ok = false;
+      break;
+    }
+    pl_val resolved = pl_pin_proxy_target(pl_ptr(t->vstack[2]));
+    if (resolved == 0 || !pl_pin_is_hashed(resolved) ||
+        memcmp(pl_pin_hash(resolved), hash, 32) != 0) {
+      w->ok = false;
+      break;
+    }
+  }
+  pl_thread_free(t);
+  pl_heap_free(h);
+  return NULL;
+}
+
+TEST(store_tsan, native_concurrent_ice_and_save_lock_free_hashing) {
+  char dir[] = "/tmp/enki-tsan-native-XXXXXX";
+  ASSERT_NOT_NULL(mkdtemp(dir));
+  char err[256] = {0};
+  pl_store* s = pl_store_new_native(dir, err, sizeof(err));
+  ASSERT_NOT_NULL(s, "%s", err);
+
+  pl_heap* h = pl_heap_new(1 << 15, s);
+  pl_thread* t = pl_thread_new(h);
+  pl_vpush(t, pl_pin(t, 777));
+  ASSERT(pl_store_save_root(s, t->vstack[0], NULL, err, sizeof(err)), "%s",
+         err);
+  pl_val shared_canonical = pl_pin_proxy_target(pl_ptr(t->vstack[0]));
+  ASSERT(shared_canonical != 0);
+
+  enum { SHARED = 32, N = 4 };
+  pl_val shared_proxies[SHARED];
+  for (size_t i = 0; i < SHARED; i++) {
+    t->vsp = 0;
+    pl_val body = test_app2(t, 0, i + 10, shared_canonical);
+    pl_vpush(t, pl_pin(t, body));
+    t->vstack[0] = pl_nf(t, t->vstack[0]);
+    shared_proxies[i] = pl_store_snapshot_normal(t, t->vstack[0]);
+    ASSERT_EQ(pl_pin_proxy_target(pl_ptr(shared_proxies[i])), 0);
+  }
+  pl_thread_free(t);
+  pl_heap_free(h);
+
+  bool start = false;
+  native_save_worker workers[N];
+  pthread_t threads[N];
+  unsigned started = 0;
+  int create_error = 0;
+  for (unsigned i = 0; i < N; i++) {
+    workers[i] = (native_save_worker){.store = s,
+                                      .shared_canonical = shared_canonical,
+                                      .shared_proxies = shared_proxies,
+                                      .shared_count = SHARED,
+                                      .start = &start,
+                                      .wid = i,
+                                      .ok = true};
+    create_error =
+        pthread_create(&threads[i], NULL, native_save_thread, &workers[i]);
+    if (create_error != 0)
+      break;
+    started++;
+  }
+  __atomic_store_n(&start, true, __ATOMIC_RELEASE);
+  bool ok = true;
+  for (unsigned i = 0; i < started; i++)
+    if (pthread_join(threads[i], NULL) != 0 || !workers[i].ok)
+      ok = false;
+  ASSERT_EQ(create_error, 0);
+  ASSERT(ok);
+
+  pl_store_free(s);
+  const char* files[] = {"arena.dat", "arena.writer.lock", "arena.commit.lock"};
+  for (unsigned i = 0; i < 3; i++) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+    (void)unlink(path);
+  }
+  (void)rmdir(dir);
+}

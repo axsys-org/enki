@@ -56,8 +56,12 @@ static _Thread_local er_mt_worker* er_current_worker;
  *     are an error. Actor handles have no normal form and cannot be saved.
  */
 
-#define ER_DEFAULT_QUANTUM    4096
-#define ER_DEFAULT_HEAP_CELLS 8192 /* 64 KiB per semispace */
+#define ER_DEFAULT_QUANTUM 65536
+#ifdef ENKI_WASM
+#define ER_DEFAULT_HEAP_CELLS 8192 /* 64 KiB per semispace (32-bit VA) */
+#else
+#define ER_DEFAULT_HEAP_CELLS 65536 /* 512 KiB per semispace (demand-paged) */
+#endif
 
 /* Struct definitions live in actor_internal.h, shared with http.c. */
 

@@ -445,6 +445,48 @@ TEST(gc, pressure_collection_is_amortized) {
 
   test_rt_free(&rt);
 }
+
+TEST(gc, reserve_grows_when_live_set_exceeds_half_heap) {
+  pl_store* store = pl_store_new_mem();
+  pl_heap* heap = pl_heap_new(4096, store);
+  pl_thread* t = pl_thread_new(heap);
+
+  /* Pin ~75% of the initial 4096-cell semispace as live data (750 * 4 = 3000
+   * cells). Filling the remaining headroom must grow the semispace rather than
+   * staying at 4096 cells and thrashing GC every ~1000 cells. */
+  pl_val list = 0;
+  pl_vpush(t, list);
+  size_t slot = t->vsp - 1;
+  for (size_t i = 0; i < 750; i++)
+    t->vstack[slot] = test_app2(t, 0, i, t->vstack[slot]);
+  pl_gc_collect_now(t);
+  ASSERT(pl_gc_live_cells(heap) > 2048);
+
+  /* Exhaust remaining headroom with unreachable scratch to trigger slow path.
+   */
+  size_t scratch = pl_gc_headroom(t) + 64;
+  for (size_t done = 0; done < scratch; done += PL_APP_CELLS(2)) {
+    pl_gc_reserve(t, PL_APP_CELLS(2));
+    pl_val args[2] = {1, 2};
+    (void)pl_mk_app_from(t, 0, 2, args);
+  }
+  /* After growing to maintain <= 50% occupancy, headroom must exceed 4096. */
+  ASSERT(pl_gc_headroom(t) >= 4096);
+
+  /* Verify the surviving list is intact. */
+  pl_val cur = t->vstack[slot];
+  for (size_t i = 750; i-- > 0;) {
+    pl_cell* ap = pl_as(PL_TAG_APP, cur);
+    ASSERT_NOT_NULL(ap);
+    ASSERT_EQ(pl_app_args(ap)[0], i);
+    cur = pl_app_args(ap)[1];
+  }
+  ASSERT_EQ(cur, 0);
+
+  pl_thread_free(t);
+  pl_heap_free(heap);
+  pl_store_free(store);
+}
 #endif
 
 TEST(gc, values_survive_collection) {
