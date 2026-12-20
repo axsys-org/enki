@@ -606,7 +606,11 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h) {
 static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
   size_t old_cells = h->cells;
   size_t want = h->cells;
-  while (want < h->live_cells + need_cells + (h->live_cells / 2) + 4096)
+  /* Maintain <= 50% post-grow occupancy so the load-factor trigger in
+   * pl_gc_reserve_slow always advances the semispace size by at least 2x. */
+  size_t min_cells = h->live_cells + need_cells;
+  size_t target = min_cells + min_cells + 4096;
+  while (want < target)
     want *= 2;
   pl_cell* nfrom = pl_space_alloc(want);
   pl_cell* nto = pl_space_alloc(want);
@@ -637,7 +641,11 @@ void pl_gc_reserve_slow(pl_thread* t, size_t cells) {
   if (ax_likely(h->free + cells <= h->limit))
     return;
   pl_gc_collect(t, h);
-  if (h->free + cells > h->limit)
+  /* Grow not only on outright overflow, but whenever surviving live data
+   * leaves less than 50% headroom; otherwise a live set sitting near a
+   * power-of-2 semispace boundary thrashes copying GC instead of amortizing
+   * to O(1). */
+  if (h->free + cells > h->limit || h->live_cells + cells > h->cells / 2)
     pl_gc_grow(t, h, cells);
   ax_assume(h->free + cells <= h->limit, "heap exhausted after grow");
 }
