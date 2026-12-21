@@ -116,6 +116,11 @@ er_run_reason er_scheduler_run(er_scheduler* sys);
 
 typedef struct er_mt_config {
   uint32_t workers; /* shared-pool width; 0 = default (hardware or 2) */
+  /* Keep spawned workers running in the background between
+   * er_mt_executor_drive calls (e.g. for live networked actors) instead of
+   * pausing and draining busy workers on every drive() exit.  Paused and
+   * drained automatically in er_mt_executor_free. */
+  bool persistent_workers;
 } er_mt_config;
 
 /*

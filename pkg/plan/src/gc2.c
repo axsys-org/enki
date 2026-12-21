@@ -1148,7 +1148,9 @@ static void mark_pause1(pl_store* s, bool exact_old) {
     if (h->old != NULL) {
       if (!exact_old) {
         pl_old_gc2_scan_store_refs(h->old, s, trace_visit, &tr);
-        if (g->stats.external_bytes > ((size_t)16 << 20))
+        if (g->stats.external_bytes > ((size_t)16 << 20) ||
+            g->stats.live_bytes >
+                (g->threshold ? g->threshold : ((size_t)64 << 20)))
           pl_old_request_gc(h->old);
       } else {
         pl_old_gc2_exact_end(h->old);
@@ -1313,7 +1315,9 @@ static bool collect(pl_store* s, bool force) {
   if (g->blocking)
     return false;
   g->stopped = true;
-  mark_pause1(s, force);
+  bool exact_old =
+      force || g->stats.allocated_bytes >= (g->stats.capacity_bytes >> 2);
+  mark_pause1(s, exact_old);
   gc2_trace tr = {
       .store = s,
       .todo = g->mark_todo,
@@ -1428,7 +1432,9 @@ retry:
   g->cycle_budget_before = g->budget;
   g->cycle_ext_before = g->stats.external_bytes;
 
-  mark_pause1(s, force);
+  bool exact_old =
+      force || g->stats.allocated_bytes >= (g->stats.capacity_bytes >> 2);
+  mark_pause1(s, exact_old);
 
   g->allocated_since = 0;
   __atomic_store_n(&g->requested, false, __ATOMIC_RELEASE);

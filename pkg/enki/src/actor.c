@@ -1190,7 +1190,8 @@ static void er_mt_release_bound_locked(er_mt_worker* w) {
 }
 
 static void er_mt_maybe_complete_locked(er_mt_executor* ex) {
-  if (!ex->running || ex->root != NULL || ex->busy_workers != 0 ||
+  if (!ex->running || ex->root != NULL ||
+      (!ex->entered && ex->persistent_workers) || ex->busy_workers != 0 ||
       er_mt_has_runnable_spawned_locked(ex) || er_http_outstanding(ex->sys) ||
       ex->sys->gfx_pending_n)
     return;
@@ -1238,7 +1239,9 @@ static void* er_mt_worker_main(void* arg) {
       pthread_cond_wait(&w->cv, &sys->mu);
       continue;
     } else {
-      a = ex->root == NULL ? er_dequeue(sys) : er_dequeue_spawned(sys);
+      a = (ex->root == NULL && !ex->persistent_workers)
+              ? er_dequeue(sys)
+              : er_dequeue_spawned(sys);
       if (a == NULL) {
         ex->busy_workers++;
         w->holds_mu = false;
@@ -1314,6 +1317,7 @@ er_mt_executor* er_mt_executor_new(er_scheduler* sys, er_mt_config cfg) {
   ax_assume(ex != NULL, "oom");
   ex->sys = sys;
   ex->workers = cfg.workers == 0 ? er_default_worker_count() : cfg.workers;
+  ex->persistent_workers = cfg.persistent_workers;
   ax_assume(ex->workers > 0, "er_mt_executor_new: workers required");
   ax_assume(pthread_cond_init(&ex->controller_cv, NULL) == 0,
             "pthread_cond_init");
@@ -1333,8 +1337,16 @@ void er_mt_executor_free(er_mt_executor* ex) {
     return;
   er_scheduler* sys = ex->sys;
   pthread_mutex_lock(&sys->mu);
-  ax_assume(!ex->entered && !ex->running && ex->busy_workers == 0,
-            "er_mt_executor_free: executor is running");
+  ax_assume(!ex->entered, "er_mt_executor_free: executor is running");
+  if (ex->persistent_workers) {
+    ex->running = false;
+    er_mt_wake_all_locked(ex);
+    while (ex->busy_workers != 0 || sys->http_pumping)
+      pthread_cond_wait(&ex->controller_cv, &sys->mu);
+  } else {
+    ax_assume(!ex->running && ex->busy_workers == 0,
+              "er_mt_executor_free: executor is running");
+  }
   ex->shutdown = true;
   er_mt_wake_all_locked(ex);
   pthread_mutex_unlock(&sys->mu);
@@ -1381,6 +1393,8 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
             "executor");
   er_gfx_wake_register(ex);
   pthread_mutex_lock(&sys->mu);
+  ax_assume(!ex->persistent_workers,
+            "er_mt_executor_run: incompatible with persistent_workers");
   ax_assume(!ex->entered && !ex->running,
             "er_mt_executor_run: executor already running");
   ex->entered = true;
@@ -1514,14 +1528,16 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
   bool gc2_active = false;
   er_gfx_wake_register(ex);
   pthread_mutex_lock(&sys->mu);
-  ax_assume(!ex->entered && !ex->running,
+  ax_assume(!ex->entered && (ex->persistent_workers || !ex->running),
             "er_mt_executor_drive: executor already running");
   ex->entered = true;
   ex->root = root;
   (void)er_remove_from_queue(sys, root);
   root->status = ER_ACTOR_RUNNABLE;
-  ex->running = true;
-  er_mt_wake_all_locked(ex);
+  if (!ex->running) {
+    ex->running = true;
+    er_mt_wake_all_locked(ex);
+  }
   uint32_t gfx_pump_skip = 0;
   for (;;) {
     uint64_t wake_gen = ex->gfx_wake_gen;
@@ -1597,10 +1613,12 @@ done:
     pl_store_mutator_leave(sys->store);
     pthread_mutex_lock(&sys->mu);
   }
-  ex->running = false;
-  er_mt_wake_all_locked(ex);
-  while (ex->busy_workers != 0 || sys->http_pumping)
-    pthread_cond_wait(&ex->controller_cv, &sys->mu);
+  if (!ex->persistent_workers) {
+    ex->running = false;
+    er_mt_wake_all_locked(ex);
+    while (ex->busy_workers != 0 || sys->http_pumping)
+      pthread_cond_wait(&ex->controller_cv, &sys->mu);
+  }
   ex->root = NULL;
   ex->entered = false;
   pthread_mutex_unlock(&sys->mu);

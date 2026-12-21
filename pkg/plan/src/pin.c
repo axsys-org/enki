@@ -496,6 +496,54 @@ failed:
   return false;
 }
 
+static bool save_prepare_bundle(save_ctx* c, pl_val root) {
+  for (ptrdiff_t i = 0; i < ax_arrlen(c->items); i++) {
+    save_item* item = &c->items[i];
+    if (!save_prepare_table(c, item))
+      return false;
+    const uint8_t* known = pl_pin_hash(item->source);
+    bool present =
+        known != NULL && c->store->be.has != NULL &&
+        c->store->be.has(c->store->be.ctx, known);
+    if (known != NULL)
+      memcpy(item->hash.b, known, sizeof(item->hash.b));
+    if (known == NULL || !present) {
+      uint8_t* bytes = NULL;
+      size_t len = 0;
+      uint8_t calculated[32];
+      bool encoded = pl_silo_encode_buffer(
+          pl_pin_body(pl_ptr(item->source)), item->table,
+          (size_t)ax_arrlen(item->table), save_pin_hash, c, &bytes, &len,
+          calculated, c->err, c->err_cap);
+      if (!encoded) {
+        ax_arrfree(bytes);
+        return false;
+      }
+      if (known != NULL && memcmp(known, calculated, 32) != 0) {
+        ax_arrfree(bytes);
+        return save_error(c, "runtime PIN hash does not match its Silo stream");
+      }
+      if (known == NULL)
+        memcpy(item->hash.b, calculated, sizeof(item->hash.b));
+      item->hash_ready = true;
+      bool stored =
+          c->store->be.put(c->store->be.ctx, item->hash.b, bytes, len);
+      ax_arrfree(bytes);
+      if (!stored)
+        return save_error(c, "Bundle overlay PIN write failed");
+    } else {
+      item->hash_ready = true;
+    }
+  }
+  const uint8_t* root_hash = save_pin_hash(c, root);
+  if (root_hash == NULL)
+    return save_error(c, "Bundle root PIN hash was not prepared");
+  if (!c->no_root && c->store->be.put_root != NULL &&
+      !c->store->be.put_root(c->store->be.ctx, root_hash))
+    return save_error(c, "Bundle root publication failed");
+  return true;
+}
+
 static bool save_prepare_silo(save_ctx* c, pl_val root) {
   if (!pl_store_silo_batch_begin(c->store, &c->batch, c->err, c->err_cap))
     return false;
@@ -710,7 +758,8 @@ static bool save_canonical_root(save_ctx* c, pl_val input, bool* handled) {
 static bool pl_store_save_pin_or_root(pl_store* s, pl_val pin,
                                       uint8_t out_hash[32], char* err,
                                       size_t err_cap, bool no_root) {
-  if (s != NULL && s->format == PL_STORE_FORMAT_BUNDLE_V1) {
+  if (s != NULL && s->format == PL_STORE_FORMAT_BUNDLE_V1 &&
+      s->be.put == NULL) {
     if (err != NULL && err_cap != 0)
       (void)snprintf(err, err_cap, "bundle store is read-only");
     return false;
@@ -736,6 +785,8 @@ static bool pl_store_save_pin_or_root(pl_store* s, pl_val pin,
       ok = save_prepare_native(&c, pin);
     else if (s->format == PL_STORE_FORMAT_SILO_V1)
       ok = save_prepare_silo(&c, pin);
+    else if (s->format == PL_STORE_FORMAT_BUNDLE_V1)
+      ok = save_prepare_bundle(&c, pin);
     else
       ok = save_prepare_legacy(&c, pin);
   }
@@ -991,6 +1042,10 @@ bool pl_store_load_silo_stream(pl_thread* t, pl_store* s, const uint8_t* bytes,
       goto done;
     pl_store_register_canonical(s, *out);
   } else {
+    if (s->format == PL_STORE_FORMAT_BUNDLE_V1 && s->be.put != NULL &&
+        (s->be.has == NULL || !s->be.has(s->be.ctx, actual))) {
+      (void)s->be.put(s->be.ctx, actual, bytes, len);
+    }
     *out = pl_store_try_mk_pin(s, actual, body, (uint32_t)scan.used_count,
                                subpins);
     if (*out == 0) {
