@@ -856,7 +856,7 @@ TEST(actor, recv_blocks_until_injection) {
   test_rt_free(&rt);
 }
 
-TEST(actor, spawn_handle_has_no_normal_form) {
+TEST(actor, spawn_handle_is_normal_value) {
   test_rt rt = test_rt_new();
   er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
   er_actor* parent = er_scheduler_actor(sys);
@@ -869,8 +869,8 @@ TEST(actor, spawn_handle_has_no_normal_form) {
   er_actor_start(parent, actor_fn(t, body));
 
   ASSERT_EQ(er_scheduler_run(sys), ER_RUN_IDLE);
-  ASSERT_EQ(er_actor_state(parent), ER_ACTOR_CRASHED);
-  ASSERT_STR_EQ(t->exn_msg, "<<wormhole>>");
+  ASSERT_EQ(er_actor_state(parent), ER_ACTOR_HALTED);
+  ASSERT(pl_is_handle(er_actor_result(parent)));
   er_actor* child = er_scheduler_actor_by_id(sys, 1);
   ASSERT_NOT_NULL(child);
   ASSERT_EQ(er_actor_state(child), ER_ACTOR_HALTED);
@@ -879,8 +879,7 @@ TEST(actor, spawn_handle_has_no_normal_form) {
   test_rt_free(&rt);
 }
 
-/* Run an expression at a host boundary while retaining the scheduler's
- * effect suspension and the ordinary strictness of nested computations. */
+/* Run an expression under the scheduler with effect suspension. */
 static er_drive_status drive_host_code(er_scheduler* sys, er_actor* a,
                                        pl_val body) {
   pl_thread* t = er_actor_thread(a);
@@ -891,7 +890,7 @@ static er_drive_status drive_host_code(er_scheduler* sys, er_actor* a,
   pl_gc_reserve(t, PL_THKE_CELLS(2));
   pl_val call = pl_mk_thke(t, PL_BAN_FAST, 2, &t->vstack[base]);
   t->vsp = base;
-  pl_thread_start_host(t, call);
+  pl_thread_start(t, call);
   return er_scheduler_drive(sys, a);
 }
 
@@ -917,7 +916,7 @@ TEST(actor, sendcaps_reminted_in_receiver) {
   pl_cell* row = pl_ptr(ct->vstack[0]);
   ASSERT_EQ(pl_app_args(row)[0], 5);
   pl_val cap = pl_app_args(pl_ptr(pl_app_args(row)[1]))[0];
-  ASSERT(pl_is_wormhole(cap));
+  ASSERT(pl_is_handle(cap));
   ASSERT(pl_store_owns(rt.store, cap));
   pl_vpush(ct, cap);
   pl_gc_collect_now(ct);
@@ -1132,7 +1131,7 @@ TEST(actor, gc2_collections_during_message_slices) {
   }
 }
 
-TEST(actor, self_is_a_wormhole_and_cannot_be_sent_as_payload) {
+TEST(actor, self_handle_can_be_sent_as_payload_and_rejected_by_ice) {
   test_rt rt = test_rt_new();
   er_scheduler* sys = er_scheduler_new(rt.store, (er_config){.quantum = 2});
   er_actor* a = er_scheduler_adopt(sys, rt.t);
@@ -1142,14 +1141,24 @@ TEST(actor, self_is_a_wormhole_and_cannot_be_sent_as_payload) {
                             code_effect(t, ax_s4('S', 'e', 'l', 'f'), 1, zero)),
             ER_DRIVE_DONE);
   pl_vpush(t, pl_thread_result(t));
-  ASSERT(pl_is_wormhole(t->vstack[0]));
+  ASSERT(pl_is_handle(t->vstack[0]));
   pl_gc_collect_now(t);
+  /* Handles are normal values: Send can carry them directly in payloads. */
   pl_val args[2] = {t->vstack[0], t->vstack[0]};
   ASSERT_EQ(drive_host_code(sys, a,
                             code_effect(t, ax_s4('S', 'e', 'n', 'd'), 2, args)),
-            ER_DRIVE_EXN);
-  ASSERT_STR_EQ(t->exn_msg, "<<wormhole>>");
-  ASSERT_NULL(a->mbox_head);
+            ER_DRIVE_DONE);
+  ASSERT_EQ(drive_host_code(sys, a, recv_code(t)), ER_DRIVE_DONE);
+  pl_cell* resp = pl_as(PL_TAG_APP, pl_thread_result(t));
+  ASSERT_NOT_NULL(resp);
+  ASSERT_EQ(pl_app_args(resp)[0], t->vstack[0]);
+  ASSERT_EQ(pl_app_args(resp)[1], 0);
+  /* Persisting a PIN containing the handle still fails closed. */
+  pl_val pin = pl_pin(t, t->vstack[0]);
+  char err[192] = {0};
+  uint8_t hash[32];
+  ASSERT_FALSE(pl_store_save_pin(rt.store, pin, hash, err, sizeof(err)));
+  ASSERT_NOT_NULL(strstr(err, "handle"));
   er_scheduler_free(sys);
   test_rt_free(&rt);
 }
@@ -1196,7 +1205,7 @@ TEST(actor, capability_elements_can_suspend_for_self) {
   ASSERT_EQ(pl_app_args(response)[0], 7);
   pl_cell* caps = pl_ptr(pl_app_args(response)[1]);
   ASSERT_EQ(pl_app_n(caps), 1);
-  ASSERT(pl_is_wormhole(pl_app_args(caps)[0]));
+  ASSERT(pl_is_handle(pl_app_args(caps)[0]));
   ASSERT_NEQ(pl_app_args(caps)[0], a->self_handle);
   er_scheduler_free(sys);
   test_rt_free(&rt);

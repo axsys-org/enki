@@ -960,8 +960,11 @@ static void emit_primitive(emitter* e, const pl_op_t* o, jit_prim prim,
                                  : PL_TAG_APP);
     } else {
       mov(e, SLJIT_R2, 0, I, 0);
-      for (unsigned k = 1; k <= 3; k++) {
-        unsigned tag = k == 1 ? PL_TAG_PIN : k == 2 ? PL_TAG_LAW : PL_TAG_APP;
+      for (unsigned k = 1; k <= 4; k++) {
+        unsigned tag = k == 1   ? PL_TAG_PIN
+                       : k == 2 ? PL_TAG_LAW
+                       : k == 3 ? PL_TAG_APP
+                                : PL_TAG_HANDLE;
         struct sljit_jump* other =
             sljit_emit_cmp(e->c, SLJIT_NOT_EQUAL, SLJIT_R5, 0, I, tag);
         mov(e, SLJIT_R2, 0, I, k);

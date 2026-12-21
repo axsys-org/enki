@@ -438,6 +438,8 @@ static cn_doc* cn_extract(cn* c, pl_val v) {
       d->args[i] = cn_extract(c, pl_app_args(p)[i]);
     return d;
   }
+  case PL_TAG_HANDLE:
+    ax_abort("canon: cannot serialize opaque handle");
   default:
     ax_abort("canon: non-normal value (tag 0x%llx)",
              (unsigned long long)pl_tag(v));
