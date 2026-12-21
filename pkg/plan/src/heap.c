@@ -624,13 +624,14 @@ static void pl_gc_scavenge(pl_thread* t, pl_heap* h) {
   pl_space_discard(h->to, h->cells);
 }
 
-/* Keep at least one live-set worth of allocation space after growth/trim.
- * Checked arithmetic also bounds the byte size passed to mmap. */
+/* Keep <= 50% post-grow occupancy (at least live + need of headroom after
+ * growth/trim). Checked arithmetic also bounds the byte size passed to mmap. */
 static size_t pl_gc_target_cells(size_t live, size_t need, size_t minimum) {
   const size_t max_cells = SIZE_MAX / sizeof(pl_cell);
-  ax_assume(need <= max_cells - 4096 && live <= (max_cells - need - 4096) / 2,
+  ax_assume(need <= max_cells - 4096 && live <= (max_cells - 4096) / 2 - need,
             "heap target size overflow");
-  size_t target = 2 * live + need + 4096;
+  size_t min_cells = live + need;
+  size_t target = min_cells + min_cells + 4096;
   size_t want = minimum;
   while (want < target) {
     ax_assume(want <= max_cells / 2, "heap capacity overflow");
@@ -988,7 +989,7 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h, size_t need_cells) {
   /* Copying a large live set for less than one live-set of new allocation
    * causes long, frequent pauses. Grow at ceil(cells/2), with slack so the
    * next collection cannot immediately grow again for the same survivors. */
-  if (h->live_cells >= h->cells - h->cells / 2 ||
+  if (h->live_cells + need_cells > h->cells / 2 ||
       need_cells > (size_t)(h->limit - h->free)) {
     pl_gc_grow(t, h, need_cells);
     resized = 1;

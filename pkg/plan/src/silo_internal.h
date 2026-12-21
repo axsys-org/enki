@@ -61,6 +61,9 @@ bool pl_silo_encode_buffer(pl_val root, const pl_val* subpins, size_t nsub,
 /* SHA-256 of the canonical stream produced by pl_silo_encode. */
 bool pl_silo_hash(pl_val root, const pl_val* subpins, size_t nsub,
                   uint8_t out[32], char* err, size_t err_cap);
+bool pl_silo_hash_resolved(pl_val root, const pl_val* subpins, size_t nsub,
+                           pl_silo_pin_hash_fn pin_hash, void* pin_hash_ctx,
+                           uint8_t out[32], char* err, size_t err_cap);
 
 /* General-v1 validation.  When canonical is true, also enforce the unique
  * canonical profile.  The scan owns malloc'd pins/used arrays until freed. */
