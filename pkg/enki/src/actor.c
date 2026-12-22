@@ -97,8 +97,12 @@ static void er_mu_leave(er_scheduler* sys, bool acquired) {
  *     are an error. Handles can travel as data but cannot be saved.
  */
 
-#define ER_DEFAULT_QUANTUM    4096
-#define ER_DEFAULT_HEAP_CELLS 8192 /* 64 KiB per semispace */
+#define ER_DEFAULT_QUANTUM 65536
+#ifdef ENKI_WASM
+#define ER_DEFAULT_HEAP_CELLS 8192 /* 64 KiB per semispace (32-bit VA) */
+#else
+#define ER_DEFAULT_HEAP_CELLS 65536 /* 512 KiB per semispace (demand-paged) */
+#endif
 
 /* Struct definitions live in actor_internal.h, shared with http.c. */
 

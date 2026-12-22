@@ -575,17 +575,25 @@ static bool silo_hash_write(void* ctx, const uint8_t* bytes, size_t len) {
   return true;
 }
 
-bool pl_silo_hash(pl_val root, const pl_val* subpins, size_t nsub,
-                  uint8_t out[32], char* err, size_t err_cap) {
+bool pl_silo_hash_resolved(pl_val root, const pl_val* subpins, size_t nsub,
+                           pl_silo_pin_hash_fn pin_hash, void* pin_hash_ctx,
+                           uint8_t out[32], char* err, size_t err_cap) {
   if (out == NULL)
     return silo_error(err, err_cap, "invalid Silo hash output");
   silo_hash_sink sink;
   ax_sha256_init(&sink.digest);
   pl_silo_writer writer = {.ctx = &sink, .write = silo_hash_write};
-  bool ok = pl_silo_encode(&writer, root, subpins, nsub, err, err_cap);
+  bool ok = pl_silo_encode_resolved(&writer, root, subpins, nsub, pin_hash,
+                                    pin_hash_ctx, err, err_cap);
   if (ok)
     ax_sha256_final(&sink.digest, out);
   return ok;
+}
+
+bool pl_silo_hash(pl_val root, const pl_val* subpins, size_t nsub,
+                  uint8_t out[32], char* err, size_t err_cap) {
+  return pl_silo_hash_resolved(root, subpins, nsub, NULL, NULL, out, err,
+                               err_cap);
 }
 
 /* ----------------------------------------------------------------------- */
