@@ -825,7 +825,8 @@ void pl_gc_trim(pl_thread* t) {
     want *= 2;
   if (want >= h->cells) {
     if (h->reuse_limit)
-      pl_space_discard(h->to, h->cells < h->reuse_limit ? h->cells : h->reuse_limit);
+      pl_space_discard(h->to,
+                       h->cells < h->reuse_limit ? h->cells : h->reuse_limit);
     return;
   }
   size_t old_cells = h->cells;

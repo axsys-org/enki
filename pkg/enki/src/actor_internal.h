@@ -147,7 +147,7 @@ struct er_actor {
 #endif
   bool observed; /* a raw pointer escaped to the host */
   bool started;
-  bool cancelled; /* retire at a scheduler boundary, never interrupt I/O */
+  bool cancelled;    /* retire at a scheduler boundary, never interrupt I/O */
   bool adopted;      /* embedder-owned thread/heap; never HALTED, never freed */
   er_msg* mbox_head; /* arrival-order FIFO (matches reaver's Chan) */
   er_msg* mbox_tail;
@@ -202,12 +202,12 @@ struct er_scheduler {
 #endif
   er_actor* qhead; /* run queue */
   er_actor* qtail;
-  er_actor** actors; /* dense live and observable records, under pool_mu */
-  er_actor* vacant;  /* reusable private Spawn records, linked by qnext */
-  uint64_t next_id;  /* creation order, independent of record reuse */
-  size_t tracing;    /* ActorTrace loans stable addresses across unlock */
+  er_actor** actors;     /* dense live and observable records, under pool_mu */
+  er_actor* vacant;      /* reusable private Spawn records, linked by qnext */
+  uint64_t next_id;      /* creation order, independent of record reuse */
+  size_t tracing;        /* ActorTrace loans stable addresses across unlock */
   pl_heap** spare_heaps; /* detached, empty, scheduler-sized */
-  size_t spare_slots; /* capacity left, accounting for returns in progress */
+  size_t spare_slots;    /* capacity left, accounting for returns in progress */
 #ifndef ENKI_WASM
   pthread_mutex_t pool_mu; /* spare heaps and outstanding retirements */
   pthread_cond_t pool_cv;
@@ -216,7 +216,7 @@ struct er_scheduler {
   er_scope* retired; /* cooperative fallback */
 #endif
   uint64_t next_ticket; /* zero means no cancellation receipt */
-  uint64_t scope; /* process-unique capability lifetime, not persisted */
+  uint64_t scope;       /* process-unique capability lifetime, not persisted */
   er_mode mode;
   er_log* rec;        /* RECORD sink */
   const er_log* play; /* REPLAY source */

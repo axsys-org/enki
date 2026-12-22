@@ -196,8 +196,8 @@ static pl_silo_reader bundle_reader_new(bundle_reader* r) {
 }
 
 static bool import_bundle(pl_store* s, bundle_store* b, const uint8_t* bytes,
-                          size_t len, const uint8_t entry_hash[32], pl_val* entry,
-                          char* err, size_t err_cap);
+                          size_t len, const uint8_t entry_hash[32],
+                          pl_val* entry, char* err, size_t err_cap);
 
 pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
                               const uint8_t entry_hash[32], pl_val* entry,
@@ -236,8 +236,8 @@ bool pl_store_import_bundle(pl_store* s, const uint8_t* bytes, size_t len,
 }
 
 static bool import_bundle(pl_store* s, bundle_store* b, const uint8_t* bytes,
-                          size_t len, const uint8_t entry_hash[32], pl_val* entry,
-                          char* err, size_t err_cap) {
+                          size_t len, const uint8_t entry_hash[32],
+                          pl_val* entry, char* err, size_t err_cap) {
   pl_store* scratch = pl_store_new_mem();
   pl_heap* heap = pl_heap_new(1U << 16, s);
   pl_thread* t = pl_thread_new(heap);

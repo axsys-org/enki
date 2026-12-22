@@ -230,7 +230,8 @@ static void assert_persistence_rejects_handle(pl_store* store) {
     ASSERT_FALSE(pl_store_is_data(pl_store_snapshot_normal(t, v)));
   }
   ASSERT(pl_store_is_data(0));
-  ASSERT(pl_store_is_data(pl_store_snapshot_normal(t, pl_nf(t, pl_pin(t, 12)))));
+  ASSERT(
+      pl_store_is_data(pl_store_snapshot_normal(t, pl_nf(t, pl_pin(t, 12)))));
 
   char err[256] = {0};
   uint8_t hash[32];

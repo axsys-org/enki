@@ -81,7 +81,7 @@ typedef struct pl_store {
   uint8_t* hi;
   uintptr_t native_lo, native_hi;
   size_t native_code_count; /* highest registered dense PIN id plus one */
-  pl_intern_entry* intern;             /* stb_ds hashmap: hash -> PIN val */
+  pl_intern_entry* intern;  /* stb_ds hashmap: hash -> PIN val */
   pl_code_targets_entry* code_targets; /* law hash -> all runtime PINs */
   pl_code_cache_entry* code_cache;     /* active generation: hash -> code */
   pl_val* pins;                        /* canonical hashed store PINs only */
@@ -152,9 +152,9 @@ bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
                         size_t cap);
 void pl_store_free(pl_store* s);
 
-/* GC2: non-moving, root handshake / concurrent trace and sweep. Heap root sources are
- * included automatically. Register host values that survive a collection;
- * intern/code-target registries are weak, not lifetime handles.
+/* GC2: non-moving, root handshake / concurrent trace and sweep. Heap root
+ * sources are included automatically. Register host values that survive a
+ * collection; intern/code-target registries are weak, not lifetime handles.
  *
  * Any host accessing a store shared with running executors must bracket the
  * WHOLE operation (including construction and publication of its roots) in
@@ -235,8 +235,10 @@ typedef struct pl_gc2_stats {
   size_t capacity_bytes, allocated_bytes, live_bytes, span_bytes;
   size_t external_bytes; /* includes pending native finalizers */
   uint64_t collections, reclaimed_bytes;
-  uint64_t allocated_total, pause_start_ns, pause_ns, max_pause_ns, trace_ns, cycle_ns;
-  uint64_t verified, excess_bytes, remembered_hits, reserve_hits, young_collections;
+  uint64_t allocated_total, pause_start_ns, pause_ns, max_pause_ns, trace_ns,
+      cycle_ns;
+  uint64_t verified, excess_bytes, remembered_hits, reserve_hits,
+      young_collections;
   uint64_t deferred, max_deferred_ns;
   size_t pending_spans;
   bool sweeping;
@@ -275,9 +277,8 @@ pl_val pl_store_snapshot_normal(pl_thread* t, pl_val v);
  * otherwise used by thunks, which cannot occur in a normal snapshot. */
 #define PL_F_SNAPSHOT_OPAQUE 0x2u
 static inline bool pl_store_is_data(pl_val v) {
-  return pl_is_nat63(v) ||
-         (!pl_is_handle(v) &&
-          !(pl_hdr_flags(pl_ptr(v)[0]) & PL_F_SNAPSHOT_OPAQUE));
+  return pl_is_nat63(v) || (!pl_is_handle(v) && !(pl_hdr_flags(pl_ptr(v)[0]) &
+                                                  PL_F_SNAPSHOT_OPAQUE));
 }
 
 /* True when a PIN has a finalized content hash (possibly still staged). */

@@ -806,8 +806,8 @@ static pl_val snapshot_copy(pl_store* s, pl_snapshot_entry** map, pl_val v) {
     pl_ptr(proxy)[0] = pl_hdr_set_flag(pl_ptr(proxy)[0], PL_F_SNAPSHOT_OPAQUE);
     pl_ptr(proxy)[5] = snapshot_copy(s, map, (pl_val)p[5]);
     if (pl_store_is_data(pl_ptr(proxy)[5]))
-      pl_ptr(proxy)[0] = pl_hdr_make(PL_K_PIN, PL_F_NORMAL | PL_F_PIN_PROXY,
-                                    0, PL_PIN_CELLS(0));
+      pl_ptr(proxy)[0] = pl_hdr_make(PL_K_PIN, PL_F_NORMAL | PL_F_PIN_PROXY, 0,
+                                     PL_PIN_CELLS(0));
     return proxy;
   }
 
@@ -827,8 +827,8 @@ static pl_val snapshot_copy(pl_store* s, pl_snapshot_entry** map, pl_val v) {
   }
   case PL_TAG_LAW: {
     pl_cell* np = pl_store_alloc(s, PL_LAW_CELLS);
-    np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL | PL_F_SNAPSHOT_OPAQUE,
-                        0, PL_LAW_CELLS);
+    np[0] = pl_hdr_make(PL_K_LAW, PL_F_NORMAL | PL_F_SNAPSHOT_OPAQUE, 0,
+                        PL_LAW_CELLS);
     np[1] = pl_law_arity(p);
     out = pl_make(PL_TAG_LAW, np);
     ax_hmput(*map, v, out);
@@ -854,7 +854,8 @@ static pl_val snapshot_copy(pl_store* s, pl_snapshot_entry** map, pl_val v) {
       data &= pl_store_is_data(np[2 + i]);
     }
     if (data)
-      np[0] = pl_hdr_make(PL_K_APP, PL_F_NORMAL, pl_app_need(p), PL_APP_CELLS(n));
+      np[0] =
+          pl_hdr_make(PL_K_APP, PL_F_NORMAL, pl_app_need(p), PL_APP_CELLS(n));
     return out;
   }
   case PL_TAG_PIN:
@@ -1689,7 +1690,8 @@ void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
  * A law is published last. Its entry and the containing table stay live
  * across compiler replacement. The original STW traversal is the oracle. */
 void pl_store_trace_programs(pl_store* s, pl_root_visit visit,
-                             void (*visit_code)(const pl_code*, void*), void* ctx) {
+                             void (*visit_code)(const pl_code*, void*),
+                             void* ctx) {
   pl_store_lock(s);
   size_t n = ax_arrlenu(s->codes), m = ax_arrlenu(s->lawblk_retired);
   pl_code** codes = n ? malloc(n * sizeof(*codes)) : NULL;

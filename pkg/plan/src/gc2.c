@@ -464,7 +464,8 @@ static void* sweep_main(void* arg) {
       if (space) {
         g->discarding = space;
         pthread_mutex_unlock(&g->mu);
-        (void)madvise(space, PL_HEAP_MIN_CELLS * sizeof(pl_cell), MADV_DONTNEED);
+        (void)madvise(space, PL_HEAP_MIN_CELLS * sizeof(pl_cell),
+                      MADV_DONTNEED);
         pthread_mutex_lock(&g->mu);
         g->discarding = NULL;
         g->discard[i] = NULL;
@@ -1355,7 +1356,8 @@ void pl_gc_thaw(pl_heap* h) {
   h->gc2_frozen = h->gc2_valid = false;
 }
 
-static void roots(pl_store* s, gc2_trace* result, bool capture, gc2_probe* probe) {
+static void roots(pl_store* s, gc2_trace* result, bool capture,
+                  gc2_probe* probe) {
   struct pl_gc2* g = s->gc2;
   gc2_trace tr = {.store = s, .capture = capture, .probe = probe};
   size_t n = (size_t)ax_arrlen(s->heaps);
@@ -1369,7 +1371,8 @@ static void roots(pl_store* s, gc2_trace* result, bool capture, gc2_probe* probe
   } else {
     for (size_t i = 0; i < n; i++) {
       pl_heap* h = s->heaps[i];
-      ax_arrpush(tr.heaps, ((gc2_range){(uintptr_t)h->from, (uintptr_t)h->free}));
+      ax_arrpush(tr.heaps,
+                 ((gc2_range){(uintptr_t)h->from, (uintptr_t)h->free}));
     }
     tr.nheaps = (size_t)ax_arrlen(tr.heaps);
     if (tr.nheaps)
@@ -1392,7 +1395,8 @@ static void roots(pl_store* s, gc2_trace* result, bool capture, gc2_probe* probe
       if (h->gc2_valid && !h->gc2_roots)
         continue;
       gc2_job* job = &g->jobs[g->njobs++];
-      *job = (gc2_job){.heap = h, .host = !h->gc2_owned_roots, .source = (uint8_t)source};
+      *job = (gc2_job){
+          .heap = h, .host = !h->gc2_owned_roots, .source = (uint8_t)source};
       __atomic_store_n(&h->gc2_job, job, __ATOMIC_RELEASE);
       continue;
     }

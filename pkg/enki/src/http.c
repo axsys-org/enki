@@ -715,7 +715,8 @@ static void er_http_xfer_free(er_scheduler* sys, er_http_xfer* x) {
 static void er_http_unlink_inflight(er_scheduler* sys, er_http_xfer* x) {
   ax_assume(x->link && *x->link == x, "er_http: transfer not in flight");
   *x->link = x->next_inflight;
-  if (x->next_inflight) x->next_inflight->link = x->link;
+  if (x->next_inflight)
+    x->next_inflight->link = x->link;
   x->link = NULL;
   sys->http_inflight_n--;
 }
@@ -726,7 +727,8 @@ static void er_http_park(er_scheduler* sys, er_actor* a, er_http_xfer* x) {
   a->status = ER_ACTOR_BLOCKED;
   x->next_inflight = sys->http_inflight;
   x->link = &sys->http_inflight;
-  if (x->next_inflight) x->next_inflight->link = &x->next_inflight;
+  if (x->next_inflight)
+    x->next_inflight->link = &x->next_inflight;
   sys->http_inflight = x;
   sys->http_inflight_n++;
   sys->http_parked_n++;
@@ -798,12 +800,14 @@ static int er_http_seek(void* ud, curl_off_t offset, int origin) {
 void er_http_revoke(er_actor* a) {
   a->fetch_closed = true;
   er_http_xfer* x = a->http;
-  if (!x || !x->link) return;
+  if (!x || !x->link)
+    return;
   er_scheduler* sys = a->sys;
   er_http_unlink_inflight(sys, x);
   x->next_done = sys->http_done_head;
   sys->http_done_head = x;
-  if (!sys->http_done_tail) sys->http_done_tail = x;
+  if (!sys->http_done_tail)
+    sys->http_done_tail = x;
   curl_multi_wakeup(sys->curlm);
 }
 
@@ -1014,7 +1018,8 @@ static void er_http_harvest(er_scheduler* sys) {
     er_http_xfer* x = NULL;
     curl_easy_getinfo(e, CURLINFO_PRIVATE, &x);
     ax_assume(x != NULL, "er_http: DONE easy handle without a transfer");
-    if (!x->link) continue; /* already queued for cancellation */
+    if (!x->link)
+      continue; /* already queued for cancellation */
     x->result = msg->data.result;
     long status = 0;
     curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status);
