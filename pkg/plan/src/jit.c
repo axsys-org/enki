@@ -1550,7 +1550,7 @@ static bool emit_nat_loop(emitter* e, const pl_code* code,
     return false;
 
   const pl_op_t* body = NULL;
-  unsigned peak, cost, arms = 0;
+  unsigned peak = 0, cost = 0, arms = 0;
   for (unsigned k = 0; k < 3; k++) {
     const pl_op_t* arm = code->ops + head[10 + k];
     if (!body && arm >= head + 13 && arm < tail &&
