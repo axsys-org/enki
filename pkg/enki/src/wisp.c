@@ -600,10 +600,15 @@ pl_val en_wisp_parse(en_wisp* w, char** str_c) {
 
 /* ── Environment ───────────────────────────────────────────────────────── */
 
+static void en_clear_bindings(en_wisp_state* state) {
+  if (state->bindings)
+    ax_dshead(state->bindings)->length = 0;
+}
+
 void en_wisp_set_env(en_wisp* w, en_env_entry* env) {
   en_wisp_state* state = (en_wisp_state*)w;
   w->env = env;
-  ax_arrsetlen(state->bindings, 0);
+  en_clear_bindings(state);
   state->tree = 0;
 }
 
@@ -700,7 +705,7 @@ static pl_val en_env_value(en_wisp* w) {
       return state->tree;
     for (size_t i = 0; i < pending; i++)
       en_env_insert(state, &state->bindings[i], false);
-    ax_arrsetlen(state->bindings, 0);
+    en_clear_bindings(state);
     return state->tree;
   }
 
@@ -727,7 +732,7 @@ static pl_val en_env_value(en_wisp* w) {
   for (i = cached; i < count; i++)
     en_env_insert(state, &state->bindings[i], !cached);
   if (state->managed)
-    ax_arrsetlen(state->bindings, 0);
+    en_clear_bindings(state);
   return state->tree;
 }
 
