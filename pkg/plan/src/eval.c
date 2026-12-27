@@ -682,6 +682,82 @@ static void pl_push_thke_update(pl_thread* t, size_t base, pl_val thke) {
   pl_cache_stat_upd_push(t, 1);
 }
 
+/* The JIT can replace the second push opcode. Use the decoded operand
+ * kind and read the untouched operands at o[0] and o[2]. */
+static inline bool slot_args(const pl_thread* t, const pl_frame* fr,
+                             const pl_op_t* o, bool literal, pl_val* x,
+                             pl_val* y) {
+  size_t depth = t->vsp - fr->argbase;
+  if (o[0] >= depth || t->vcap - t->vsp < 2 || t->fuel <= 3)
+    return false;
+  const pl_val* slots = t->vstack + fr->argbase;
+  *x = slots[o[0]];
+  if (literal) {
+    *y = o[2];
+    return pl_is_nat63(*x);
+  }
+  /* A second slot that names the first push needs ordinary dispatch. */
+  if (o[2] >= depth)
+    return false;
+  *y = slots[o[2]];
+  return pl_is_nat63(*x | *y);
+}
+
+/* slot_args checked room for both pushes. */
+static inline void slot_push_result(pl_thread* t, pl_val value) {
+  assert(t->vsp < t->vcap);
+  t->vstack[t->vsp++] = value;
+  pl_cache_stat_vpush(t);
+}
+
+/* Match (0 (0 <66>) (... (0 (0 name) 1) ... n)) by body alone.
+ * Every argument must forward its corresponding slot unchanged. */
+static pl_val forwarded_primitive(pl_val body, uint32_t n) {
+  pl_cell* app = pl_as(PL_TAG_APP, body);
+  if (!app || pl_app_head(app) != 0 || pl_app_n(app) != 2)
+    return 0;
+  pl_cell* lit = pl_as(PL_TAG_APP, pl_app_args(app)[0]);
+  if (!lit || pl_app_head(lit) != 0 || pl_app_n(lit) != 1)
+    return 0;
+  pl_cell* pin = pl_as(PL_TAG_PIN, pl_app_args(lit)[0]);
+  if (!pin || pl_pin_body(pin) != 66)
+    return 0;
+  pl_val row = pl_app_args(app)[1];
+  for (; n; n--) {
+    app = pl_as(PL_TAG_APP, row);
+    if (!app || pl_app_head(app) != 0 || pl_app_n(app) != 2 ||
+        pl_app_args(app)[1] != n)
+      return 0;
+    row = pl_app_args(app)[0];
+  }
+  lit = pl_as(PL_TAG_APP, row);
+  if (!lit || pl_app_head(lit) != 0 || pl_app_n(lit) != 1)
+    return 0;
+  pl_val name = pl_app_args(lit)[0];
+  return pl_is_nat63(name) ? name : 0;
+}
+
+static inline uint32_t pl_lookup_primitive(pl_thread* t, uint64_t opset,
+                                           pl_val name, uint32_t argc) {
+  if (opset >= 82 && !t->rplan_f)
+    pl_raise_msg(t, "Not in RPLAN Mode");
+  struct pl_op_memo* memo =
+      &t->op_memo[(name ^ (opset * 31) ^ argc) & (PL_OP_MEMO_SLOTS - 1)];
+  int idx;
+  if (memo->name == name && memo->opset == opset && memo->argc == argc &&
+      memo->idx >= 0) {
+    idx = memo->idx;
+  } else {
+    idx = pl_op_lookup(opset, name, argc);
+    if (idx < 0)
+      pl_raise_msgf(t, "no primop %llu (argc %u)", (unsigned long long)opset,
+                    argc);
+    *memo = (struct pl_op_memo){
+        .name = name, .opset = opset, .argc = argc, .idx = idx};
+  }
+  return (uint32_t)idx;
+}
+
 /* ── The machine ───────────────────────────────────────────────────────── */
 
 static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
@@ -689,7 +765,13 @@ static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
 
 /* entry is a pl_resume_kind: EVAL evaluates v, RETURN delivers v to the
  * top frame, RUN re-enters compiled code at the top F_EXEC frame's
- * saved offset (v is unused). */
+ * saved offset (v is unused).
+ *
+ * Keep the threaded dispatch handlers at stable offsets within x86-64
+ * instruction cache lines when other parts of the binary change. */
+#if defined(__x86_64__)
+__attribute__((aligned(64)))
+#endif
 static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
                             uint8_t entry) {
   pl_val env, expr;
@@ -708,7 +790,6 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
    * so the frame stays a complete continuation for yields and returns. */
   const pl_op_t* xops = NULL;
   uint32_t xpc = 0;
-  uint32_t batch_cells = 0;
   /* The head's code when the path into judge already looked it up (NULL:
    * judge looks it up itself). */
   pl_code* jcode = NULL;
@@ -728,7 +809,7 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
   };
   /* OP_TAILCALL is never emitted by the compiler — the ingest walker
    * fuses MK_THK+RET into it. */
-  static void* const op_tbl[PL_OP_COUNT] = {
+  static void* const op_tbl[PL_DISPATCH_COUNT] = {
       [OP_PUSH_VAR] = &&x_push_var,
       [OP_PUSH_LIT] = &&x_push_lit,
       [OP_MK_THK] = &&x_mk_thk,
@@ -743,6 +824,16 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
       [OP_CALL] = &&x_call,
       [OP_TAILCALL] = &&x_tail,
       [OP_PUSH_SLOT] = &&x_push_slot,
+      [OP_SLOT_ADD_LIT] = &&x_slot_add_lit,
+      [OP_SLOT_SUB_LIT] = &&x_slot_sub_lit,
+      [OP_SLOT_ADD_LIT_TAIL] = &&x_slot_add_lit_tail,
+      [OP_SLOT_SUB_LIT_TAIL] = &&x_slot_sub_lit_tail,
+      [OP_SLOT_ADD_TAIL] = &&x_slot_add_tail,
+      [OP_SLOT_SUB_TAIL] = &&x_slot_sub_tail,
+      [OP_SLOT_ADD] = &&x_slot_add,
+      [OP_SLOT_SUB] = &&x_slot_sub,
+      [OP_SLOT_CMP_BR] = &&x_slot_cmp_br,
+      [OP_SLOT_CMP_LIT_BR] = &&x_slot_cmp_lit_br,
       [OP_BR] = &&x_br,
       [OP_JMP] = &&x_jmp,
       [OP_ENTRY] = &&x_entry,
@@ -926,27 +1017,26 @@ exec: {
    * branch through op_tbl.  The installed compiler is trusted, so the
    * fetch and opcode bounds checks are debug-only. The decoder rejects
    * non-executable opcodes and strips the law directory; the optional
-   * private dispatch overlays add OP_BUILD and OP_JIT.
+   * private dispatch overlays add slot arithmetic, OP_BUILD and OP_JIT.
    */
 #define NEXT()  (assert(xpc < fr->code->nops), xops[xpc++])
 #define XSYNC() (fr->k = xpc)
 #define DISPATCH()                                                             \
   do {                                                                         \
     pl_op_t op_ = NEXT();                                                      \
-    assert(op_ < PL_OP_COUNT);                                                 \
+    assert(op_ < PL_DISPATCH_COUNT);                                           \
     goto* op_tbl[op_];                                                         \
   } while (0)
   fr = &t->fstack[t->fsp - 1];
   xops = pl_jit_ops(fr->code);
   xpc = fr->k;
-  batch_cells = 0;
   DISPATCH();
 
 #ifdef PL_SLJIT
 x_jit: {
   /* Native exits materialize the exact pre-instruction state. Execute that
    * instruction once in the interpreter, even when its overlay says JIT. */
-  xpc = pl_jit_run(t, fr, xpc - 1);
+  xpc = pl_jit_dispatch(t, fr, xpc - 1);
   /* Native law transfers may replace this frame or push a callee. The exit
    * PC and return sentinel belong to that current frame, not the entry law. */
   fr = &t->fstack[t->fsp - 1];
@@ -960,19 +1050,20 @@ x_jit: {
   }
   fr->k = xpc;
   pl_op_t op = pl_batch_ops(fr->code)[xpc++];
+  if (op == OP_FORCE)
+    goto x_force;
   goto* op_tbl[op];
 }
 #endif
 
 x_build: {
   uint32_t start = xpc - 1;
-  const pl_batch* b = pl_batch_at(fr->code, start);
-  assert(b != NULL && batch_cells == 0);
-  if (pl_batch_reserve(t, fr, b))
-    batch_cells = b->cells;
-  /* Operands and all interior instructions remain unchanged. The existing
-   * handlers consume this credit exactly; nothing in the region can call,
-   * collect or yield. A rejected guard keeps the ordinary checks/reserves. */
+  uint32_t end = pl_batch_run(t, fr, start);
+  if (end != start) {
+    xpc = end;
+    DISPATCH();
+  }
+  /* Guard failure leaves the original instruction and operands intact. */
   goto* op_tbl[fr->code->ops[start]];
 }
 
@@ -1107,12 +1198,7 @@ x_mk_thk: {
         }
       }
     }
-    if (batch_cells) {
-      assert(batch_cells >= PL_THKE_CELLS(argc + 1));
-      batch_cells -= PL_THKE_CELLS(argc + 1);
-    } else {
-      pl_gc_reserve(t, PL_THKE_CELLS(argc + 1));
-    }
+    pl_gc_reserve(t, PL_THKE_CELLS(argc + 1));
     PL_GC_FORBID(t);
     pl_val thke = pl_mk_thke_known(t, idx, argc, pl_vpeek(t, argc));
     if (rawbane & PL_BAN_NOUPD)
@@ -1123,12 +1209,7 @@ x_mk_thk: {
   }
   if (bane != PL_BAN_FAST && bane != PL_BAN_SLOW && bane != PL_BAN_PRIM)
     pl_raise_msg(t, "exec: bad bane");
-  if (batch_cells) {
-    assert(batch_cells >= PL_THKE_CELLS(argc));
-    batch_cells -= PL_THKE_CELLS(argc);
-  } else {
-    pl_gc_reserve(t, PL_THKE_CELLS(argc));
-  }
+  pl_gc_reserve(t, PL_THKE_CELLS(argc));
   PL_GC_FORBID(t);
   pl_val thke = pl_mk_thke(t, (pl_bane)rawbane, argc, pl_vpeek(t, argc));
   pl_vreplace(t, argc, thke);
@@ -1138,20 +1219,27 @@ x_mk_thk: {
 
 x_mk_app: {
   argc = (uint32_t)NEXT();
-  if (argc == 0 || argc + 1 > t->vsp - fr->argbase)
-    pl_raise_msg(t, "bytecode stack underflow");
-  if (batch_cells) {
-    assert(batch_cells >= PL_APP_CELLS(argc));
-    batch_cells -= PL_APP_CELLS(argc);
+  /* Choose the fixed size before reserving so the unary allocation and
+   * its headroom check agree. Reload operands after any moving GC. */
+  if (argc == 1) {
+    if (t->vsp - fr->argbase < 2)
+      pl_raise_msg(t, "bytecode stack underflow");
+    pl_gc_reserve(t, PL_APP_CELLS(1));
+    PL_GC_FORBID(t);
+    pl_val* dst = &t->vstack[t->vsp - 2];
+    *dst = pl_mk_app_from(t, *dst, 1, dst + 1);
+    t->vsp--;
   } else {
+    if (argc == 0 || argc + 1 > t->vsp - fr->argbase)
+      pl_raise_msg(t, "bytecode stack underflow");
     pl_gc_reserve(t, PL_APP_CELLS(argc));
+    PL_GC_FORBID(t);
+    size_t appbase = t->vsp - argc - 1;
+    t->vstack[appbase] =
+        pl_mk_app_from(t, t->vstack[appbase], argc, &t->vstack[appbase + 1]);
+    t->vsp = appbase + 1;
   }
-  PL_GC_FORBID(t);
-  size_t appbase = t->vsp - argc - 1;
-  pl_val app =
-      pl_mk_app_from(t, t->vstack[appbase], argc, &t->vstack[appbase + 1]);
-  t->vsp = appbase;
-  pl_vpush(t, app);
+  pl_cache_stat_vpush(t);
   PL_GC_ALLOW(t);
   DISPATCH();
 }
@@ -1355,7 +1443,123 @@ x_force:
   XSYNC();
   fr = pl_fpush(t);
   fr->kind = PL_F_STRICT;
+  if (t->fuel > 1 && pl_tag(v) == PL_TAG_DEFER &&
+      pl_hdr_kind(*pl_ptr(v)) == PL_K_THKE) {
+    t->fuel--;
+    goto defer_thke;
+  }
   goto eval;
+
+/* Each fused call consumes two two-word pushes and a four-word call.
+ * Charge the same three fuel steps as the numeric handlers below. */
+x_slot_add_lit: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
+    goto x_push_slot;
+  pl_val sum = x + y;
+  if (!pl_is_nat63(sum))
+    goto x_push_slot;
+  t->fuel -= 3;
+  slot_push_result(t, sum);
+  xpc += 7;
+  DISPATCH();
+}
+x_slot_sub_lit: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
+    goto x_push_slot;
+  t->fuel -= 3;
+  slot_push_result(t, x > y ? x - y : 0);
+  xpc += 7;
+  DISPATCH();
+}
+x_slot_add: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, false, &x, &y))
+    goto x_push_slot;
+  pl_val sum = x + y;
+  if (!pl_is_nat63(sum))
+    goto x_push_slot;
+  t->fuel -= 3;
+  slot_push_result(t, sum);
+  xpc += 7;
+  DISPATCH();
+}
+x_slot_sub: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, false, &x, &y))
+    goto x_push_slot;
+  t->fuel -= 3;
+  slot_push_result(t, x > y ? x - y : 0);
+  xpc += 7;
+  DISPATCH();
+}
+x_slot_add_tail: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, false, &x, &y))
+    goto x_push_slot;
+  v = x + y;
+  if (!pl_is_nat63(v))
+    goto x_push_slot;
+  goto slot_tail;
+}
+x_slot_sub_tail: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, false, &x, &y))
+    goto x_push_slot;
+  v = x > y ? x - y : 0;
+  goto slot_tail;
+}
+x_slot_add_lit_tail: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
+    goto x_push_slot;
+  v = x + y;
+  if (!pl_is_nat63(v))
+    goto x_push_slot;
+  goto slot_tail;
+}
+x_slot_sub_lit_tail: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
+    goto x_push_slot;
+  v = x > y ? x - y : 0;
+  goto slot_tail;
+}
+slot_tail: {
+  /* slot_args checked at least one live operand. Read it before writing
+   * either destination when the local block takes two arguments. */
+  t->fuel -= 3;
+  xpc += 7;
+  size_t dst = fr->argbase;
+  if (xops[xpc + 2] == 2)
+    t->vstack[dst++] = t->vstack[t->vsp - 1];
+  t->vstack[dst] = v;
+  t->vsp = dst + 1;
+  goto tailblk_jump;
+}
+x_slot_cmp_lit_br: {
+  pl_val x, y;
+  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
+    goto x_push_slot;
+  t->fuel -= 3;
+  /* Exactly three forward arms. No range check or backedge fuel step. */
+  const pl_op_t* arms = xops + xpc + 9;
+  xpc = (uint32_t)(x < y ? arms[0] : x == y ? arms[1] : arms[2]);
+  DISPATCH();
+}
+x_slot_cmp_br: {
+  /* The general comparison accepts either operand shape. Read its
+   * second opcode from canonical code, even on a native exit. */
+  const pl_op_t* o = fr->code->ops + xpc;
+  pl_val x, y;
+  if (!slot_args(t, fr, o, o[1] == OP_PUSH_LIT, &x, &y))
+    goto x_push_slot;
+  t->fuel -= 3;
+  v = x < y ? 0 : (x == y ? 1 : 2);
+  xpc += 8; /* past OP_BR, retaining its range and backedge checks */
+  goto x_br_nat;
+}
 
 x_push_slot: {
   pl_op_t slot = NEXT();
@@ -1370,16 +1574,17 @@ x_br: {
    * stack; arm targets were boundary-checked at ingest.  A backward
    * arm is a loop edge: take a fuel step there, and on exhaustion
    * yield with the jump already taken (PL_RES_RUN resumes exec). */
-  size_t br_pc = xpc - 1;
-  pl_op_t m = NEXT();
   if (t->vsp == fr->argbase)
     pl_raise_msg(t, "bytecode stack underflow");
-  pl_val scrut = pl_vpop(t);
-  if (!pl_is_nat63(scrut))
+  v = pl_vpop(t);
+  if (!pl_is_nat63(v))
     pl_raise_msg(t, "exec: branch on non-nat");
-  if (scrut >= m)
+x_br_nat:
+  size_t br_pc = xpc - 1;
+  pl_op_t m = NEXT();
+  if (v >= m)
     pl_raise_msg(t, "exec: branch out of range");
-  pl_op_t target = xops[xpc + scrut];
+  pl_op_t target = xops[xpc + v];
   xpc = (uint32_t)target;
   if (target <= br_pc && ax_unlikely(--t->fuel == 0) && pl_yield_now(t)) {
     XSYNC();
@@ -1410,14 +1615,26 @@ x_tailblk: {
    * control jumps to the block, so tail recursion runs in constant
    * space.  Every cycle of blocks has a backward jump: take the fuel
    * step there, and on exhaustion yield with the jump already taken. */
-  size_t tb_pc = xpc - 1;
-  pl_op_t target = NEXT();
-  pl_op_t nargs = NEXT();
+  xpc--; /* point to OP_TAILBLK, as in slot_tail */
+  pl_op_t nargs = xops[xpc + 2];
   if (nargs > t->vsp - fr->argbase)
     pl_raise_msg(t, "bytecode stack underflow");
-  memmove(&t->vstack[fr->argbase], &t->vstack[t->vsp - nargs],
-          (size_t)nargs * sizeof(pl_val));
-  t->vsp = fr->argbase + (size_t)nargs;
+  /* Forward copies are safe for overlap because destination <= source. */
+  size_t dst = fr->argbase;
+  if (nargs == 1) {
+    t->vstack[dst] = t->vstack[t->vsp - 1];
+  } else if (nargs == 2) {
+    t->vstack[dst] = t->vstack[t->vsp - 2];
+    t->vstack[dst + 1] = t->vstack[t->vsp - 1];
+  } else {
+    memmove(&t->vstack[dst], &t->vstack[t->vsp - nargs],
+            (size_t)nargs * sizeof(pl_val));
+  }
+  t->vsp = dst + (size_t)nargs;
+}
+tailblk_jump: {
+  uint32_t tb_pc = xpc;
+  pl_op_t target = xops[tb_pc + 1];
   xpc = (uint32_t)target;
   if (target <= tb_pc && ax_unlikely(--t->fuel == 0) && pl_yield_now(t)) {
     XSYNC();
@@ -1496,7 +1713,15 @@ x_sub: {
 }
 x_cmp: {
   NUMERIC_ARGS(x_call_known, 3);
-  NUMERIC_RETURN(x < y ? 0 : (x == y ? 1 : 2));
+  v = x < y ? 0 : (x == y ? 1 : 2);
+  /* Use the ordinary branch checks, including fuel on backward edges. */
+  if (xpc + 3 < fr->code->nops && xops[xpc + 3] == OP_BR) {
+    t->fuel -= 3;
+    t->vsp -= 2;
+    xpc += 4;
+    goto x_br_nat;
+  }
+  NUMERIC_RETURN(v);
 }
 /* Tail entries also replace the current execution frame and consume the
  * thunk-entry fuel step. Keep the original tail path for every fallback. */
@@ -1676,13 +1901,23 @@ eval_expr:
           PL_GC_FORBID(t);
           pl_cell* ep = pl_ptr(expr);
           pl_val xv = pl_kal1(t, env, pl_app_args(ep)[1]);
-          pl_val fv = pl_kal1(t, env, pl_app_args(ep)[0]);
+          /* In ((f y) x), (f y) is forced immediately. Charge its EVAL step
+           * and keep the thunk if a yield needs the full continuation. */
+          pl_val fun = pl_app_args(ep)[0];
+          pl_cell* inner = pl_as(PL_TAG_APP, fun);
+          bool enter = inner != NULL && pl_app_head(inner) == 0 &&
+                       pl_app_n(inner) == 2 && t->fuel > 1;
+          v = enter ? fun : pl_kal1(t, env, fun);
           PL_GC_ALLOW(t);
           t->vsp -= 2;
           fr = pl_fpush(t);
           fr->kind = PL_F_APPLY;
           fr->b = xv;
-          v = fv;
+          if (enter) {
+            t->fuel--;
+            expr = fun;
+            goto eval_expr;
+          }
           goto eval;
         }
         fr = pl_fpush(t);
@@ -1738,6 +1973,11 @@ ret_host:
 
 ret_strict:
   t->fsp--;
+  if (t->fsp > base) {
+    fr = &t->fstack[t->fsp - 1];
+    if (fr->kind == PL_F_EXEC || fr->kind == PL_F_EXECV)
+      goto ret_exec;
+  }
   goto ret;
 
 ret_update:
@@ -1757,6 +1997,10 @@ ret_upd:
     t->usp = fr->argbase;
   }
   t->fsp--;
+  /* A strict force still rejects wormholes after the thunk is updated. */
+  if (t->fsp > base && t->fstack[t->fsp - 1].kind == PL_F_STRICT &&
+      !pl_is_wormhole(v))
+    goto ret_strict;
   goto ret;
 
 ret_kal:
@@ -1803,6 +2047,23 @@ ret_seq:
 ret_apply: {
   /* APPLY-STEP: v is the WHNF head, fr->b the pending argument */
   uint64_t need = pl_arity(v);
+  /* Consecutive APPLY frames can saturate a law without building partial
+   * applications. Stay within this run and leave excess args for the result.
+   * Preserve the ordinary partial application's arity overflow check. */
+  if (need > 1 && need <= PL_HDR_META_MAX + 1u && need <= t->fsp - base &&
+      (pl_tag(v) == PL_TAG_LAW || pl_tag(v) == PL_TAG_PIN)) {
+    size_t first = t->fsp - (size_t)need;
+    size_t i = t->fsp - 1;
+    while (i > first && t->fstack[i - 1].kind == PL_F_APPLY)
+      i--;
+    if (i == first) {
+      hbase = t->vsp;
+      pl_vpush(t, v);
+      while (t->fsp > first)
+        pl_vpush(t, t->fstack[--t->fsp].b);
+      goto fast_apply;
+    }
+  }
   if (need != 1) {
     uint32_t n = 0;
     {
@@ -1962,23 +2223,7 @@ ret_opent: {
   }
   argc = (uint32_t)(t->vsp - listbase - 1);
   pl_val name = t->vstack[listbase];
-  if (opset >= 82 && !t->rplan_f)
-    pl_raise_msg(t, "Not in RPLAN Mode");
-  struct pl_op_memo* memo =
-      &t->op_memo[(name ^ (opset * 31) ^ argc) & (PL_OP_MEMO_SLOTS - 1)];
-  int idx;
-  if (memo->name == name && memo->opset == opset && memo->argc == argc &&
-      memo->idx >= 0) {
-    idx = memo->idx;
-  } else {
-    idx = pl_op_lookup(opset, name, argc);
-    if (idx < 0)
-      pl_raise_msgf(t, "no primop %llu (argc %u)", (unsigned long long)opset,
-                    argc);
-    *memo = (struct pl_op_memo){
-        .name = name, .opset = opset, .argc = argc, .idx = idx};
-  }
-  op_idx = (uint32_t)idx;
+  op_idx = pl_lookup_primitive(t, opset, name, argc);
   op_base = listbase + 1;
   op_argc = argc;
   goto op_args;
@@ -2306,6 +2551,19 @@ judge_scan:
     pl_code* code = pl_law_code(t, t->vstack[jbase]);
     uint32_t fast_k =
         code != NULL ? pl_strict_entry(t, code, jbase + 1, jargc) : 0;
+    /* Reuse the arguments only if no yield can interrupt the wrapper. */
+    if (!code && !m && jargc && jargc <= 32 && t->fuel > jargc + 2) {
+      pl_val name = forwarded_primitive(t->vstack[cursor], jargc);
+      if (name) {
+        t->fuel -= jargc + 2; /* pin, row thunk, then n function entries */
+        t->vsp = cursor;
+        t->vstack[jbase] = name;
+        op_idx = pl_lookup_primitive(t, 66, name, jargc);
+        op_base = jbase + 1;
+        op_argc = jargc;
+        goto op_args;
+      }
+    }
     uint32_t nslots = 1 + jargc + m;
     pl_gc_reserve(t, PL_ENV_CELLS(nslots) + (size_t)m * PL_THUNK_CELLS);
     PL_GC_FORBID(t);
@@ -2615,6 +2873,7 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
   uint64_t previous_profile_lane = pl_profile_active_lane;
   pl_profile_active_lane = t->profile_lane;
 
+  pl_run_status s;
   pl_catch c;
   pl_catch_init(t, &c);
   if (pl_setjmp(c.jb) != 0) {
@@ -2623,15 +2882,11 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
     t->handler = c.prev;
     pl_thread_unwind_run(t);
     t->centry_depth = 0;
-    t->suspendable = false;
-    t->fuel = UINT64_MAX;
-    t->status = PL_RUN_EXN;
-    pl_profile_active_lane = previous_profile_lane;
-    return PL_RUN_EXN;
+    s = PL_RUN_EXN;
+    goto finish;
   }
 
   pl_profile_resume_all(t);
-  pl_run_status s;
   switch (t->resume_kind) {
   case PL_RES_EVAL:
   case PL_RES_RETURN:
@@ -2646,6 +2901,9 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
   }
   pl_catch_pop(t, &c);
   pl_profile_pause_all(t);
+finish:
+  if (s != PL_RUN_YIELDED && pl_heap_private(t->heap)->release_pending)
+    pl_gc_release_unused(t->heap);
   t->suspendable = false;
   t->fuel = UINT64_MAX;
   t->status = (uint8_t)s;

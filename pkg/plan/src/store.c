@@ -638,10 +638,7 @@ void pl_store_save_unlock(pl_store* s) {
 /* ── Region allocation ─────────────────────────────────────────────────── */
 
 pl_cell* pl_store_try_alloc(pl_store* s, size_t cells) {
-  pl_store_lock(s);
-  pl_cell* p = pl_gc2_alloc(s, cells);
-  pl_store_unlock(s);
-  return p;
+  return pl_gc2_alloc(s, cells);
 }
 
 pl_cell* pl_store_alloc(pl_store* s, size_t cells) {
@@ -653,16 +650,11 @@ pl_cell* pl_store_alloc(pl_store* s, size_t cells) {
 /* Opaque rollback tokens, not byte offsets. Callers retain mu across the
  * transaction, so rollback cannot invalidate another builder's allocations. */
 size_t pl_store_mark(pl_store* s) {
-  pl_store_lock(s);
-  size_t mark = pl_gc2_checkpoint(s);
-  pl_store_unlock(s);
-  return mark;
+  return pl_gc2_checkpoint(s);
 }
 
 void pl_store_release(pl_store* s, size_t mark) {
-  pl_store_lock(s);
   pl_gc2_rollback(s, mark);
-  pl_store_unlock(s);
 }
 
 /* ── Intern table ──────────────────────────────────────────────────────── */

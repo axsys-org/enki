@@ -1,6 +1,10 @@
 #include "test.h"
 
 #include "test_plan.h"
+#include "../../pkg/plan/src/internal.h"
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 /*
  * Suspension core: pl_thread_start / pl_thread_run /
@@ -49,6 +53,35 @@ static pl_val test_throwing(pl_thread* t, uint64_t code) {
   t->vsp = base;
   return test_thunk(t, expr);
 }
+
+#if defined(__linux__) && defined(MADV_FREE) && !defined(PL_GC_STRESS)
+TEST(thread, allocation_defers_page_release_across_fuel_yields) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  for (unsigned mode = 0; mode < 3; mode++) {
+    pl_thread_start(t, mode == 1 ? test_throwing(t, 7) : test_k_thunk(t));
+    /* Force the first allocation during evaluation to flip the heap. */
+    (void)pl_bump(t, pl_gc_headroom(t));
+    bool deferred = false;
+    pl_run_status status;
+    while ((status = pl_thread_run(t, 2)) == PL_RUN_YIELDED) {
+      if (pl_heap_private(t->heap)->release_pending && !deferred) {
+        deferred = true;
+        if (mode == 2) {
+          /* A host collection swaps spaces before the thread resumes. */
+          pl_gc_collect_now(t);
+          ASSERT_FALSE(pl_heap_private(t->heap)->release_pending);
+        }
+      }
+    }
+    ASSERT(deferred, "mode %u never deferred a release", mode);
+    ASSERT_FALSE(pl_heap_private(t->heap)->release_pending);
+    ASSERT_EQ(status, mode == 1 ? PL_RUN_EXN : PL_RUN_DONE);
+    ASSERT_EQ(mode == 1 ? t->exn : pl_thread_result(t), 7);
+  }
+  test_rt_free(&rt);
+}
+#endif
 
 TEST(thread, run_to_done_with_ample_fuel) {
   test_rt rt = test_rt_new();

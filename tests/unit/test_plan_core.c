@@ -446,6 +446,27 @@ TEST(gc, pressure_collection_is_amortized) {
   test_rt_free(&rt);
 }
 
+TEST(gc, repeated_allocation_reuses_semispaces_safely) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  pl_vpush(t, test_app1(t, 17, 23));
+  size_t capacity = rt.heap->cells;
+  for (unsigned pass = 0; pass < 6; pass++) {
+    pl_val arg = pass + 100;
+    while (pl_gc_headroom(t) >= PL_APP_CELLS(1))
+      (void)pl_mk_app_from(t, 0, 1, &arg);
+    pl_gc_reserve(t, PL_APP_CELLS(1));
+    ASSERT_EQ(rt.heap->cells, capacity);
+    ASSERT_EQ(pl_gc_live_cells(rt.heap), PL_APP_CELLS(1));
+    ASSERT_EQ(pl_app_head(pl_ptr(t->vstack[0])), 17);
+    ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], 23);
+  }
+  pl_gc_trim(t);
+  ASSERT_LT(rt.heap->cells, capacity);
+  ASSERT_EQ(pl_app_args(pl_ptr(t->vstack[0]))[0], 23);
+  test_rt_free(&rt);
+}
+
 TEST(gc, reserve_grows_when_live_set_exceeds_half_heap) {
   pl_store* store = pl_store_new_mem();
   pl_heap* heap = pl_heap_new(4096, store);

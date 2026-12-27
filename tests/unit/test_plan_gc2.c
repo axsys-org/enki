@@ -192,6 +192,55 @@ TEST(gc2, host_roots_and_mailboxes) {
   test_rt_free(&rt);
 }
 
+TEST(gc2, bitmap_boundaries_and_rollback_after_sweep) {
+  /* 4096 slots exercise all 64 groups, 1365 end in a partial group,
+   * and 16 fit entirely in a partial group. */
+  const uint32_t widths[] = {2, 6, 512};
+  for (size_t k = 0; k < sizeof widths / sizeof widths[0]; k++) {
+    test_rt rt = test_rt_new();
+    uint32_t cells = widths[k];
+    size_t stride = cells * sizeof(pl_cell);
+    size_t slots = 65536 / stride;
+    for (size_t i = 0; i < slots; i++) {
+      pl_cell* p = pl_store_alloc(rt.store, cells);
+      p[0] = pl_hdr_make(PL_K_NAT, PL_F_NORMAL, 0, cells);
+      for (uint32_t j = 1; j < cells; j++)
+        p[j] = UINT64_MAX - i;
+      if (i == 0 || i == 63 || i == 64 || i + 1 == slots)
+        pl_vpush(rt.t, pl_make(PL_TAG_NAT, p));
+    }
+    ASSERT_EQ(pl_store_gc_stats(rt.store).span_bytes, 65536);
+    collect_wait(rt.store);
+    size_t kept = rt.t->vsp;
+    ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, kept * stride);
+
+    pl_store_lock(rt.store);
+    size_t mark = pl_store_mark(rt.store);
+    for (size_t i = kept; i < slots; i++)
+      pl_store_alloc(rt.store, cells)[1] = 0;
+    ASSERT_EQ(pl_store_gc_stats(rt.store).span_bytes, 65536);
+    /* No padding bit in the last group may be handed out as a slot. */
+    (void)pl_store_alloc(rt.store, cells);
+    ASSERT_EQ(pl_store_gc_stats(rt.store).span_bytes, 2 * 65536);
+    pl_store_release(rt.store, mark);
+    pl_store_unlock(rt.store);
+
+    ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, kept * stride);
+    ASSERT_EQ(pl_store_gc_stats(rt.store).span_bytes, 65536);
+    collect_wait(rt.store);
+    ASSERT_EQ(pl_ptr(rt.t->vstack[0])[1], UINT64_MAX);
+    ASSERT_EQ(pl_ptr(rt.t->vstack[kept - 1])[1], UINT64_MAX - (slots - 1));
+    if (kept == 4) {
+      ASSERT_EQ(pl_ptr(rt.t->vstack[1])[1], UINT64_MAX - 63);
+      ASSERT_EQ(pl_ptr(rt.t->vstack[2])[1], UINT64_MAX - 64);
+    }
+    rt.t->vsp = 0;
+    collect_wait(rt.store);
+    ASSERT_EQ(pl_store_gc_stats(rt.store).span_bytes, 0);
+    test_rt_free(&rt);
+  }
+}
+
 TEST(gc2, rollback_and_large_extent_reuse) {
   test_rt rt = test_rt_new();
   pl_store_lock(rt.store);
@@ -208,6 +257,38 @@ TEST(gc2, rollback_and_large_extent_reuse) {
   ASSERT_EQ(pl_store_gc_stats(rt.store).span_bytes, 0);
   test_rt_free(&rt);
 }
+
+#ifndef ENKI_WASM
+TEST(gc2, allocation_and_wait_can_finish_sweep_under_store_lock) {
+  test_rt rt = test_rt_new();
+  pl_vpush(rt.t, app(rt.store, 42));
+  for (unsigned i = 0; i < 10000; i++)
+    (void)app(rt.store, i);
+
+  /* Keep the worker out until the allocator and waiter have both helped. */
+  pl_store_save_lock(rt.store);
+  pl_store_lock(rt.store);
+  pl_store_gc_collect(rt.store);
+  ASSERT(pl_store_gc_stats(rt.store).sweeping);
+  pl_vpush(rt.t, app(rt.store, rt.t->vstack[0]));
+  pl_store_gc_wait(rt.store);
+  pl_store_unlock(rt.store);
+  pl_store_save_unlock(rt.store);
+
+  pl_gc2_stats stats = pl_store_gc_stats(rt.store);
+  ASSERT_FALSE(stats.sweeping);
+  ASSERT_EQ(stats.allocated_bytes, 2 * 32);
+  ASSERT_EQ(stats.reclaimed_bytes, 10000 * 32);
+  rt.t->vstack[0] = rt.t->vstack[1];
+  rt.t->vsp = 1;
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).live_bytes, 2 * 32);
+  rt.t->vsp = 0;
+  collect_wait(rt.store);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).allocated_bytes, 0);
+  test_rt_free(&rt);
+}
+#endif
 
 TEST(gc2, allocations_after_mark_survive_concurrent_sweep) {
   test_rt rt = test_rt_new();

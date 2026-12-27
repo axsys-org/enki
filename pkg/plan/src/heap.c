@@ -216,8 +216,8 @@ static pl_cell* pl_space_alloc(size_t cells) {
   ax_assume(((uintptr_t)(p + cells) & ~PL_ADDR_MASK) == 0,
             "heap address exceeds 56 bits");
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-  /* A semispace is discarded after every collection (pl_space_discard), so
-   * each cycle touches the whole of it again.  With 4 KiB pages that is one
+  /* Large semispaces are discarded after each collection, so
+   * each cycle touches the same pages again.  With 4 KiB pages that is one
    * fault for every 4 KiB allocated: a third of a build's time was spent in
    * the kernel's fault path.  Ask for huge pages where the space is large
    * enough to hold them; the kernel honours it where transparent huge pages
@@ -267,8 +267,9 @@ static void pl_space_reuse(pl_cell* space, size_t cells) {
 pl_heap* pl_heap_new(size_t cells, pl_store* store) {
   if (cells < 4096)
     cells = 4096;
-  pl_heap* h = calloc(1, sizeof(*h));
-  ax_assume(h != NULL, "oom");
+  pl_heap_state* state = calloc(1, sizeof(*state));
+  ax_assume(state != NULL, "oom");
+  pl_heap* h = &state->heap;
   h->cells = cells;
   h->from = pl_space_alloc(cells);
   h->to = pl_space_alloc(cells);
@@ -301,7 +302,7 @@ void pl_heap_free(pl_heap* h) {
   pl_space_free(h->from, h->cells);
   pl_space_free(h->to, h->cells);
   free(h->roots);
-  free(h);
+  free(pl_heap_private(h));
 }
 
 pl_store* pl_heap_store(pl_heap* h) {
@@ -592,14 +593,43 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
   h->free = gc.target_free;
 }
 
-static void pl_gc_collect(pl_thread* t, pl_heap* h) {
+static void pl_gc_flip(pl_thread* t, pl_heap* h) {
+  pl_heap_private(h)->release_pending = false;
   pl_space_reuse(h->to, h->cells);
   pl_collect_into(t, h, h->to);
   pl_cell* old_from = h->from;
   h->from = h->to;
   h->to = old_from;
   h->limit = h->from + h->cells;
+}
 
+static void pl_gc_collect(pl_thread* t, pl_heap* h) {
+  pl_gc_flip(t, h);
+  pl_space_discard(h->to, h->cells);
+}
+
+void pl_gc_release_unused(pl_heap* h) {
+  pl_heap_private(h)->release_pending = false;
+#if defined(__linux__) && defined(MADV_FREE) && !defined(ENKI_WASM)
+  if (madvise(h->to, h->cells * sizeof(pl_cell), MADV_FREE) == 0)
+    return;
+#endif
+  pl_space_discard(h->to, h->cells);
+}
+
+static void pl_gc_collect_for_allocation(pl_thread* t, pl_heap* h) {
+  pl_gc_flip(t, h);
+#if defined(__linux__) && defined(MADV_FREE) && !defined(ENKI_WASM)
+  /* Defer MADV_FREE across fuel yields to avoid costly first writes
+   * when a runnable thread reuses the inactive space. */
+  if (h->cells * sizeof(pl_cell) <= 512 * 1024) {
+    if (t->suspendable)
+      pl_heap_private(h)->release_pending = true;
+    else
+      pl_gc_release_unused(h);
+    return;
+  }
+#endif
   pl_space_discard(h->to, h->cells);
 }
 
@@ -620,6 +650,7 @@ static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
   pl_collect_into(t, h, nfrom);
   h->from = nfrom;
   h->to = nto;
+  pl_heap_private(h)->release_pending = false;
   h->cells = want;
   h->limit = h->from + want;
   pl_space_free(old_from, old_cells);
@@ -640,7 +671,7 @@ void pl_gc_reserve_slow(pl_thread* t, size_t cells) {
 #endif
   if (ax_likely(h->free + cells <= h->limit))
     return;
-  pl_gc_collect(t, h);
+  pl_gc_collect_for_allocation(t, h);
   /* Grow not only on outright overflow, but whenever surviving live data
    * leaves less than 50% headroom; otherwise a live set sitting near a
    * power-of-2 semispace boundary thrashes copying GC instead of amortizing
@@ -755,6 +786,8 @@ pl_thread* pl_thread_new(pl_heap* h) {
 void pl_thread_free(pl_thread* t) {
   if (t == NULL)
     return;
+  if (pl_heap_private(t->heap)->release_pending)
+    pl_gc_release_unused(t->heap);
   pl_profile_thread_free(t);
 #ifdef PL_CACHE_STATS
   pl_cache_stats_merge(&t->cache_stats);

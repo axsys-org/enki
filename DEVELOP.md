@@ -23,6 +23,21 @@ rooting violation into a deterministic failure:
 GC_STRESS=1 make BUILD_TYPE=debug BUILD_DIR=build/stress test
 ```
 
+## Actor heap page reuse
+
+On Linux, allocation collections on semispaces up to 512 KiB use
+`MADV_FREE` to let the kernel reclaim inactive pages. Writing to those pages
+again immediately can be expensive. During `pl_thread_run`, the collector
+therefore reuses them across flips and fuel yields. When the thread finishes,
+blocks, raises an uncaught exception or is freed, it marks only the current
+inactive space reclaimable. A runnable thread can keep up to 512 KiB of
+inactive pages resident. Even after advice, pages can count toward RSS until
+reclaimed. Unused cells may contain old data.
+
+Host allocations outside a run still advise the inactive space immediately.
+Larger semispaces, explicit collections, trims and failed advice calls retain
+the immediate discard policy.
+
 ## Shared heap (gc2)
 
 The non-moving store region is collected independently of actor-local Cheney
@@ -32,12 +47,24 @@ backed by 64 KiB buddy blocks; objects larger than 4096 bytes receive their
 own buddy extent. Empty spans are discarded and coalesced. Live objects never
 move. Actor semispaces continue to use their existing mappings.
 
+A slab tracks free and marked slots in groups of 64. A summary bitmap
+identifies groups with free slots. Sweep rebuilds free bits from survivor
+marks, masks off padding in the last group and accounts for reclaimed
+bytes once per slab. Allocation serials remain separate for rollback and
+are valid only in occupied slots. The marker follows the last child of an
+object directly, keeping linear chains off the worklist.
+
 GC2 marks while store mutators are stopped, removes dead weak index entries,
 then resumes execution and sweeps in a background thread. Allocators can help
 sweep when they need a span. Unswept spans are excluded from allocation lists;
 new allocations use fresh or already-swept spans and cannot be reclaimed by
-that cycle. The next mark waits for the previous sweep to complete. Slab
-metadata and buddy splitting/coalescing are serialized by the GC2 mutex.
+that cycle. Sweeping clears survivor marks after weak indexes have been
+pruned. The next mark waits for the previous sweep to complete, so it can
+start tracing immediately. The recursive store mutex protects allocation,
+rollback, slab metadata, and buddy splitting/coalescing. The background
+sweeper and callers of `pl_store_gc_wait` share the queue and release the
+mutex between spans. Only spans containing host resources need a separate
+table of finalizer pointers.
 
 Roots include every registered gc1 heap's root sources, actor mailboxes,
 registered host root sources, runtime singletons, and code dependencies. The
@@ -123,6 +150,40 @@ Reproduce using `make BUILD_TYPE=release perf-binaries`, then
 baseline checkout and compile with `CFLAGS=-DBENCH_GC2_BASELINE` for the arena
 comparison. Startup, teardown, and checksum traversal are outside timings.
 Raw samples and methodology are in `tests/perf/gc2-results.json`.
+
+### Comparing Reaver boot and GC2
+
+On Linux, keep the two builds in separate directories. Build both Wisp and
+`perf-binaries` with the same flags. From the Enki root, run e.g.
+
+```sh
+python3 tools/bench-runtime.py --cpu 6 --cpu 15 --output timings.jsonl \
+  --before "$OLD/bin/wisp" "$OLD/tests/perf/bench_gc2" \
+  --after "$NEW/bin/wisp" "$NEW/tests/perf/bench_gc2"
+```
+
+Choose CPUs from your allowed mask. Each runs separately. For a noise check,
+pass the same binaries twice. The output file must be new. Use a local tmpfs
+for TMPDIR when comparing warm boots. Each launch gets an empty snapshot
+directory and uses a private compiler cache warmed per build. Boot includes
+process startup and snapshot creation. The runner checks both output streams
+and requires a nonempty snapshot. GC2 allocates 500,000 objects per round
+with 10% live. Two rounds establish the live set and backing spans. Each
+process contributes the median of the next 15 allocation plus full collection
+times. Separate phase medians need not sum to the combined median. The
+driver checks the live chain after every collection.
+
+Block zero warms both builds. Subsequent blocks alternate ABBA and BAAB.
+Each block compares the geometric means of the two builds' times. The
+reported change is the median block ratio minus one, so negative is faster.
+It can differ from the ratio of the two displayed process medians. MAD reports
+the median absolute deviation of block ratios divided by their median. The
+order-statistic interval targets at least 95% coverage for independent
+blocks. Sustained system load can correlate blocks. Treat intervals spanning
+zero as inconclusive and repeat on a quiet host if precision matters.
+The runner waits briefly for each core to be idle before a block and flags
+timeouts. All samples, including warmups and busy blocks, are logged with
+process CPU times, faults, context switches and individual GC phases.
 
 ## Quickstart
 
@@ -674,6 +735,21 @@ Linux x86-64. Linux also passed the native suite with GCC UBSan. The optional
 Haskell-oracle CLI comparison was skipped on Linux. Native x86-64 TSan still
 requires the non-emulated runner noted above.
 
+## Interpreted law calls during boot
+
+Before Reaver installs its compiler, macro expansion calls small interpreted
+laws for B primitives. When consecutive APPLY frames supply all the arguments
+to a law, the evaluator can put them directly on the value stack. Extra
+arguments remain pending for the result.
+
+For a bind-free law of the form `(<B> (name x1 ... xn))`, the evaluator checks
+the quoted pin, quoted primitive name and exact argument slots in the body.
+It can then reuse the arguments as the primitive row. Compiled code and hooks
+still take precedence. The shortcut charges the same fuel as evaluating the
+pin, row thunk and function spine. If a yield could intervene, the ordinary
+interpreter builds the resumable state. Both paths share primitive lookup,
+strictness and effect handling.
+
 ## SLJIT backend
 
 The experimental SLJIT backend is included and enabled by default in PGO
@@ -732,6 +808,41 @@ deferred strict operands, and deferred selected results resume the original
 instruction. Lazy branches check only the selected result. Unpin proxies use
 the runtime's acquire-load resolution. Force/DeepSeq/Equal retain runtime
 normalization and structural comparison for nonterminal values.
+
+The interpreter can read two operands directly for Add, Sub and Cmp followed
+by a branch. The first operand is a stack slot and the second is a slot or
+an immediate small natural. A private overlay changes only the first dispatch.
+The decoder distinguishes literal operands from stack slots for Add and Sub.
+A comparison with a small literal can jump directly to one of three arms
+when all targets are forward.
+
+If an Add or Sub supplies the last argument to a one- or two-argument
+local tail call, the interpreter writes the result directly into the reused
+frame. For two arguments it moves the first argument before storing the
+result. Both paths use the same tail jump and backedge fuel check. The
+overlay preserves interior branch targets and the original code for JIT exits.
+When fuel or stack room is low, a slot depends on the first push, an operand
+needs evaluation or the sum overflows, execution resumes at the original
+push. Backward branches still charge their own fuel step. This optimization
+also runs with construction batching disabled (`PL_BATCH=0`).
+
+SLJIT fuses two pushes (slot then slot or literal) with direct-nat Add or Sub,
+or with Cmp followed by a forward three-way branch. It checks both pushes
+before committing the operation. A failed guard resumes at the first push.
+The interpreter handles resumes inside the sequence, and an incoming branch
+to an interior instruction prevents fusion. A tail block can copy the last
+argument straight from the cached top.
+
+A backward local tail transfer establishes the exact number of arguments.
+For one to three arguments, SLJIT can keep them in registers across a loop
+whose header compares two slots or immediate naturals and branches three
+ways. The repeating arm can push arguments and immediate naturals and apply
+Add or Sub while the temporary operands fit in the remaining registers.
+The first transfer checks argument tags and stack capacity. Each iteration
+must have enough fuel for the entire path before it can commit its new
+arguments. On overflow, low fuel or a different branch, the last committed
+arguments return to the stack and the ordinary header runs with the
+unspent fuel. Other entries and resumes use the original instruction paths.
 
 The top operand stays in a register across straight-line sequences. Branch
 joins materialize it; resumes inside a sequence reload it through an entry
@@ -838,12 +949,19 @@ the interpreter/native differential tests rather than replacing them.
 ## Fixed-shape construction batches
 
 The decoder groups straight-line pushes and at least two fixed-size APP or
-THKE constructions into bounded plans (64 instructions, 4096 cells). Entry
-reserves stack and heap space once; the ordinary constructor handlers consume
-the reserved cells. Calls, forces, branches, entry targets, and eager primitive
-shortcuts terminate a plan. Canonical bytecode and literal ownership are
-unchanged. Collection happens before construction with inputs still rooted;
-there are no new fuel or suspension points inside a batch.
+THKE constructions into bounded plans (64 instructions, 4096 cells).
+The interpreter checks the input depth and variables before reserving stack
+and heap space once. On success it executes the prepared steps and resumes
+at the first instruction after the plan. A literal head, one pushed argument
+and a unary APP can execute in one step with a precomputed object header.
+A failed guard leaves the machine untouched and dispatches the original
+instruction.
+
+Calls, forces, branches, entry targets, empty thunks and eager primitive
+shortcuts terminate a plan. Reservation can move the stack and collect,
+so the interpreter takes pointers afterwards and reads literals from
+canonical bytecode. It commits the stack depth once, with no new fuel or
+suspension points inside a batch.
 
 Set `PL_BATCH=0` to disable planning. `tests/perf/bench_build.c` isolates two
 linked row allocations per loop iteration. On Apple Silicon, reservation-only
@@ -854,8 +972,14 @@ The plans also provide bounded construction metadata for native lowering.
 `--toggle PL_BATCH` for same-binary comparisons with `PL_JIT=0`.
 
 SLJIT lowers each plan to native header/payload stores and a single heap-cursor
-publication. Stack room, variable bounds, and heap headroom are checked before
-construction; a failed guard returns to the batch's original interpreter entry.
+publication. It computes stack offsets at compile time, advances the stack
+cursor once and writes unary application fields directly. A slot can still
+read the head pushed immediately before it. SLJIT checks stack room, variable
+bounds and heap headroom before construction. A failed guard returns to the
+batch's original interpreter entry.
+When a batch ends in two pushes followed by Add, Sub or Cmp, native execution
+passes the operands directly in registers. Resuming at the arithmetic opcode
+still loads both operands from the VM stack.
 There are no native entry points in the middle of construction. Literal loads
 still go through canonical decoded bytecode, and newly constructed objects can
 be shared by later steps. Known primitive thunks retain their resolved index
