@@ -175,7 +175,7 @@ TEST(exec, slot_arithmetic_matches_canonical) {
   test_rt_free(&rt);
 }
 
-TEST(exec, slot_sub_forwards_a_unary_tail_argument) {
+TEST(exec, slot_sub_handles_lazy_arguments_and_stack_growth) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
   pl_vpush(t, test_p66(t));
@@ -195,7 +195,7 @@ TEST(exec, slot_sub_forwards_a_unary_tail_argument) {
   pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_NOT_NULL(c->batch_ops);
-  ASSERT_EQ(c->batch_ops[4], OP_SLOT_SUB_TAIL);
+  ASSERT_EQ(c->batch_ops[4], OP_SLOT_SUB);
   pl_jit_free(c);
   test_code_pin(&rt, 1, c);
   ASSERT_EQ(test_run_call1(t, t->vstack[1], 4), 5);
@@ -235,8 +235,7 @@ TEST(exec, slot_tail_with_literal_handles_overflow_and_underflow) {
     pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
     ASSERT_NOT_NULL(c);
     ASSERT_NOT_NULL(c->batch_ops);
-    ASSERT_EQ(c->batch_ops[2],
-              add ? OP_SLOT_ADD_LIT_TAIL : OP_SLOT_SUB_LIT_TAIL);
+    ASSERT_EQ(c->batch_ops[2], add ? OP_SLOT_ADD_LIT : OP_SLOT_SUB_LIT);
     pl_jit_free(c);
     test_code_pin(&rt, 1, c);
     ASSERT_EQ(test_run_call1(t, t->vstack[1], 4), add ? 5 : 3);
@@ -275,7 +274,7 @@ TEST(exec, slot_tail_preserves_both_arguments) {
     ASSERT_NOT_NULL(c);
     ASSERT_NOT_NULL(c->batch_ops);
     ASSERT_EQ(c->batch_ops[4], OP_SLOT_ADD_LIT);
-    ASSERT_EQ(c->batch_ops[12], OP_SLOT_SUB_TAIL);
+    ASSERT_EQ(c->batch_ops[12], OP_SLOT_SUB);
     pl_jit_free(c);
     test_code_pin(&rt, 1, c);
     for (unsigned k = 0; k < 3; k++) {
@@ -294,14 +293,14 @@ TEST(exec, slot_tail_preserves_both_arguments) {
   test_rt_free(&rt);
 }
 
-static pl_code* literal_compare(pl_thread* t, uint32_t less) {
+static pl_code* literal_compare(pl_thread* t) {
   // clang-format off
   pl_val ops[] = {
     OP_PUSH_VAR, 1,
     OP_PUSH_SLOT, 0,
     OP_PUSH_LIT, 4,
     OP_CALL_KNOWN, 2, t->vstack[0], ax_s3('C', 'm', 'p'),
-    OP_BR, 3, less, 18, 21,
+    OP_BR, 3, 15, 18, 21,
     OP_PUSH_LIT, 7,
     OP_RET,
     OP_PUSH_LIT, 8,
@@ -313,14 +312,12 @@ static pl_code* literal_compare(pl_thread* t, uint32_t less) {
   return test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
 }
 
-TEST(exec, literal_compare_requires_three_forward_arms) {
+TEST(exec, literal_compare_forces_lazy_operands) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
   pl_vpush(t, test_p66(t));
-  pl_code* c = literal_compare(t, 15);
+  pl_code* c = literal_compare(t);
   ASSERT_NOT_NULL(c);
-  ASSERT_NOT_NULL(c->batch_ops);
-  ASSERT_EQ(c->batch_ops[2], OP_SLOT_CMP_LIT_BR);
   pl_jit_free(c);
   test_code_pin(&rt, 1, c);
   for (unsigned k = 0; k < 3; k++) {
@@ -329,13 +326,6 @@ TEST(exec, literal_compare_requires_three_forward_arms) {
     ASSERT_EQ(test_run_call1(t, t->vstack[1], lazy), 7 + k);
   }
   pl_pin_set_code(pl_ptr(t->vstack[1]), NULL);
-  pl_bytecode_free(c);
-
-  /* Even one backward edge requires the normal branch fuel check. */
-  c = literal_compare(t, 2);
-  ASSERT_NOT_NULL(c);
-  ASSERT_NOT_NULL(c->batch_ops);
-  ASSERT_EQ(c->batch_ops[2], OP_SLOT_CMP_BR);
   pl_bytecode_free(c);
   test_rt_free(&rt);
 }
@@ -412,7 +402,7 @@ TEST(sljit, slot_compare_takes_all_three_forward_arms) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
   pl_vpush(t, test_p66(t));
-  pl_code* c = literal_compare(t, 15);
+  pl_code* c = literal_compare(t);
   ASSERT_NOT_NULL(c);
   ASSERT_NOT_NULL(c->jit_ops);
   ASSERT_EQ(c->ops[6], OP_CMP);
@@ -469,9 +459,8 @@ TEST(sljit, loop_matches_interpreter_checkpoints) {
   pl_op_t* overlay = c->jit_ops;
   pl_op_t* slots = c->batch_ops;
   ASSERT_NOT_NULL(slots);
-  ASSERT_EQ(slots[8], OP_SLOT_CMP_LIT_BR);
   ASSERT_EQ(slots[24], OP_SLOT_SUB_LIT);
-  ASSERT_EQ(slots[32], OP_SLOT_ADD_TAIL);
+  ASSERT_EQ(slots[32], OP_SLOT_ADD);
   for (unsigned env_backed = 0; env_backed < 2; env_backed++) {
     c->max_var = env_backed ? UINT32_MAX : 1;
     for (unsigned fuel = 2; fuel <= 33; fuel++) {
@@ -515,131 +504,6 @@ TEST(sljit, loop_matches_interpreter_checkpoints) {
   c->jit_ops = overlay;
   pl_pin_set_code(pl_as(PL_TAG_PIN, t->vstack[1]), NULL);
   pl_bytecode_free(c);
-  test_rt_free(&rt);
-}
-
-TEST(sljit, numeric_loop_commits_whole_iterations) {
-  test_rt rt = test_rt_new();
-  pl_thread* t = rt.t;
-  pl_vpush(t, test_p66(t));
-  /* Rotate two slots while incrementing a third. Enter at the backward
-   * transfer so the first iteration already uses the register loop. */
-  enum { HEAD = 9, DONE = 22, BODY = 25, ADD = 29, TAIL = 37 };
-  for (unsigned mask = 1; mask < 7; mask++) {
-    // clang-format off
-    pl_val ops[] = {
-      OP_PUSH_LIT, 0, OP_PUSH_LIT, 0, OP_PUSH_LIT, 0,
-      OP_TAILBLK, HEAD, 3,
-      OP_PUSH_SLOT, 2, OP_PUSH_LIT, 5,
-      OP_CALL_KNOWN, 2, t->vstack[0], ax_s3('C', 'm', 'p'),
-      OP_BR, 3, mask & 1 ? BODY : DONE, mask & 2 ? BODY : DONE,
-      mask & 4 ? BODY : DONE,
-      OP_PUSH_SLOT, 2, OP_RET,
-      OP_PUSH_SLOT, 1, OP_PUSH_SLOT, 0, OP_PUSH_SLOT, 2, OP_PUSH_LIT, 1,
-      OP_CALL_KNOWN, 2, t->vstack[0], ax_s3('A', 'd', 'd'),
-      OP_TAILBLK, HEAD, 3, OP_RET
-    };
-    // clang-format on
-    pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
-    ASSERT_NOT_NULL(c);
-    ASSERT_NOT_NULL(c->jit_ops);
-    ASSERT_EQ(c->ops[TAIL], OP_TAILBLK);
-    pl_frame fr = {.code = c, .argbase = 1};
-    t->fuel = 100;
-    warm_at_guard(t, &fr, TAIL);
-    pl_vpush(t, 11);
-    pl_vpush(t, 22);
-    pl_vpush(t, 0);
-    for (unsigned arm = 0; arm < 3; arm++) {
-      t->vsp = 4;
-      t->vstack[1] = 11;
-      t->vstack[2] = 22;
-      t->vstack[3] = 4 + arm;
-      t->fuel = 9; /* one transfer, one full iteration, one step left */
-      bool taken = (mask & (1u << arm)) != 0;
-      ASSERT_EQ(pl_jit_run(t, &fr, TAIL), taken ? HEAD : PL_JIT_RETURN);
-      ASSERT_EQ(t->fuel, taken ? 1 : 4);
-      ASSERT_EQ(t->vsp, taken ? 4 : 5);
-      ASSERT_EQ(t->vstack[1], taken ? 22 : 11);
-      ASSERT_EQ(t->vstack[2], taken ? 11 : 22);
-      ASSERT_EQ(t->vstack[3], 4 + arm + taken);
-    }
-    if (mask == 4) {
-      t->vsp = 4;
-      t->fuel = 100;
-      size_t cap = t->vcap;
-      t->vcap = 7; /* four scratch slots needed, only three available */
-      ASSERT_EQ(pl_jit_run(t, &fr, TAIL), HEAD);
-      t->vcap = cap;
-      ASSERT_EQ(t->fuel, 99);
-      ASSERT_EQ(t->vsp, 4);
-      t->vstack[1] = t->vstack[0]; /* non-nat in a pass-through slot */
-      ASSERT_EQ(pl_jit_run(t, &fr, TAIL), HEAD);
-      ASSERT_EQ(t->fuel, 98);
-      ASSERT_EQ(t->vstack[1], t->vstack[0]);
-
-      /* Two successful swaps, then overflow. The ordinary path must see
-       * both original arguments and the two pending pushes of the third. */
-      t->vstack[1] = 11;
-      t->vstack[2] = 22;
-      t->vstack[3] = PL_NAT63_MAX - 2;
-      t->fuel = 100;
-      ASSERT_EQ(pl_jit_run(t, &fr, TAIL), ADD);
-      ASSERT_EQ(t->fuel, 82);
-      ASSERT_EQ(t->vsp, 6);
-      ASSERT_EQ(t->vstack[1], 11);
-      ASSERT_EQ(t->vstack[2], 22);
-      ASSERT_EQ(t->vstack[3], PL_NAT63_MAX);
-      ASSERT_EQ(t->vstack[4], 22);
-      ASSERT_EQ(t->vstack[5], 11);
-    }
-    t->vsp = 1;
-    pl_bytecode_free(c);
-  }
-  test_rt_free(&rt);
-}
-
-TEST(sljit, loop_subtraction_uses_only_the_proven_positive_slot) {
-  test_rt rt = test_rt_new();
-  pl_thread* t = rt.t;
-  pl_vpush(t, test_p66(t));
-  enum { HEAD = 7, DONE = 20, BODY = 23, TAIL = 33 };
-  /* Enter the same body on each possible comparison outcome. One
-   * iteration must commit before the next header runs out of fuel. */
-  for (unsigned arm = 0; arm < 3; arm++) {
-    for (unsigned step = 1; step <= 2; step++) {
-      // clang-format off
-      pl_val ops[] = {
-        OP_PUSH_LIT, 0, OP_PUSH_LIT, 0, OP_TAILBLK, HEAD, 2,
-        OP_PUSH_SLOT, 0, OP_PUSH_SLOT, 1,
-        OP_CALL_KNOWN, 2, t->vstack[0], ax_s3('C', 'm', 'p'),
-        OP_BR, 3, arm == 0 ? BODY : DONE, arm == 1 ? BODY : DONE,
-        arm == 2 ? BODY : DONE,
-        OP_PUSH_SLOT, 0, OP_RET,
-        OP_PUSH_SLOT, 0, OP_PUSH_LIT, step,
-        OP_CALL_KNOWN, 2, t->vstack[0], ax_s3('S', 'u', 'b'),
-        OP_PUSH_SLOT, 1, OP_TAILBLK, HEAD, 2, OP_RET
-      };
-      // clang-format on
-      pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
-      ASSERT_NOT_NULL(c);
-      ASSERT_NOT_NULL(c->jit_ops);
-      ASSERT_EQ(c->ops[TAIL], OP_TAILBLK);
-      pl_frame fr = {.code = c, .argbase = 1};
-      t->fuel = 100;
-      warm_at_guard(t, &fr, TAIL);
-      pl_vpush(t, arm == 2 ? 1 : 0);
-      pl_vpush(t, arm == 0 ? 1 : 0);
-      t->fuel = 9;
-      ASSERT_EQ(pl_jit_run(t, &fr, TAIL), HEAD);
-      ASSERT_EQ(t->fuel, 1);
-      ASSERT_EQ(t->vsp, 3);
-      ASSERT_EQ(t->vstack[1], 0);
-      ASSERT_EQ(t->vstack[2], arm == 0 ? 1 : 0);
-      t->vsp = 1;
-      pl_bytecode_free(c);
-    }
-  }
   test_rt_free(&rt);
 }
 

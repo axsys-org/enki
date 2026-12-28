@@ -778,25 +778,13 @@ instruction. Lazy branches check only the selected result. Unpin proxies use
 the runtime's acquire-load resolution. Force/DeepSeq/Equal retain runtime
 normalization and structural comparison for nonterminal values.
 
-The interpreter can fuse unary application construction and arithmetic
-on stack slots even with `PL_BATCH=0`. The dispatch overlay preserves the
-original bytecode for branches and resumes. Fused instructions check fuel,
-stack space, operand readiness and overflow before committing. Backward
-branches still charge fuel. SLJIT skips fusion when a branch enters the
-middle of the sequence.
-
-A backward local tail transfer establishes the exact number of arguments.
-For one to three arguments, SLJIT can keep them in registers across a loop
-whose header compares two slots or immediate naturals and branches three
-ways. The repeating arm can push arguments and immediate naturals and apply
-Add or Sub while the temporary operands fit in the remaining registers.
-If a strict comparison proves a slot positive, subtracting one from that
-original slot needs no clamp. Computed values still use saturating subtraction.
-The first transfer checks argument tags and stack capacity. Each iteration
-must have enough fuel for the entire path before it can commit its new
-arguments. On overflow, low fuel or a different branch, the last committed
-arguments return to the stack and the ordinary header runs with the
-unspent fuel. Other entries and resumes use the original instruction paths.
+The interpreter can fuse two pushes followed by Add or Sub even with
+`PL_BATCH=0`. The first push reads a stack slot and the second reads
+another slot or an immediate natural. The dispatch overlay preserves
+the original bytecode for branches and resumes. Fused instructions check
+fuel, stack space, operand readiness and overflow before committing.
+SLJIT also handles comparisons and skips fusion when a branch enters
+the middle of the sequence.
 
 The top operand stays in a register across straight-line sequences. Branch
 joins materialize it; resumes inside a sequence reload it through an entry
@@ -909,8 +897,6 @@ The interpreter checks the input depth and variables before reserving stack
 and heap space once. On success it executes the prepared steps and resumes
 after the plan, except when the final two pushes begin a fused slot operation.
 In that case the interpreter leaves both pushes to that operation.
-A literal head, one pushed argument
-and a unary APP can execute in one step with a precomputed object header.
 A failed guard leaves the machine untouched and dispatches the original
 instruction.
 
@@ -934,9 +920,7 @@ cursor once and writes unary application fields directly. A slot can still
 read the head pushed immediately before it. SLJIT checks stack room, variable
 bounds and heap headroom before construction. A failed guard returns to the
 batch's original interpreter entry.
-When a batch ends in two pushes followed by Add, Sub or Cmp, native execution
-passes the operands directly in registers. Resuming at the arithmetic opcode
-still loads both operands from the VM stack.
+
 There are no native entry points in the middle of construction. SLJIT embeds
 direct naturals as immediates and loads moving literals from canonical decoded
 bytecode. Later steps can share newly constructed objects. Known primitive
