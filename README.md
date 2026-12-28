@@ -62,8 +62,24 @@ address and executes directly from mapped objects. `Ice` stages objects;
 `Save` durably publishes the root and its dependencies. Closing without Save
 loses staged writes. History is append-only, including after `x/boot --reset`.
 
-Existing Silo snapshots are rejected. Keep the old directory as a backup and
-start with a fresh `snap` directory; there is no automatic migration or deletion.
+Use a separate directory for a private Silo. With the writer stopped, back up
+the original snapshot, create an empty directory, and use
+`wisp --init-silo DIR snap root _` once to seed it from the current native root.
+Use `wisp --silo DIR snap root _` on subsequent launches. Only one writer may
+own the pair. Every successful Save commits the reachable pins and root to
+Silo before returning. Keep normal pack synchronization enabled.
+
+The Silo journal is authoritative in this mode. On restart an empty native
+store is rebuilt from its current root. If an interrupted Save advanced the
+arena alone, Wisp selects the committed Silo root before execution. If an
+incompatible or damaged arena cannot open, move the stopped cache aside and
+retry with the same Silo. Back up private files and keys separately.
+
+`pl_store_import_bundle` imports a verified closure into a fresh native store.
+`pl_store_copy_root` copies a selected root to Silo, skipping existing subgraphs,
+or restores a fresh native store from Silo. Both use the existing canonical
+pin streams. Only use trusted database directories.
+
 `--text-hash` and the library's memory/Silo constructors remain available.
 
 Inspect a snapshot while its writer is running:

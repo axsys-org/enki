@@ -72,6 +72,34 @@ static pl_val save_nat(uint64_t value, uint8_t hash[32], bool root) {
   rt.t->vsp = slot;
   return pin;
 }
+TEST(native, bundle_import_validates_before_committing) {
+  char err[256];
+  uint8_t hash[32], actual[32], *bytes;
+  size_t len;
+  pl_val leaf = save_nat(42, hash, false);
+  pl_val args[] = {leaf, leaf};
+  pl_val root = pl_pin(rt.t, test_app(rt.t, 0, 2, args));
+  ASSERT(pl_store_save_pin(rt.store, root, hash, err, sizeof(err)));
+  ASSERT(pl_store_bundle_encode(root, &bytes, &len, err, sizeof(err)));
+  close_rt();
+  reopen_rt();
+  hash[0] ^= 1;
+  ASSERT(!pl_store_import_bundle(rt.store, bytes, len, hash, err, sizeof(err)));
+  ASSERT(!pl_store_get_root(rt.store, actual));
+  close_rt();
+  reopen_rt();
+  hash[0] ^= 1;
+  ASSERT(pl_store_import_bundle(rt.store, bytes, len, hash, err, sizeof(err)),
+         "%s", err);
+  ASSERT(!pl_store_import_bundle(rt.store, bytes, len, hash, err, sizeof(err)));
+  free(bytes);
+  close_rt();
+  reopen_rt();
+  ASSERT(pl_store_get_root(rt.store, actual));
+  ASSERT_EQ(memcmp(hash, actual, 32), 0);
+  ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+}
+
 static int child(const char* mode, const char* a, const char* b) {
   char* args[] = {native_binary, "--native-child",    (char*)mode,
                   native_dir,    (char*)(a ? a : ""), (char*)(b ? b : ""),
@@ -86,6 +114,87 @@ static int child(const char* mode, const char* a, const char* b) {
 static bool fault_return(void* ctx, const char* point) {
   return strcmp(ctx, point) != 0;
 }
+static void remove_silo(const char* dir) {
+  const char* files[] = {"data.mdb", "lock.mdb", "pins.pack"};
+  for (size_t i = 0; i < sizeof(files) / sizeof(*files); ++i) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+    (void)unlink(path);
+  }
+  (void)rmdir(dir);
+}
+
+TEST(native, durable_root_survives_failed_save_and_cache_loss) {
+  char dir[] = "/tmp/enki-silo-XXXXXX", err[256], path[256];
+  ASSERT_NOT_NULL(mkdtemp(dir));
+  pl_store* silo = pl_store_new_silo(dir, 1 << 24);
+  ASSERT_NOT_NULL(silo);
+  uint8_t initial[32], committed[32], actual[32];
+  save_nat(41, initial, true);
+  ASSERT(pl_store_bind_silo(rt.store, silo, true, err, sizeof(err)), "%s", err);
+  save_nat(42, committed, true);
+  ASSERT(pl_store_get_root(silo, actual));
+  ASSERT_EQ(memcmp(actual, committed, 32), 0);
+  pl_native_set_fault(rt.store, fault_return, "before_silo_commit");
+  ASSERT(!pl_store_save_root(rt.store, pl_pin(rt.t, 43), actual, err,
+                             sizeof(err)));
+  close_rt();
+  for (int i = 0; i < 2; ++i) {
+    if (i) {
+      snprintf(path, sizeof(path), "%s/arena.dat", native_dir);
+      ASSERT_EQ(unlink(path), 0);
+    }
+    reopen_rt();
+    silo = pl_store_new_silo(dir, 1 << 24);
+    ASSERT_NOT_NULL(silo);
+    ASSERT(pl_store_bind_silo(rt.store, silo, false, err, sizeof(err)), "%s",
+           err);
+    ASSERT(pl_store_get_root(rt.store, actual));
+    ASSERT_EQ(memcmp(actual, committed, 32), 0);
+    ASSERT(pl_store_verify(rt.store, err, sizeof(err)), "%s", err);
+    close_rt();
+  }
+  remove_silo(dir);
+}
+
+TEST(native, silo_sync_skips_local_subgraphs_and_rejects_corruption) {
+  char src[] = "/tmp/enki-src-XXXXXX", dst[] = "/tmp/enki-dst-XXXXXX";
+  char err[256], path[256];
+  ASSERT_NOT_NULL(mkdtemp(src));
+  ASSERT_NOT_NULL(mkdtemp(dst));
+  pl_store* source = pl_store_new_silo(src, 1 << 24);
+  pl_store* dest = pl_store_new_silo(dst, 1 << 24);
+  ASSERT_NOT_NULL(source);
+  ASSERT_NOT_NULL(dest);
+  uint8_t leaf[32], root[32], bad[32], actual[32];
+  pl_val pin = save_nat(12, leaf, true);
+  ASSERT(pl_store_copy_root(rt.store, source, leaf, err, sizeof(err)));
+  ASSERT(pl_store_copy_root(source, dest, leaf, err, sizeof(err)));
+  pl_val args[] = {pin, pin};
+  ASSERT(pl_store_save_root(rt.store, pl_pin(rt.t, test_app(rt.t, 0, 2, args)),
+                            root, err, sizeof(err)));
+  ASSERT(pl_store_copy_root(rt.store, source, root, err, sizeof(err)));
+  save_nat(45, bad, true);
+  ASSERT(pl_store_copy_root(rt.store, source, bad, err, sizeof(err)));
+  // Only the new parent is readable at the source.
+  snprintf(path, sizeof(path), "%s/pins.pack", src);
+  int fd = open(path, O_RDWR);
+  ASSERT(fd >= 0);
+  ASSERT_EQ(pwrite(fd, "x", 1, 0), 1);
+  off_t end = lseek(fd, 0, SEEK_END);
+  ASSERT_EQ(pwrite(fd, "x", 1, end - 1), 1);
+  close(fd);
+  ASSERT(pl_store_copy_root(source, dest, root, err, sizeof(err)), "%s", err);
+  ASSERT(pl_store_copy_root(source, dest, root, err, sizeof(err)));
+  ASSERT(!pl_store_copy_root(source, dest, bad, err, sizeof(err)));
+  ASSERT(pl_store_get_root(dest, actual));
+  ASSERT_EQ(memcmp(root, actual, 32), 0);
+  pl_store_free(source);
+  pl_store_free(dest);
+  remove_silo(src);
+  remove_silo(dst);
+}
+
 static bool fault_crash(void* ctx, const char* point) {
   if (strcmp(ctx, point) == 0)
     _exit(77);

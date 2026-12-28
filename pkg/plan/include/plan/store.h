@@ -121,6 +121,21 @@ bool pl_store_bundle_encode(pl_val entry, uint8_t** bytes, size_t* len,
 pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
                               const uint8_t entry_hash[32], pl_val* entry,
                               char* err, size_t err_cap);
+/* Import into a fresh, exclusively owned, empty native store. Commit only
+ * after validating the entire closure. Discard the destination on failure. */
+bool pl_store_import_bundle(pl_store* dest, const uint8_t* bytes, size_t len,
+                            const uint8_t entry_hash[32], char* err,
+                            size_t cap);
+/* Copy a closed root between distinct, exclusively owned stores. A Silo
+ * destination imports only missing pins and journals the root atomically.
+ * A native destination must be fresh. Discard it on failure. */
+bool pl_store_copy_root(pl_store* src, pl_store* dest, const uint8_t hash[32],
+                        char* err, size_t cap);
+/* Bind an exclusively owned Silo before starting execution. Initialize
+ * seeds an empty Silo from the native root. Otherwise Silo is authoritative.
+ * Takes ownership of silo on success. Save returns only after Silo commits. */
+bool pl_store_bind_silo(pl_store* native, pl_store* silo, bool initialize,
+                        char* err, size_t cap);
 /* NULL on failure (path must be an existing directory). */
 pl_store* pl_store_new_lmdb(const char* path, size_t map_size);
 /* Canonical Silo streams in pins.pack. Ice stages index entries locally;

@@ -16,6 +16,14 @@ static bool native_unavailable(char* err, size_t cap) {
   return false;
 }
 
+bool pl_store_bind_silo(pl_store* native, pl_store* silo, bool initialize,
+                        char* err, size_t cap) {
+  (void)native;
+  (void)silo;
+  (void)initialize;
+  return native_unavailable(err, cap);
+}
+
 void pl_native_set_fault(pl_store* s, pl_native_fault_fn fn, void* ctx) {
   (void)s;
   (void)fn;
@@ -188,6 +196,7 @@ typedef struct native_work_node {
 
 typedef struct native_store {
   pl_store* store;
+  pl_store* durable;
   int fd, writer_fd, commit_fd;
   bool readonly, poisoned, reserved;
   uint64_t page, mapped, sealed, next;
@@ -997,7 +1006,12 @@ bool pl_native_checkpoint(pl_store* s, const uint8_t hash[32], char* err,
       n->committed = n->work = candidate;
       ax_arrfree(n->nodes);
       n->nodes = NULL;
-      n->poisoned = false;
+      // A crash here leaves an unacknowledged cache ahead of the journal.
+      // Rebinding selects the last committed Silo root before execution.
+      if (changed && n->durable)
+        ok = npoint(n, "before_silo_commit", err, cap) &&
+             pl_store_publish_silo(root, n->durable, err, cap);
+      n->poisoned = !ok;
     }
   }
   (void)flock(n->commit_fd, LOCK_UN);
@@ -1005,6 +1019,37 @@ bool pl_native_checkpoint(pl_store* s, const uint8_t hash[32], char* err,
          nerror(err, cap,
                 n->poisoned ? "ambiguous native publication; reopen required"
                             : "native publication failed");
+}
+
+bool pl_store_bind_silo(pl_store* native, pl_store* silo, bool initialize,
+                        char* err, size_t cap) {
+  if (!native || native->format != PL_STORE_FORMAT_NATIVE_V1 || !silo ||
+      silo->format != PL_STORE_FORMAT_SILO_V1)
+    return nerror(err, cap, "expected native cache and private Silo");
+  native_store* n = native->be.ctx;
+  if (n->durable || n->readonly || n->poisoned)
+    return nerror(err, cap, "invalid native cache for Silo");
+  uint8_t hash[32];
+  bool present = pl_store_get_root(silo, hash);
+  if (initialize) {
+    if (present || !pl_store_get_root(native, hash))
+      return nerror(err, cap, "expected empty Silo and initialized cache");
+    if (!pl_store_copy_root(native, silo, hash, err, cap))
+      return false;
+  } else if (!present || !silo->be.has || !silo->be.has(silo->be.ctx, hash)) {
+    return nerror(err, cap, "private Silo root is unavailable");
+  } else if (!n->committed.root) {
+    if (!pl_store_copy_root(silo, native, hash, err, cap))
+      return false;
+  } else if (memcmp(hash, n->committed.root_hash, 32) != 0) {
+    pl_store_save_lock(native);
+    bool ok = pl_native_checkpoint(native, hash, err, cap);
+    pl_store_save_unlock(native);
+    if (!ok)
+      return nerror(err, cap, "stale native cache, rebuild from private Silo");
+  }
+  n->durable = silo;
+  return true;
 }
 
 static bool nget(void* ctx, const uint8_t key[32], uint8_t** out, size_t* len) {
@@ -1060,6 +1105,8 @@ static bool nget_root(void* ctx, uint8_t hash[32]) {
 }
 static void nclose(void* ctx) {
   native_store* n = ctx;
+  if (n->durable)
+    pl_store_free(n->durable);
   pthread_mutex_lock(&native_open_mu);
   if (n->slots != NULL) {
     if (__atomic_load_n(&pl_native_code_slots, __ATOMIC_ACQUIRE) == n->slots)

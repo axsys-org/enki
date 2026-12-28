@@ -972,8 +972,9 @@ static bool store_hash_loading(pl_store* s, const uint8_t hash[32]) {
   return false;
 }
 
-static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
-                          pl_val* out, char* err, size_t err_cap);
+static bool load_silo_pin(pl_store* source, pl_store* s, pl_silo_batch* batch,
+                          const uint8_t hash[32], pl_val* out, char* err,
+                          size_t err_cap);
 
 /* Load a Silo object stream from an external byte buffer (the global
  * compile cache): subpins resolve through the regular store paths, so
@@ -1004,6 +1005,7 @@ static bool silo_mem_rewind(void* ctx) {
 bool pl_store_load_silo_stream(pl_thread* t, pl_store* s, const uint8_t* bytes,
                                size_t len, pl_val* out, char* err,
                                size_t err_cap) {
+  (void)t;
   pl_store_save_lock(s);
   pl_store_lock(s);
   silo_mem_reader mem = {.b = bytes, .n = len, .pos = 0};
@@ -1029,7 +1031,7 @@ bool pl_store_load_silo_stream(pl_thread* t, pl_store* s, const uint8_t* bytes,
   for (size_t i = 0; i < scan.used_count; i++) {
     uint32_t index = scan.used[i];
     pl_val sub;
-    if (!load_silo_pin(t, s, scan.pins[index].b, &sub, err, err_cap)) {
+    if (!load_silo_pin(s, s, NULL, scan.pins[index].b, &sub, err, err_cap)) {
       ok = false;
       goto done;
     }
@@ -1092,14 +1094,26 @@ done:
   return ok;
 }
 
-static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
-                          pl_val* out, char* err, size_t err_cap) {
-  if (s->format == PL_STORE_FORMAT_NATIVE_V1)
+static bool load_silo_pin(pl_store* source, pl_store* s, pl_silo_batch* batch,
+                          const uint8_t hash[32], pl_val* out, char* err,
+                          size_t err_cap) {
+  if (batch) {
+    bool present;
+    if (!pl_store_silo_batch_contains(batch, hash, &present, err, err_cap))
+      return false;
+    if (present)
+      return true;
+  }
+  if (source == s && s->format == PL_STORE_FORMAT_NATIVE_V1)
     return pl_native_load(s, hash, out, err, err_cap);
-  pl_val hit = pl_store_intern_get(s, hash);
+  pl_val hit = batch ? 0 : pl_store_intern_get(s, hash);
   if (hit != 0) {
     *out = hit;
     return true;
+  }
+  if (source != s && (size_t)ax_arrlen(s->loading) > PL_SILO_MAX_DEPTH) {
+    (void)snprintf(err, err_cap, "Silo closure too deep");
+    return false;
   }
   if (store_hash_loading(s, hash)) {
     (void)snprintf(err, err_cap, "cyclic Silo PIN dependency");
@@ -1131,17 +1145,41 @@ static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
                               .rewind = silo_mem_rewind,
                               .len = len};
   } else {
-    ok = pl_store_silo_open(s, hash, &reader, err, err_cap);
+    ok = pl_store_silo_open(source, hash, &reader, err, err_cap);
   }
   if (!ok)
     goto done;
   reader_open = true;
-  if (!pl_silo_scan_stream(&reader, false, &scan, err, err_cap)) {
+  if (batch) {
+    // Read each missing object once. Scan and persist the same verified bytes.
+    if (reader.len > SIZE_MAX || !(memory_bytes = malloc((size_t)reader.len)) ||
+        !reader.read(reader.ctx, memory_bytes, (size_t)reader.len)) {
+      (void)snprintf(err, err_cap, "cannot read Silo object");
+      ok = false;
+      goto done;
+    }
+    uint8_t digest[32];
+    ax_sha256(memory_bytes, (size_t)reader.len, digest);
+    if (memcmp(digest, hash, 32) != 0) {
+      (void)snprintf(err, err_cap, "Silo object hash mismatch");
+      ok = false;
+      goto done;
+    }
+    memory = (silo_mem_reader){.b = memory_bytes, .n = (size_t)reader.len};
+    pl_store_silo_close_reader(&reader);
+    reader_open = false;
+    reader = (pl_silo_reader){.ctx = &memory,
+                              .read = silo_mem_read,
+                              .rewind = silo_mem_rewind,
+                              .len = memory.n};
+  }
+  if (!pl_silo_scan_stream(&reader, source != s, &scan, err, err_cap)) {
     ok = false;
     goto done;
   }
-  resolved = calloc(scan.pin_count ? scan.pin_count : 1, sizeof(*resolved));
-  if (resolved == NULL) {
+  if (!batch)
+    resolved = calloc(scan.pin_count ? scan.pin_count : 1, sizeof(*resolved));
+  if (!batch && resolved == NULL) {
     (void)snprintf(err, err_cap, "out of memory resolving Silo PINs");
     ok = false;
     goto done;
@@ -1149,12 +1187,21 @@ static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
   for (size_t i = 0; i < scan.used_count; i++) {
     uint32_t index = scan.used[i];
     pl_val sub;
-    if (!load_silo_pin(t, s, scan.pins[index].b, &sub, err, err_cap)) {
+    if (!load_silo_pin(source, s, batch, scan.pins[index].b, &sub, err,
+                       err_cap)) {
       ok = false;
       goto done;
     }
+    if (batch)
+      continue;
     resolved[index] = sub;
     ax_arrpush(subpins, sub);
+  }
+
+  if (batch) {
+    ok = pl_store_silo_batch_put(batch, hash, memory_bytes, memory.n, err,
+                                 err_cap);
+    goto done;
   }
 
   mark = pl_store_mark(s);
@@ -1183,6 +1230,13 @@ static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
     goto done;
   }
 
+  if (s->format == PL_STORE_FORMAT_NATIVE_V1) {
+    ok = pl_native_stage(s, hash, body, subpins, (uint32_t)scan.used_count, out,
+                         err, err_cap);
+    if (ok)
+      pl_store_register_canonical(s, *out);
+    goto done;
+  }
   *out = pl_store_try_mk_pin(s, hash, body, (uint32_t)scan.used_count, subpins);
   if (*out == 0) {
     (void)snprintf(err, err_cap, "decoded PIN exceeds gc2 capacity");
@@ -1193,7 +1247,7 @@ static bool load_silo_pin(pl_thread* t, pl_store* s, const uint8_t hash[32],
   ok = true;
 
 done:
-  if (!ok && marked)
+  if (marked)
     pl_store_release(s, mark);
   if (reader_open && !memory_store)
     pl_store_silo_close_reader(&reader);
@@ -1203,6 +1257,46 @@ done:
   ax_arrfree(subpins);
   ax_assume(ax_arrlen(s->loading) > 0, "Silo loading stack underflow");
   (void)stbds_arrpop(s->loading);
+  return ok;
+}
+
+bool pl_store_copy_root(pl_store* src, pl_store* dest, const uint8_t hash[32],
+                        char* err, size_t cap) {
+  uint8_t previous[32];
+  if (!src || !dest || !hash || src == dest ||
+      !(src->format == PL_STORE_FORMAT_SILO_V1 ||
+        src->format == PL_STORE_FORMAT_NATIVE_V1) ||
+      !(dest->format == PL_STORE_FORMAT_SILO_V1 ||
+        (src->format == PL_STORE_FORMAT_SILO_V1 &&
+         dest->format == PL_STORE_FORMAT_NATIVE_V1 && !ax_arrlen(dest->pins) &&
+         !pl_store_get_root(dest, previous)))) {
+    (void)snprintf(err, cap, "invalid stores for root copy");
+    return false;
+  }
+  pl_val entry = 0;
+  pl_store_save_lock(src);
+  pl_store_save_lock(dest);
+  bool ok;
+  if (src->format == PL_STORE_FORMAT_NATIVE_V1) {
+    ok = pl_native_load(src, hash, &entry, err, cap) &&
+         pl_store_publish_silo(entry, dest, err, cap);
+  } else if (dest->format == PL_STORE_FORMAT_SILO_V1) {
+    pl_silo_batch* batch = NULL;
+    ok = pl_store_silo_batch_begin(dest, &batch, err, cap) &&
+         load_silo_pin(src, dest, batch, hash, &entry, err, cap);
+    if (ok)
+      ok = pl_store_silo_batch_commit(batch, hash, err, cap);
+    else
+      pl_store_silo_batch_abort(batch);
+  } else {
+    pl_store_lock(dest);
+    ok = load_silo_pin(src, dest, NULL, hash, &entry, err, cap);
+    pl_store_unlock(dest);
+    if (ok)
+      ok = pl_native_checkpoint(dest, hash, err, cap);
+  }
+  pl_store_save_unlock(dest);
+  pl_store_save_unlock(src);
   return ok;
 }
 
@@ -1300,7 +1394,7 @@ pl_val pl_store_load(pl_thread* t, const uint8_t hash[32]) {
     /* Silo builds directly into the arena and rolls the whole build back on
      * validation failure, so retain mu across its mark/build/release region. */
     pl_store_lock(s);
-    ok = load_silo_pin(t, s, hash, &pin, err, sizeof(err));
+    ok = load_silo_pin(s, s, NULL, hash, &pin, err, sizeof(err));
     pl_store_unlock(s);
   } else {
     ok = load_legacy_pin(t, s, hash, &pin, err, sizeof(err));

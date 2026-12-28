@@ -35,8 +35,8 @@ static bool bundle_error(char* err, size_t cap, const char* msg) {
   return false;
 }
 
-static bool bundle_walk(pl_val pin, bundle_visit** seen, pl_val** order,
-                        unsigned depth, char* err, size_t cap) {
+static bool bundle_walk(pl_silo_batch* batch, pl_val pin, bundle_visit** seen,
+                        pl_val** order, unsigned depth, char* err, size_t cap) {
   if (depth > PL_SILO_MAX_DEPTH || !pl_pin_is_hashed(pin)) {
     return bundle_error(err, cap, "invalid or excessively deep pin closure");
   }
@@ -47,9 +47,18 @@ static bool bundle_walk(pl_val pin, bundle_visit** seen, pl_val** order,
     return (*seen)[at].value == 2 ||
            bundle_error(err, cap, "cyclic pin closure");
   }
+  if (batch) {
+    bool present;
+    if (!pl_store_silo_batch_contains(batch, pl_pin_hash(pin), &present, err,
+                                      cap))
+      return false;
+    if (present)
+      return true;
+  }
   ax_hmput(*seen, pin, 1);
   for (uint32_t i = 0; i < pl_pin_npins(p); i++) {
-    if (!bundle_walk(pl_pin_subpins(p)[i], seen, order, depth + 1, err, cap)) {
+    if (!bundle_walk(batch, pl_pin_subpins(p)[i], seen, order, depth + 1, err,
+                     cap)) {
       return false;
     }
   }
@@ -58,17 +67,12 @@ static bool bundle_walk(pl_val pin, bundle_visit** seen, pl_val** order,
   return true;
 }
 
-bool pl_store_bundle_encode(pl_val entry, uint8_t** bytes, size_t* len,
-                            char* err, size_t err_cap) {
-  *bytes = NULL;
-  *len = 0;
+static bool encode_closure(pl_val entry, pl_thread* t, pl_silo_batch* batch,
+                           char* err, size_t err_cap) {
   bundle_visit* seen = NULL;
   pl_val* order = NULL;
-  bool ok = bundle_walk(entry, &seen, &order, 0, err, err_cap);
-  pl_store* scratch = pl_store_new_mem();
-  pl_heap* heap = pl_heap_new(1U << 16, scratch);
-  pl_thread* t = pl_thread_new(heap);
-  if ((size_t)ax_arrlen(order) > PL_HDR_META_MAX) {
+  bool ok = bundle_walk(batch, entry, &seen, &order, 0, err, err_cap);
+  if (!batch && (size_t)ax_arrlen(order) > PL_HDR_META_MAX) {
     ok = bundle_error(err, err_cap, "too many pins in bundle");
   }
   for (ptrdiff_t i = 0; ok && i < ax_arrlen(order); i++) {
@@ -83,13 +87,40 @@ bool pl_store_bundle_encode(pl_val entry, uint8_t** bytes, size_t* len,
       ok = bundle_error(err, err_cap,
                         "entry store must use Silo SHA-256 pin identities");
     }
-    if (ok) {
+    if (ok && batch) {
+      ok = pl_store_silo_batch_put(batch, hash, stream, n, err, err_cap);
+    } else if (ok) {
       /* A bar preserves trailing zero bytes in the embedded Silo stream. */
       ax_arrpush(stream, 1);
       pl_vpush(t, pl_nat_from_bytes(t, stream, n + 1));
     }
     ax_arrfree(stream);
   }
+  ax_hmfree(seen);
+  ax_arrfree(order);
+  return ok;
+}
+
+bool pl_store_publish_silo(pl_val entry, pl_store* silo, char* err,
+                           size_t cap) {
+  pl_silo_batch* batch;
+  if (!pl_store_silo_batch_begin(silo, &batch, err, cap))
+    return false;
+  if (!encode_closure(entry, NULL, batch, err, cap)) {
+    pl_store_silo_batch_abort(batch);
+    return false;
+  }
+  return pl_store_silo_batch_commit(batch, pl_pin_hash(entry), err, cap);
+}
+
+bool pl_store_bundle_encode(pl_val entry, uint8_t** bytes, size_t* len,
+                            char* err, size_t err_cap) {
+  *bytes = NULL;
+  *len = 0;
+  pl_store* scratch = pl_store_new_mem();
+  pl_heap* heap = pl_heap_new(1U << 16, scratch);
+  pl_thread* t = pl_thread_new(heap);
+  bool ok = encode_closure(entry, t, NULL, err, err_cap);
   if (ok) {
     uint32_t n = (uint32_t)t->vsp;
     pl_gc_reserve(t, PL_APP_CELLS(n));
@@ -111,8 +142,6 @@ bool pl_store_bundle_encode(pl_val entry, uint8_t** bytes, size_t* len,
   pl_thread_free(t);
   pl_heap_free(heap);
   pl_store_free(scratch);
-  ax_hmfree(seen);
-  ax_arrfree(order);
   return ok;
 }
 
@@ -195,25 +224,9 @@ static pl_silo_reader bundle_reader_new(bundle_reader* r) {
       .ctx = r, .read = bundle_read, .rewind = bundle_rewind, .len = r->len};
 }
 
-pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
-                              const uint8_t entry_hash[32], pl_val* entry,
-                              char* err, size_t err_cap) {
-  *entry = 0;
-  bundle_store* b = calloc(1, sizeof(*b));
-  if (b == NULL) {
-    (void)bundle_error(err, err_cap, "out of memory opening bundle");
-    return NULL;
-  }
-  memcpy(b->root, entry_hash, 32);
-  pl_store_backend backend = {.ctx = b,
-                              .get = bundle_get,
-                              .put = bundle_put,
-                              .has = bundle_has,
-                              .get_root = bundle_get_root,
-                              .put_root = bundle_put_root,
-                              .close = bundle_close};
-  pl_store* s = pl_store_new_bundle_region(backend, len, false);
-  s->format = PL_STORE_FORMAT_BUNDLE_V1;
+static bool decode_bundle(pl_store* s, bundle_store* b, const uint8_t* bytes,
+                          size_t len, const uint8_t entry_hash[32],
+                          pl_val* entry, char* err, size_t err_cap) {
   pl_store* scratch =
       pl_store_new_bundle_region((pl_store_backend){0}, len, true);
   bundle_reader mem = {.bytes = bytes, .len = len};
@@ -255,14 +268,27 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
     pl_silo_scan pins = {0};
     pl_val body;
     pl_val* deps = NULL;
+    size_t mark = 0;
+    if (!b) {
+      pl_store_lock(s);
+      mark = pl_store_mark(s);
+    }
     ok = pl_silo_decode_bundle(&rd, s, &pins, &deps, &body, err, err_cap);
     pl_hash key;
     if (ok) {
       ax_sha256(stream, n, key.b);
-      if (bundle_has(b, key.b))
+      if (pl_store_intern_get(s, key.b))
         ok = bundle_error(err, err_cap, "duplicate bundle pin");
     }
-    if (ok) {
+    if (!b) {
+      if (ok)
+        ok = pl_native_stage(s, key.b, body, deps, (uint32_t)pins.pin_count,
+                             entry, err, err_cap);
+      pl_store_release(s, mark);
+      pl_store_unlock(s);
+      if (ok)
+        pl_store_register_canonical(s, *entry);
+    } else if (ok) {
       *entry =
           pl_store_try_mk_pin(s, key.b, body, (uint32_t)pins.pin_count, deps);
       if (!*entry)
@@ -270,7 +296,7 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
     }
     free(deps);
     pl_silo_scan_free(&pins);
-    if (ok) {
+    if (ok && b) {
       bundle_entry item = {.key = key, .value = {.bytes = stream, .len = n}};
       ax_hmput(b->entries, key, item.value);
     } else {
@@ -283,7 +309,7 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
   bundle_visit* seen = NULL;
   pl_val* order = NULL;
   if (ok) {
-    ok = bundle_walk(*entry, &seen, &order, 0, err, err_cap);
+    ok = bundle_walk(NULL, *entry, &seen, &order, 0, err, err_cap);
   }
   if (ok && (size_t)ax_arrlen(order) != count) {
     ok = bundle_error(err, err_cap, "unreachable pins in bundle");
@@ -291,7 +317,45 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
   ax_hmfree(seen);
   ax_arrfree(order);
   pl_store_free(scratch);
-  if (!ok) {
+  return ok;
+}
+
+bool pl_store_import_bundle(pl_store* dest, const uint8_t* bytes, size_t len,
+                            const uint8_t entry_hash[32], char* err,
+                            size_t cap) {
+  uint8_t previous[32];
+  if (!dest || dest->format != PL_STORE_FORMAT_NATIVE_V1 || !bytes || !len ||
+      !entry_hash || ax_arrlen(dest->pins) || pl_store_get_root(dest, previous))
+    return bundle_error(err, cap, "expected bundle and empty native store");
+  pl_store_save_lock(dest);
+  pl_val entry = 0;
+  bool ok =
+      decode_bundle(dest, NULL, bytes, len, entry_hash, &entry, err, cap) &&
+      pl_native_checkpoint(dest, entry_hash, err, cap);
+  pl_store_save_unlock(dest);
+  return ok;
+}
+
+pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
+                              const uint8_t entry_hash[32], pl_val* entry,
+                              char* err, size_t err_cap) {
+  *entry = 0;
+  bundle_store* b = calloc(1, sizeof(*b));
+  if (b == NULL) {
+    (void)bundle_error(err, err_cap, "out of memory opening bundle");
+    return NULL;
+  }
+  memcpy(b->root, entry_hash, 32);
+  pl_store_backend backend = {.ctx = b,
+                              .get = bundle_get,
+                              .put = bundle_put,
+                              .has = bundle_has,
+                              .get_root = bundle_get_root,
+                              .put_root = bundle_put_root,
+                              .close = bundle_close};
+  pl_store* s = pl_store_new_bundle_region(backend, len, false);
+  s->format = PL_STORE_FORMAT_BUNDLE_V1;
+  if (!decode_bundle(s, b, bytes, len, entry_hash, entry, err, err_cap)) {
     pl_store_free(s);
     *entry = 0;
     return NULL;

@@ -138,6 +138,8 @@ void pl_store_register_canonical(pl_store* s, pl_val pin);
 /* Intern the pin of a small nat (used for the op-66 row exprs). */
 pl_val pl_store_pin_of_nat(pl_store* s, uint64_t n);
 
+bool pl_store_publish_silo(pl_val entry, pl_store* silo, char* err, size_t cap);
+
 /* Native operations require save_mu. Stage creates an immutable native
  * extent, but does not publish the durable root or register runtime aliases. */
 bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,

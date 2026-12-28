@@ -649,12 +649,12 @@ static bool boot_parse_double(const char* s, double* out) {
 }
 
 static void boot_usage(const char* argv0_c) {
-  fprintf(
-      stderr,
-      "usage: %s [--text-hash] [--file-root DIR | --file-mount /PATH=DIR ...] "
-      "[--wait-for-tracy[=SECONDS]] "
-      "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
-      argv0_c);
+  fprintf(stderr,
+          "usage: %s [--text-hash | --silo DIR | --init-silo DIR] [--file-root "
+          "DIR | --file-mount /PATH=DIR ...] "
+          "[--wait-for-tracy[=SECONDS]] "
+          "[--profile-json FILE] DIR MODULE [FUNCTION ARGS...]\n",
+          argv0_c);
 }
 
 static const char* boot_env_file_root(void) {
@@ -917,6 +917,8 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
   size_t mount_count = 0;
   const char* profile_json_c = NULL;
   double tracy_wait_s = 0.0;
+  const char* silo_path = NULL;
+  bool initialize = false;
   bool text_hash_f = false;
   volatile int argi = 1;
   while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
@@ -924,7 +926,16 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
       argi++;
       break;
     }
+    if (!strcmp(argv[argi], "--silo") || !strcmp(argv[argi], "--init-silo")) {
+      if (silo_path || argi + 1 >= argc || text_hash_f)
+        return 2;
+      initialize = !strcmp(argv[argi++], "--init-silo");
+      silo_path = argv[argi++];
+      continue;
+    }
     if (strcmp(argv[argi], "--text-hash") == 0) {
+      if (silo_path)
+        return 2;
       text_hash_f = true;
       argi++;
       continue;
@@ -1053,6 +1064,26 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
               BOOT_DEFAULT_STORE_DIR, store_err);
       (void)ax_profile_json_finish();
       return 1;
+    }
+    if (silo_path) {
+      int dir = open(silo_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      pl_store* silo =
+          dir < 0 ? NULL : pl_store_new_silo(silo_path, (size_t)1 << 30);
+      bool bound = silo && pl_store_bind_silo(store, silo, initialize,
+                                              store_err, sizeof(store_err));
+      bool synced = bound && fsync(dir) == 0;
+      if (dir >= 0)
+        close(dir);
+      if (!synced) {
+        fprintf(stderr, "wisp: private Silo %s: %s\n", silo_path,
+                !silo || bound ? "cannot open or synchronize store"
+                               : store_err);
+        if (silo && !bound)
+          pl_store_free(silo);
+        pl_store_free(store);
+        (void)ax_profile_json_finish();
+        return 1;
+      }
     }
   }
   pl_heap* heap = pl_heap_new(BOOT_HEAP_CELLS, store);
