@@ -115,7 +115,7 @@ typedef enum {
 er_run_reason er_scheduler_run(er_scheduler* sys);
 
 typedef struct er_mt_config {
-  uint32_t workers; /* shared-pool width; 0 = default (hardware or 2) */
+  uint32_t workers; /* shared-pool width; 0 = available CPUs (min 2) */
 } er_mt_config;
 
 /*

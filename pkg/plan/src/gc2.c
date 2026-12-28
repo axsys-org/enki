@@ -28,7 +28,6 @@
 /* Buddy blocks are page multiples on both 4 KiB and 16 KiB hosts. Small
  * objects share 64 KiB slabs; larger objects own a rounded buddy extent. */
 #define GC2_PAGE ((size_t)65536)
-#define GC2_NONE UINT32_MAX
 static const size_t classes[] = {16,  32,  48,  64,   96,   128,  192, 256,
                                  384, 512, 768, 1024, 1536, 2048, 4096};
 #define GC2_CLASSES (sizeof(classes) / sizeof(classes[0]))
@@ -40,28 +39,39 @@ typedef struct gc2_finalizer {
   size_t bytes;
 } gc2_finalizer;
 
-typedef struct gc2_slot {
-  size_t serial;
-  gc2_finalizer* finalizer;
-  uint32_t next;
-  bool marked;
-} gc2_slot;
+/* A 64 KiB slab has at most 64 groups of 64 slots. Each nonfull bit
+ * marks a group with free slots. Padding bits are never free. */
+typedef struct gc2_group {
+  uint64_t free, marked;
+} gc2_group;
+
+static uint64_t low_bits(uint32_t n) {
+  return n >= 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1;
+}
+
+static uint64_t slot_bit(uint32_t i) {
+  return UINT64_C(1) << (i % 64);
+}
 
 typedef struct gc2_span {
   struct gc2_span *next, *prev, *avail_next, *avail_prev;
   size_t offset, bytes, stride, klass;
-  uint32_t count, used, free_head;
+  uint64_t nonfull;
+  uint32_t count, used;
+  uint32_t active; /* lowest set bit index of nonfull while available */
   bool available;
-  gc2_slot slots[];
+  /* Only slabs holding host resources need a finalizer table. */
+  gc2_finalizer** finalizers;
+  size_t* serial; /* valid only for allocated slots */
+  gc2_group groups[];
 } gc2_span;
 
 struct pl_gc2 {
 #ifndef ENKI_WASM
-  pthread_mutex_t mu;
   pthread_cond_t cv;
   pthread_t sweeper;
+  bool shutdown;
 #endif
-  bool shutdown, sweeping;
   ax_buddy buddy;
   gc2_span** pages;
   gc2_span* spans;
@@ -229,7 +239,10 @@ static void unavailable(struct pl_gc2* g, gc2_span* sp) {
 }
 
 static void available(struct pl_gc2* g, gc2_span* sp) {
-  if (sp->klass == GC2_CLASSES || sp->available || sp->free_head == GC2_NONE)
+  if (sp->klass == GC2_CLASSES || !sp->nonfull)
+    return;
+  sp->active = (uint32_t)__builtin_ctzll(sp->nonfull);
+  if (sp->available)
     return;
   sp->avail_prev = NULL;
   sp->avail_next = g->available[sp->klass];
@@ -257,62 +270,78 @@ static void span_free(pl_store* s, gc2_span* sp) {
 #endif
   ax_buddy_free(&g->buddy, sp->offset, sp->bytes);
   g->stats.span_bytes -= sp->bytes;
+  free(sp->serial);
+  free(sp->finalizers);
   free(sp);
 }
 
-static void slot_free(struct pl_gc2* g, gc2_span* sp, uint32_t i) {
-  gc2_finalizer* f = sp->slots[i].finalizer;
+static void queue_finalizer(struct pl_gc2* g, gc2_span* sp, uint32_t i) {
+  gc2_finalizer* f = sp->finalizers[i];
   if (f) {
     f->next = g->finalizers;
     g->finalizers = f;
-    sp->slots[i].finalizer = NULL;
+    sp->finalizers[i] = NULL;
   }
-  sp->slots[i].serial = 0;
-  sp->slots[i].marked = false;
-  sp->slots[i].next = sp->free_head;
-  sp->free_head = i;
-  sp->used--;
-  g->stats.allocated_bytes -= sp->stride;
 }
 
 static void sweep_span(pl_store* s, gc2_span* sp) {
   struct pl_gc2* g = s->gc2;
-  for (uint32_t i = 0; i < sp->count; i++) {
-    if (sp->slots[i].serial && !sp->slots[i].marked) {
-      slot_free(g, sp, i);
-      g->stats.reclaimed_bytes += sp->stride;
+  /* Weak indexes have already been pruned. Recover the free bits
+   * directly from this epoch's marks, including previously free slots. */
+  uint32_t live = 0;
+  sp->nonfull = 0;
+  for (uint32_t base = 0; base < sp->count; base += 64) {
+    gc2_group* group = &sp->groups[base / 64];
+    uint64_t free_bits = low_bits(sp->count - base) & ~group->marked;
+    if (sp->finalizers) {
+      uint64_t dead = free_bits & ~group->free;
+      while (dead) {
+        queue_finalizer(g, sp, base + (uint32_t)__builtin_ctzll(dead));
+        dead &= dead - 1;
+      }
     }
+    live += (uint32_t)__builtin_popcountll(group->marked);
+    group->marked = 0;
+    group->free = free_bits;
+    if (free_bits)
+      sp->nonfull |= slot_bit(base / 64);
   }
-  if (!sp->used)
+  size_t reclaimed = (sp->used - live) * sp->stride;
+  g->stats.allocated_bytes -= reclaimed;
+  g->stats.reclaimed_bytes += reclaimed;
+  sp->used = live;
+  if (!live)
     span_free(s, sp);
   else
     available(g, sp);
+}
+
+/* The store mutex protects both the queue and the slab being swept. */
+static void sweep_next(pl_store* s) {
+  struct pl_gc2* g = s->gc2;
+  sweep_span(s, g->work[--g->work_n]);
+  if (!g->work_n) {
+    free(g->work);
+    g->work = NULL;
+  }
 }
 
 #ifndef ENKI_WASM
 static void* sweep_main(void* arg) {
   pl_store* s = arg;
   struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->mu);
   for (;;) {
-    while (!g->sweeping && !g->shutdown)
-      pthread_cond_wait(&g->cv, &g->mu);
-    if (g->shutdown)
-      break;
-    while (g->work_n) {
-      gc2_span* sp = g->work[--g->work_n];
-      sweep_span(s, sp);
-      /* One slab/extent per lock hold; allocation can also assist below. */
-      pthread_mutex_unlock(&g->mu);
-      pthread_mutex_lock(&g->mu);
+    pl_store_lock(s);
+    /* Only this thread waits on cv, always at recursion depth one. */
+    while (!g->work_n && !g->shutdown)
+      pthread_cond_wait(&g->cv, &s->mu);
+    if (g->shutdown) {
+      pl_store_unlock(s);
+      return NULL;
     }
-    free(g->work);
-    g->work = NULL;
-    g->sweeping = false;
-    pthread_cond_broadcast(&g->cv);
+    sweep_next(s);
+    pl_store_unlock(s);
   }
-  pthread_mutex_unlock(&g->mu);
-  return NULL;
 }
 #endif
 
@@ -341,7 +370,6 @@ void pl_gc2_init(pl_store* s, size_t capacity) {
   g->threshold = g->budget = (size_t)8 << 20;
 #else
   g->threshold = g->budget = (size_t)64 << 20;
-  ax_assume(pthread_mutex_init(&g->mu, NULL) == 0, "gc2 mutex");
   ax_assume(pthread_cond_init(&g->cv, NULL) == 0, "gc2 cond");
   ax_assume(pthread_mutex_init(&g->world_mu, NULL) == 0, "gc2 world mutex");
   ax_assume(pthread_cond_init(&g->world_cv, NULL) == 0, "gc2 world cond");
@@ -352,28 +380,32 @@ void pl_gc2_init(pl_store* s, size_t capacity) {
 
 void pl_store_gc_run_finalizers(pl_store* s) {
   struct pl_gc2* g = s->gc2;
-  GC2_LOCK(&g->mu);
+  pl_store_lock(s);
   gc2_finalizer* list = g->finalizers;
   g->finalizers = NULL;
-  GC2_UNLOCK(&g->mu);
+  pl_store_unlock(s);
   while (list) {
     gc2_finalizer* f = list;
     list = f->next;
     f->drop(f->context);
-    GC2_LOCK(&g->mu);
+    pl_store_lock(s);
     g->stats.external_bytes -= f->bytes;
-    GC2_UNLOCK(&g->mu);
+    pl_store_unlock(s);
     free(f);
   }
 }
 
 void pl_store_gc_wait(pl_store* s) {
 #ifndef ENKI_WASM
-  struct pl_gc2* g = s->gc2;
-  pthread_mutex_lock(&g->mu);
-  while (g->sweeping)
-    pthread_cond_wait(&g->cv, &g->mu);
-  pthread_mutex_unlock(&g->mu);
+  /* Waiting on a recursively held mutex could strand the sweeper.
+   * Help it finish, releasing our lock between spans for mutators. */
+  pl_store_lock(s);
+  while (s->gc2->work_n) {
+    sweep_next(s);
+    pl_store_unlock(s);
+    pl_store_lock(s);
+  }
+  pl_store_unlock(s);
 #endif
   pl_store_gc_run_finalizers(s);
 }
@@ -384,17 +416,20 @@ void pl_gc2_destroy(pl_store* s) {
   ax_assume(!g->active && !g->stopped && !s->heaps && !ax_arrlen(g->roots),
             "gc2 teardown with live participants");
 #ifndef ENKI_WASM
-  pthread_mutex_lock(&g->mu);
+  pl_store_lock(s);
   g->shutdown = true;
   pthread_cond_signal(&g->cv);
-  pthread_mutex_unlock(&g->mu);
+  pl_store_unlock(s);
   ax_assume(pthread_join(g->sweeper, NULL) == 0, "gc2 sweeper join");
 #endif
   while (g->spans) {
     gc2_span* next = g->spans->next;
-    for (uint32_t i = 0; i < g->spans->count; i++)
-      if (g->spans->slots[i].serial)
-        slot_free(g, g->spans, i);
+    if (g->spans->finalizers)
+      for (uint32_t i = 0; i < g->spans->count; i++)
+        queue_finalizer(g, g->spans, i);
+    g->stats.allocated_bytes -= g->spans->used * g->spans->stride;
+    free(g->spans->serial);
+    free(g->spans->finalizers);
     free(g->spans);
     g->spans = next;
   }
@@ -409,39 +444,48 @@ void pl_gc2_destroy(pl_store* s) {
   ax_arrfree(g->roots);
 #ifndef ENKI_WASM
   pthread_cond_destroy(&g->cv);
-  pthread_mutex_destroy(&g->mu);
   pthread_cond_destroy(&g->world_cv);
   pthread_mutex_destroy(&g->world_mu);
 #endif
   free(g);
 }
 
-pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+void pl_store_lock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
+  pl_check(pthread_mutex_lock(&s->mu) == 0, "pthread_mutex_lock");
+#endif
+}
+
+void pl_store_unlock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
+  pl_check(pthread_mutex_unlock(&s->mu) == 0, "pthread_mutex_unlock");
+#endif
+}
+
+static gc2_span* acquire_span(pl_store* s, size_t klass, size_t bytes) {
   struct pl_gc2* g = s->gc2;
-  if (!cells || cells > SIZE_MAX / sizeof(pl_cell))
-    return NULL;
-  size_t bytes = cells * sizeof(pl_cell), klass = 0;
-  while (klass < GC2_CLASSES && classes[klass] < bytes)
-    klass++;
-  GC2_LOCK(&g->mu);
-  gc2_span* sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
+  gc2_span* sp = NULL;
   /* Sweep before growing/reusing a span. No new allocation is ever placed
    * in a span still on this epoch's sweep queue. */
   while (!sp && g->work_n) {
-    sweep_span(s, g->work[--g->work_n]);
+    sweep_next(s);
     sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
   }
   if (!sp) {
     size_t actual;
     size_t offset =
         ax_buddy_alloc(&g->buddy, bytes < GC2_PAGE ? GC2_PAGE : bytes, &actual);
-    if (offset == SIZE_MAX) {
-      GC2_UNLOCK(&g->mu);
+    if (offset == SIZE_MAX)
       return NULL;
-    }
     size_t stride = klass < GC2_CLASSES ? classes[klass] : actual;
     uint32_t count = (uint32_t)(actual / stride);
-    sp = calloc(1, sizeof(*sp) + count * sizeof(gc2_slot));
+    uint32_t groups = (count + 63) / 64;
+    ax_assume(groups && groups <= 64, "invalid gc2 slab size");
+    sp = calloc(1, sizeof(*sp) + groups * sizeof(gc2_group));
     ax_assume(sp != NULL, "oom");
     sp->offset = offset;
     sp->bytes = actual;
@@ -452,54 +496,102 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
     if (sp->next)
       sp->next->prev = sp;
     g->spans = sp;
-    for (uint32_t i = 0; i < count; i++)
-      sp->slots[i].next = i + 1 < count ? i + 1 : GC2_NONE;
+    sp->serial = malloc(count * sizeof(*sp->serial));
+    ax_assume(sp->serial != NULL, "oom");
+    sp->nonfull = low_bits(groups);
+    for (uint32_t k = 0; k < groups; k++)
+      sp->groups[k].free = low_bits(count - k * 64);
     for (size_t p = offset / GC2_PAGE; p < (offset + actual) / GC2_PAGE; p++)
       g->pages[p] = sp;
     g->stats.span_bytes += actual;
     available(g, sp);
   }
-  uint32_t i = sp->free_head;
-  ax_assume(i != GC2_NONE, "gc2 full slab in allocation list");
-  sp->free_head = sp->slots[i].next;
-  ax_assume(g->serial < SIZE_MAX, "gc2 allocation serial overflow");
-  sp->slots[i].serial = ++g->serial;
-  sp->slots[i].marked = false;
+  return sp;
+}
+
+static inline ax_always_inline pl_cell* alloc_cells(pl_store* s, size_t cells) {
+  struct pl_gc2* g = s->gc2;
+  if (!cells || cells > SIZE_MAX / sizeof(pl_cell))
+    return NULL;
+  size_t bytes = cells * sizeof(pl_cell), klass = 0;
+  while (klass < GC2_CLASSES && classes[klass] < bytes)
+    klass++;
+  pl_store_lock(s);
+  gc2_span* sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
+  if (ax_unlikely(!sp)) {
+    sp = acquire_span(s, klass, bytes);
+    if (!sp) {
+      pl_store_unlock(s);
+      return NULL;
+    }
+  }
+  pl_check(sp->nonfull, "gc2 full slab in allocation list");
+  uint32_t k = sp->active;
+  gc2_group* group = &sp->groups[k];
+  uint32_t i = k * 64 + (uint32_t)__builtin_ctzll(group->free);
+  group->free &= group->free - 1;
+  if (!group->free) {
+    sp->nonfull &= sp->nonfull - 1;
+    if (!sp->nonfull)
+      unavailable(g, sp);
+    else
+      sp->active = (uint32_t)__builtin_ctzll(sp->nonfull);
+  }
+  pl_check(g->serial < SIZE_MAX, "gc2 allocation serial overflow");
+  sp->serial[i] = ++g->serial;
+  const size_t stride = sp->stride;
   sp->used++;
-  if (sp->free_head == GC2_NONE)
-    unavailable(g, sp);
-  g->stats.allocated_bytes += sp->stride;
-  g->allocated_since = sp->stride > SIZE_MAX - g->allocated_since
+  g->stats.allocated_bytes += stride;
+  g->allocated_since = stride > SIZE_MAX - g->allocated_since
                            ? SIZE_MAX
-                           : g->allocated_since + sp->stride;
+                           : g->allocated_since + stride;
   if (g->threshold && g->allocated_since >= g->budget)
     __atomic_store_n(&g->requested, true, __ATOMIC_RELEASE);
-  pl_cell* out = (pl_cell*)(s->lo + sp->offset + i * sp->stride);
-  GC2_UNLOCK(&g->mu);
+  pl_cell* out = (pl_cell*)(s->lo + sp->offset + i * stride);
+  pl_store_unlock(s);
   return out;
 }
 
+pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+  return alloc_cells(s, cells);
+}
+
+pl_cell* pl_store_alloc(pl_store* s, size_t cells) {
+  pl_cell* p = alloc_cells(s, cells);
+  pl_check(p != NULL, "gc2 exhausted (request collection at a safe boundary)");
+  return p;
+}
+
 size_t pl_gc2_checkpoint(pl_store* s) {
-  GC2_LOCK(&s->gc2->mu);
+  pl_store_lock(s);
   size_t serial = s->gc2->serial;
-  GC2_UNLOCK(&s->gc2->mu);
+  pl_store_unlock(s);
   return serial;
 }
 
 void pl_gc2_rollback(pl_store* s, size_t checkpoint) {
   struct pl_gc2* g = s->gc2;
-  GC2_LOCK(&g->mu);
+  pl_store_lock(s);
   ax_assume(checkpoint <= g->serial, "invalid gc2 checkpoint");
   /* Load transactions retain store.mu throughout. Other allocations take
    * that same lock; post-checkpoint objects are unpublished and swept/fresh. */
   for (gc2_span* sp = g->spans; sp;) {
     gc2_span* next = sp->next;
     bool changed = false;
-    for (uint32_t i = 0; i < sp->count; i++)
-      if (sp->slots[i].serial > checkpoint) {
-        slot_free(g, sp, i);
+    for (uint32_t i = 0; i < sp->count; i++) {
+      gc2_group* group = &sp->groups[i / 64];
+      uint64_t bit = slot_bit(i);
+      if (!(group->free & bit) && sp->serial[i] > checkpoint) {
+        if (sp->finalizers)
+          queue_finalizer(g, sp, i);
+        group->free |= bit;
+        group->marked &= ~bit;
+        sp->nonfull |= slot_bit(i / 64);
+        sp->used--;
+        g->stats.allocated_bytes -= sp->stride;
         changed = true;
       }
+    }
     if (changed) {
       if (!sp->used)
         span_free(s, sp);
@@ -509,24 +601,26 @@ void pl_gc2_rollback(pl_store* s, size_t checkpoint) {
     sp = next;
   }
   g->serial = checkpoint;
-  GC2_UNLOCK(&g->mu);
+  pl_store_unlock(s);
 }
 
-static gc2_slot* find_slot(pl_store* s, pl_val v, gc2_span** span) {
+static inline ax_always_inline gc2_span* find_slot(pl_store* s, pl_val v,
+                                                   uint32_t* index) {
   uintptr_t addr = pl_addr(v);
   if (addr < (uintptr_t)s->lo || addr >= (uintptr_t)s->hi)
     return NULL;
   size_t offset = addr - (uintptr_t)s->lo;
   gc2_span* sp = s->gc2->pages[offset / GC2_PAGE];
-  if (!sp || (offset - sp->offset) % sp->stride ||
-      (offset - sp->offset) / sp->stride >= sp->count)
+  if (!sp)
     return NULL;
-  gc2_slot* slot = &sp->slots[(offset - sp->offset) / sp->stride];
-  if (!slot->serial)
+  size_t delta = offset - sp->offset;
+  if (delta % sp->stride || delta / sp->stride >= sp->count)
     return NULL;
-  if (span)
-    *span = sp;
-  return slot;
+  uint32_t i = (uint32_t)(delta / sp->stride);
+  if (sp->groups[i / 64].free & slot_bit(i))
+    return NULL;
+  *index = i;
+  return sp;
 }
 
 bool pl_gc2_live(pl_store* s, pl_val v) {
@@ -535,8 +629,9 @@ bool pl_gc2_live(pl_store* s, pl_val v) {
   uintptr_t addr = pl_addr(v);
   if (addr >= s->native_lo && addr < s->native_hi)
     return true;
-  gc2_slot* slot = find_slot(s, v, NULL);
-  return slot && slot->marked;
+  uint32_t i;
+  gc2_span* sp = find_slot(s, v, &i);
+  return sp && (sp->groups[i / 64].marked & slot_bit(i));
 }
 
 typedef struct gc2_seen {
@@ -575,58 +670,90 @@ static uintptr_t heap_end(gc2_trace* tr, uintptr_t addr) {
   return 0;
 }
 
-static void trace_visit(pl_val* slot, void* ctx) {
-  gc2_trace* tr = ctx;
-  pl_val v = *slot;
+static size_t mark_actor(gc2_trace* tr, uintptr_t addr) {
+  uintptr_t end = heap_end(tr, addr);
+  pl_check(!(addr & 7) && end, "gc2 unregistered heap root");
+  if (ax_hmgeti(tr->seen, addr) >= 0)
+    return 0;
+  ax_hmput(tr->seen, addr, true);
+  return end - addr;
+}
+
+/* Return true only if this visit discovers an object to scan. */
+static inline ax_always_inline bool trace_mark(gc2_trace* tr, pl_val v,
+                                               bool shared) {
   if (pl_is_nat63(v))
-    return;
+    return false;
   pl_store* s = tr->store;
   uintptr_t addr = pl_addr(v);
   if (addr >= s->native_lo && addr < s->native_hi)
-    return;
+    return false;
+  size_t available_bytes;
   if (addr >= (uintptr_t)s->lo && addr < (uintptr_t)s->hi) {
-    gc2_span* sp = NULL;
-    gc2_slot* mark = find_slot(s, v, &sp);
-    ax_assume(mark != NULL, "gc2 root points at a freed/non-object address");
-    if (mark->marked)
-      return;
-    mark->marked = true;
+    uint32_t i;
+    gc2_span* sp = find_slot(s, v, &i);
+    pl_check(sp != NULL, "gc2 root points at a freed/non-object address");
+    uint64_t bit = slot_bit(i);
+    gc2_group* group = &sp->groups[i / 64];
+    if (group->marked & bit)
+      return false;
+    group->marked |= bit;
     s->gc2->stats.live_bytes += sp->stride;
+    available_bytes = sp->stride;
   } else {
-    ax_assume(!(addr & 7) && heap_end(tr, addr), "gc2 unregistered heap root");
-    if (ax_hmgeti(tr->seen, addr) >= 0)
-      return;
-    ax_hmput(tr->seen, addr, true);
+    pl_check(!shared, "gc2 object references an actor heap");
+    available_bytes = mark_actor(tr, addr);
+    if (!available_bytes)
+      return false;
   }
-  ax_arrpush(tr->todo, v);
+  /* The world stays stopped from validation through queue drain. */
+  uint32_t cells = pl_hdr_cells(pl_ptr(v)[0]);
+  pl_check(cells && cells <= available_bytes / sizeof(pl_cell),
+           "invalid object size during gc2");
+  return true;
+}
+
+static void trace_edge(gc2_trace* tr, pl_val v, bool shared) {
+  if (trace_mark(tr, v, shared))
+    ax_arrpush(tr->todo, v);
+}
+
+static void trace_visit(pl_val* slot, void* ctx) {
+  trace_edge(ctx, *slot, false);
 }
 
 void pl_gc2_set_finalizer(pl_store* s, pl_val v, void (*drop)(void*),
                           void* context) {
-  struct pl_gc2* g = s->gc2;
-  AX_UNUSED(g);
   gc2_finalizer* f = calloc(1, sizeof(*f));
   ax_assume(f && drop, "invalid finalizer");
   f->drop = drop;
   f->context = context;
-  GC2_LOCK(&g->mu);
-  gc2_slot* slot = find_slot(s, v, NULL);
-  ax_assume(slot && slot->serial && !slot->finalizer,
-            "invalid resource allocation");
-  slot->finalizer = f;
-  GC2_UNLOCK(&g->mu);
+  pl_store_lock(s);
+  uint32_t i;
+  gc2_span* sp = find_slot(s, v, &i);
+  ax_assume(sp, "invalid resource allocation");
+  if (!sp->finalizers) {
+    sp->finalizers = calloc(sp->count, sizeof(*sp->finalizers));
+    ax_assume(sp->finalizers, "oom");
+  }
+  ax_assume(!sp->finalizers[i], "duplicate resource allocation");
+  sp->finalizers[i] = f;
+  pl_store_unlock(s);
 }
 
 void pl_store_gc_charge(pl_store* s, pl_val v, size_t bytes) {
   struct pl_gc2* g = s->gc2;
-  GC2_LOCK(&g->mu);
-  gc2_slot* slot = find_slot(s, v, NULL);
-  ax_assume(slot && slot->serial && slot->finalizer, "charge without resource");
-  size_t old = slot->finalizer->bytes;
+  pl_store_lock(s);
+  uint32_t i;
+  gc2_span* sp = find_slot(s, v, &i);
+  ax_assume(sp && sp->finalizers, "charge without resource");
+  gc2_finalizer* f = sp->finalizers[i];
+  ax_assume(f, "charge without resource");
+  size_t old = f->bytes;
   ax_assume(bytes <= SIZE_MAX - (g->stats.external_bytes - old),
             "foreign memory overflow");
   g->stats.external_bytes = g->stats.external_bytes - old + bytes;
-  slot->finalizer->bytes = bytes;
+  f->bytes = bytes;
   if (bytes > old) {
     size_t delta = bytes - old;
     g->allocated_since = delta > SIZE_MAX - g->allocated_since
@@ -635,7 +762,7 @@ void pl_store_gc_charge(pl_store* s, pl_val v, size_t bytes) {
     if (g->threshold && g->allocated_since >= g->budget)
       __atomic_store_n(&g->requested, true, __ATOMIC_RELEASE);
   }
-  GC2_UNLOCK(&g->mu);
+  pl_store_unlock(s);
 }
 
 void pl_gc2_visit_code(const pl_code* code, pl_root_visit visit, void* ctx) {
@@ -667,28 +794,13 @@ static void trace_code_root(const pl_code* code, void* ctx) {
   trace_code(ctx, code);
 }
 
-static void trace_edge(gc2_trace* tr, pl_val v, bool shared) {
-  ax_assume(!shared || pl_is_nat63(v) || pl_store_owns(tr->store, v),
-            "gc2 object references an actor heap");
-  trace_visit(&v, tr);
-}
-
 static void trace_drain(gc2_trace* tr) {
   while (ax_arrlen(tr->todo)) {
     pl_val v = ax_arrpop(tr->todo);
+  descend:
     pl_cell* p = pl_ptr(v);
     bool shared = pl_store_owns(tr->store, v);
     uint32_t cells = pl_hdr_cells(p[0]);
-    size_t available_bytes;
-    if (shared) {
-      gc2_span* sp = NULL;
-      ax_assume(find_slot(tr->store, v, &sp) != NULL, "lost gc2 object");
-      available_bytes = sp->stride;
-    } else {
-      available_bytes = heap_end(tr, pl_addr(v)) - pl_addr(v);
-    }
-    ax_assume(cells && cells <= available_bytes / sizeof(pl_cell),
-              "invalid object size during gc2");
     uint32_t first = 0, count = 0;
     switch (pl_hdr_kind(p[0])) {
     case PL_K_NAT:
@@ -732,8 +844,14 @@ static void trace_drain(gc2_trace* tr) {
       ax_abort("invalid kind during gc2");
     }
     ax_assume(first <= cells && count <= cells - first, "invalid gc2 fields");
-    for (uint32_t i = 0; i < count; i++)
-      trace_edge(tr, (pl_val)p[first + i], shared);
+    /* Following the last child directly preserves LIFO order. */
+    if (count) {
+      for (uint32_t i = 0; i + 1 < count; i++)
+        trace_edge(tr, (pl_val)p[first + i], shared);
+      v = (pl_val)p[first + count - 1];
+      if (trace_mark(tr, v, shared))
+        goto descend;
+    }
   }
 }
 
@@ -741,9 +859,6 @@ static void mark_world(pl_store* s) {
   struct pl_gc2* g = s->gc2;
   gc2_trace tr = {.store = s};
   g->stats.live_bytes = 0;
-  for (gc2_span* sp = g->spans; sp; sp = sp->next)
-    for (uint32_t i = 0; i < sp->count; i++)
-      sp->slots[i].marked = false;
   for (pl_heap* h = s->heaps; h; h = h->gc2_next)
     ax_arrpush(tr.heaps, ((gc2_range){(uintptr_t)h->from, (uintptr_t)h->free}));
   tr.nheaps = (size_t)ax_arrlen(tr.heaps);
@@ -819,7 +934,6 @@ retry:
   /* No mutator can own save_mu/mu now. Follow the store's lock order. */
   pl_store_save_lock(s);
   pl_store_lock(s);
-  GC2_LOCK(&g->mu);
   mark_world(s);
   size_t n = 0;
   for (gc2_span* sp = g->spans; sp; sp = sp->next)
@@ -837,15 +951,11 @@ retry:
   __atomic_store_n(&g->requested, false, __ATOMIC_RELEASE);
 #ifdef ENKI_WASM
   while (g->work_n)
-    sweep_span(s, g->work[--g->work_n]);
-  free(g->work);
-  g->work = NULL;
-  g->sweeping = false;
+    sweep_next(s);
 #else
-  g->sweeping = true;
-  pthread_cond_signal(&g->cv);
+  if (g->work_n)
+    pthread_cond_signal(&g->cv);
 #endif
-  GC2_UNLOCK(&g->mu);
   pl_store_unlock(s);
   pl_store_save_unlock(s);
   GC2_LOCK(&g->world_mu);
@@ -868,19 +978,19 @@ bool pl_store_gc_poll(pl_store* s) {
 
 void pl_store_gc_set_threshold(pl_store* s, size_t bytes) {
   struct pl_gc2* g = s->gc2;
-  GC2_LOCK(&g->mu);
+  pl_store_lock(s);
   g->threshold = bytes;
   g->budget = bytes > g->stats.live_bytes ? bytes : g->stats.live_bytes;
   if (bytes && g->allocated_since >= g->budget)
     pl_store_gc_request(s);
-  GC2_UNLOCK(&g->mu);
+  pl_store_unlock(s);
 }
 
 pl_gc2_stats pl_store_gc_stats(pl_store* s) {
   struct pl_gc2* g = s->gc2;
-  GC2_LOCK(&g->mu);
+  pl_store_lock(s);
   pl_gc2_stats stats = g->stats;
-  stats.sweeping = g->sweeping;
-  GC2_UNLOCK(&g->mu);
+  stats.sweeping = g->work_n != 0;
+  pl_store_unlock(s);
   return stats;
 }

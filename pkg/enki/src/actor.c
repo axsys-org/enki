@@ -9,6 +9,9 @@
 #include <time.h>
 #ifndef ENKI_WASM
 #include <pthread.h>
+#if defined(__linux__) && defined(_GNU_SOURCE)
+#include <sched.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -1158,6 +1161,12 @@ static void* er_mt_worker_main(void* arg) {
 
 static uint32_t er_default_worker_count(void) {
   long n = sysconf(_SC_NPROCESSORS_ONLN);
+#if defined(__linux__) && defined(_GNU_SOURCE)
+  /* Workers inherit the caller's CPU mask, which can exclude online CPUs. */
+  cpu_set_t allowed;
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0)
+    n = CPU_COUNT(&allowed);
+#endif
   if (n < 2)
     return 2;
   if (n > UINT32_MAX)

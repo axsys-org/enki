@@ -1,6 +1,9 @@
 #include "test.h"
 #include "plan/rplan.h"
 #include <limits.h>
+#if defined(__linux__) && defined(_GNU_SOURCE)
+#include <sched.h>
+#endif
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -368,6 +371,26 @@ TEST(actor, send_to_self_then_recv) {
   run_self_ping(rt.store, 0);
   test_rt_free(&rt);
 }
+
+#if defined(__linux__) && defined(_GNU_SOURCE)
+TEST(actor, mt_default_workers_follow_affinity) {
+  cpu_set_t saved, one;
+  ASSERT_EQ(sched_getaffinity(0, sizeof(saved), &saved), 0);
+  int cpu = sched_getcpu();
+  ASSERT(cpu >= 0 && cpu < CPU_SETSIZE);
+  CPU_ZERO(&one);
+  CPU_SET(cpu, &one);
+  test_rt rt = test_rt_new();
+  er_scheduler* sys = er_scheduler_new(rt.store, (er_config){0});
+  ASSERT_EQ(sched_setaffinity(0, sizeof(one), &one), 0);
+  er_mt_executor* ex = er_mt_executor_new(sys, (er_mt_config){0});
+  ASSERT_EQ(sched_setaffinity(0, sizeof(saved), &saved), 0);
+  ASSERT_EQ(ex->workers, 2);
+  er_mt_executor_free(ex);
+  er_scheduler_free(sys);
+  test_rt_free(&rt);
+}
+#endif
 
 TEST(actor, mt_multiple_actors_halt) {
   test_rt rt = test_rt_new();

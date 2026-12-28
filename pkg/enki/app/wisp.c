@@ -24,7 +24,7 @@
 #ifndef ENKI_WASM
 #include "enki/bundle.h"
 #endif
-#include "enki/wisp.h"
+#include "../src/wisp_internal.h"
 #include "plan/build.h"
 #include "plan/eval.h"
 #include "plan/nat.h"
@@ -427,7 +427,7 @@ static en_env_entry* boot_load_module(boot_ctx* ctx, const char* mod_c) {
   }
 
   boot_env_free(ctx, w->env);
-  w->env = NULL; /* modules load in an empty environment */
+  en_wisp_set_env(w, NULL); /* modules load in an empty environment */
   char* cur_c = text_c;
   while (!boot_eat(&cur_c)) {
     pl_val form = en_wisp_parse(w, &cur_c);
@@ -488,7 +488,7 @@ static bool boot_process_file(boot_ctx* ctx, const char* mod_c) {
   boot_env_free(ctx, w->env);
   boot_env_free(ctx, old_env);
   boot_env_free(ctx, mod_env);
-  w->env = merged;
+  en_wisp_set_env(w, merged);
   ctx->tmp_env_s = env_mark;
   en_root_pop(w, mark);
   return true;
@@ -523,7 +523,7 @@ static bool boot_run_function(boot_ctx* ctx, pl_val fun, int argc,
   en_env_entry* old_env = w->env;
   size_t env_mark = ctx->tmp_env_s;
   boot_env_root_push(ctx, old_env);
-  w->env = NULL;
+  en_wisp_set_env(w, NULL);
   w->t->rplan_f = true; /* runRepl runs the program in RPLAN mode */
 
   size_t mark = en_root_mark(w);
@@ -541,7 +541,7 @@ static bool boot_run_function(boot_ctx* ctx, pl_val fun, int argc,
   er_drive_status ds = er_mt_executor_drive(exec, w->self);
   er_mt_executor_free(exec);
   en_root_pop(w, mark);
-  w->env = old_env;
+  en_wisp_set_env(w, old_env);
   ctx->tmp_env_s = env_mark;
   if (ds != ER_DRIVE_DONE) {
     boot_emitf(2, "wisp: runtime error: %s\n",
@@ -583,7 +583,7 @@ static bool boot_run_function(boot_ctx* ctx, pl_val fun, int argc,
 static bool boot_load_assembly(boot_ctx* ctx, const char* mod_c,
                                const char* fn_c, int argc, char** argv) {
   en_wisp* w = ctx->w;
-  w->env = NULL;
+  en_wisp_set_env(w, NULL);
 
   pl_store* store = pl_heap_store(w->t->heap);
   bool silo_root_f =
@@ -813,7 +813,7 @@ static int boot_bundle_run(int argc, char** argv, const en_bundle* bundle) {
     return 126;
   }
   pl_heap* heap = pl_heap_new(BOOT_HEAP_CELLS, store);
-  en_wisp* w = en_wisp_new(heap);
+  en_wisp* w = en_wisp_new_managed(heap);
   if (w == NULL) {
     fprintf(stderr, "enki: out of memory\n");
     pl_heap_free(heap);
@@ -1056,7 +1056,7 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
     }
   }
   pl_heap* heap = pl_heap_new(BOOT_HEAP_CELLS, store);
-  en_wisp* w = en_wisp_new(heap);
+  en_wisp* w = en_wisp_new_managed(heap);
   if (w == NULL) {
     fprintf(stderr, "wisp: oom\n");
     pl_heap_free(heap);

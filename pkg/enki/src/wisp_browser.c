@@ -467,7 +467,7 @@ static int browser_run(const char* src_dir_c, browser_invoke_fn invoke,
     goto cleanup;
   }
   heap = pl_heap_new(BOOT_HEAP_CELLS, store);
-  w = en_wisp_new(heap);
+  w = en_wisp_new_managed(heap);
   if (w == NULL) {
     buf_append(&g_browser.error_buf, (const uint8_t*)"wisp: oom\n", 10);
     goto cleanup;
@@ -593,14 +593,14 @@ static bool browser_run_direct_application(boot_ctx* ctx, size_t call_mark,
   en_env_entry* old_env = w->env;
   size_t env_mark = ctx->tmp_env_s;
   boot_env_root_push(ctx, old_env);
-  w->env = NULL;
+  en_wisp_set_env(w, NULL);
   w->t->rplan_f = false;
 
   pl_thread_start_apply(w->t, w->tmp_v[call_mark], argc,
                         &w->tmp_v[call_mark + 1]);
   er_drive_status ds = w->exec != NULL ? er_mt_executor_drive(w->exec, w->self)
                                        : er_scheduler_drive(w->sched, w->self);
-  w->env = old_env;
+  en_wisp_set_env(w, old_env);
   ctx->tmp_env_s = env_mark;
   if (ds != ER_DRIVE_DONE) {
     boot_emitf(2, "wisp: runtime error: %s\n",
@@ -620,7 +620,7 @@ static bool browser_invoke_jplan(boot_ctx* ctx, void* data) {
   size_t mark = en_root_mark(w);
   size_t argc = browser_push_jplan_args(w, args);
 
-  w->env = NULL;
+  en_wisp_set_env(w, NULL);
   w->t->rplan_f = false;
   const char* module_c =
       args->action == NULL ? "jplan-demo" : "jplan-demo-dispatch";

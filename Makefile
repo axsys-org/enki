@@ -355,7 +355,7 @@ FORMAT_FILES := $(HEADERS) $(AXSYS_SRCS) $(PLAN_SRCS) $(ENKI_SRCS) $(APP_SRCS) \
 	$(UNIT_SRCS) $(TSAN_UNIT_SRCS) $(PROPERTY_SRCS) $(FUZZ_SRCS) \
 	$(VENDOR_THEFT_DIR)/theft.h $(VENDOR_THEFT_DIR)/theft.c \
 	tests/support/fff.h tests/support/test.h tests/support/test_plan.h \
-	tests/support/test_http_server.h
+	tests/support/test_eval.h tests/support/test_http_server.h
 
 FUZZ_CFLAGS := -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
 FUZZ_ARGS ?= $(FUZZ_DIR)/corpus -max_total_time=10
