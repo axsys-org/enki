@@ -1,4 +1,4 @@
-#include "enki/wisp.h"
+#include "wisp_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,8 +40,29 @@ static pl_val en_local_nam(en_wisp* w, const en_local* l) {
   return w->tmp_v[l->nam_i];
 }
 
+typedef struct {
+  pl_val key, value;
+  bool macro;
+} en_binding;
+
+/* Keep the public en_wisp layout stable for existing embedders. */
+typedef struct {
+  en_wisp wisp;
+  /* Public hosts need a full snapshot. Managed trees queue only new keys. */
+  en_binding* bindings;
+  pl_val tree;
+  bool managed;
+} en_wisp_state;
+
 static void en_wisp_roots(pl_root_visit visit, void* gc_ctx, void* src_ctx) {
-  en_wisp* w = src_ctx;
+  en_wisp_state* state = src_ctx;
+  en_wisp* w = &state->wisp;
+  visit(&state->tree, gc_ctx);
+  for (size_t i = 0; i < ax_arrlenu(state->bindings); i++) {
+    pl_cache_stat_env_roots(w->t, 2);
+    visit(&state->bindings[i].key, gc_ctx);
+    visit(&state->bindings[i].value, gc_ctx);
+  }
   for (en_env_entry* e = w->env; e != NULL; e = e->next) {
     pl_cache_stat_env_roots(w->t, 2);
     visit(&e->key_v, gc_ctx);
@@ -53,33 +74,43 @@ static void en_wisp_roots(pl_root_visit visit, void* gc_ctx, void* src_ctx) {
 
 en_wisp* en_wisp_new(pl_heap* heap) {
   const ax_allocator* a = ax_allocator_system();
-  en_wisp* w = ax_calloc(a, en_wisp, 1);
-  if (w == NULL)
+  en_wisp_state* state = ax_calloc(a, en_wisp_state, 1);
+  if (state == NULL)
     return NULL;
+  en_wisp* w = &state->wisp;
   w->loc_a = a;
   w->heap = heap;
   w->t = pl_thread_new(heap);
   w->tmp_cap = 4096;
   w->tmp_v = malloc(w->tmp_cap * sizeof(pl_val));
   ax_assertf(w->tmp_v != NULL, "oom");
-  pl_gc_add_root_source(heap, en_wisp_roots, w);
+  pl_gc_add_root_source(heap, en_wisp_roots, state);
+  return w;
+}
+
+en_wisp* en_wisp_new_managed(pl_heap* heap) {
+  en_wisp* w = en_wisp_new(heap);
+  if (w)
+    ((en_wisp_state*)w)->managed = true;
   return w;
 }
 
 void en_wisp_free(en_wisp* w) {
   if (w == NULL)
     return;
-  pl_gc_del_root_source(w->heap, en_wisp_roots, w);
+  en_wisp_state* state = (en_wisp_state*)w;
+  pl_gc_del_root_source(w->heap, en_wisp_roots, state);
   en_env_entry* e = w->env;
   while (e != NULL) {
     en_env_entry* next = e->next;
     ax_free(w->loc_a, e);
     e = next;
   }
+  ax_arrfree(state->bindings);
   free(w->msg_c);
   free(w->tmp_v);
   pl_thread_free(w->t);
-  ax_free(w->loc_a, w);
+  ax_free(w->loc_a, state);
 }
 
 [[noreturn]] static void en_fail_fn(en_wisp* w, const char* msg, int line) {
@@ -569,6 +600,18 @@ pl_val en_wisp_parse(en_wisp* w, char** str_c) {
 
 /* ── Environment ───────────────────────────────────────────────────────── */
 
+static void en_clear_bindings(en_wisp_state* state) {
+  if (state->bindings)
+    ax_dshead(state->bindings)->length = 0;
+}
+
+void en_wisp_set_env(en_wisp* w, en_env_entry* env) {
+  en_wisp_state* state = (en_wisp_state*)w;
+  w->env = env;
+  en_clear_bindings(state);
+  state->tree = 0;
+}
+
 en_env_entry* en_wisp_getenv(en_wisp* w, pl_val key) {
   if (!en_is_nat(key)) {
     pl_cache_stat_env_lookup(w->t, 0, false);
@@ -593,6 +636,7 @@ en_env_entry* en_wisp_getenv(en_wisp* w, pl_val key) {
 void en_wisp_putenv(en_wisp* w, pl_val key, bool mac_f, pl_val val) {
   if (!en_is_nat(key))
     en_fail_with_val(w, "bad env key", key);
+  en_wisp_state* state = (en_wisp_state*)w;
   en_env_entry* e = en_wisp_getenv(w, key);
   if (e == NULL) {
     e = ax_calloc(w->loc_a, en_env_entry, 1);
@@ -601,72 +645,95 @@ void en_wisp_putenv(en_wisp* w, pl_val key, bool mac_f, pl_val val) {
     e->key_v = key;
     e->next = w->env;
     w->env = e;
+    if (state->managed && state->tree) {
+      en_binding binding = {key, val, mac_f};
+      ax_arrpush(state->bindings, binding);
+    }
+  } else if (state->managed && state->tree &&
+             (e->val_v != val || e->mac_f != (int)mac_f)) {
+    /* Rebuild in the original insertion order on the next macro call. */
+    en_wisp_set_env(w, w->env);
   }
   e->mac_f = (int)mac_f;
   e->val_v = val;
 }
 
-/*
- * Render the environment as the balanced-ish BST value handed to user
- * macros: node = (key macro|value val left right), empty = 0.
- */
-typedef struct en_env_tmp {
-  en_env_entry* ent;
-  struct en_env_tmp* left;
-  struct en_env_tmp* right;
-} en_env_tmp;
-
-static en_env_tmp* en_env_tmp_put(en_wisp* w, en_env_tmp* root,
-                                  en_env_entry* ent) {
-  if (root == NULL) {
-    en_env_tmp* node = ax_calloc(w->loc_a, en_env_tmp, 1);
-    if (node == NULL)
-      en_fail(w, "oom");
-    node->ent = ent;
-    return node;
+/* Macros can retain old trees. Copy the search path on published trees. */
+static void en_env_insert(en_wisp_state* state, const en_binding* ent,
+                          bool fresh) {
+  size_t nodes = 1;
+  if (!fresh) {
+    pl_val tree = state->tree;
+    while (tree != 0) {
+      pl_cell* node = pl_ptr(tree);
+      int cmp = pl_nat_cmp(ent->key, pl_app_head(node));
+      if (cmp == 0)
+        break;
+      tree = pl_app_args(node)[cmp < 0 ? 2 : 3];
+      nodes++;
+    }
   }
-  int cmp = pl_nat_cmp(ent->key_v, root->ent->key_v);
-  if (cmp < 0)
-    root->left = en_env_tmp_put(w, root->left, ent);
-  else if (cmp > 0)
-    root->right = en_env_tmp_put(w, root->right, ent);
-  else
-    root->ent = ent;
-  return root;
-}
-
-static pl_val en_env_tmp_value(en_wisp* w, en_env_tmp* root) {
-  if (root == NULL)
-    return 0;
-  size_t mark = en_root_mark(w);
-  en_root_push(w, root->ent->mac_f ? MOTE_MACRO : MOTE_VALUE);
-  en_root_push(w, root->ent->val_v);
-  en_root_push(w, en_env_tmp_value(w, root->left));
-  en_root_push(w, en_env_tmp_value(w, root->right));
-  pl_val out = en_app_make(w, root->ent->key_v, 4, &w->tmp_v[mark]);
-  en_root_pop(w, mark);
-  return out;
-}
-
-static void en_env_tmp_free(en_wisp* w, en_env_tmp* root) {
-  if (root == NULL)
-    return;
-  en_env_tmp_free(w, root->left);
-  en_env_tmp_free(w, root->right);
-  ax_free(w->loc_a, root);
+  pl_thread* t = state->wisp.t;
+  pl_gc_reserve(t, nodes * PL_APP_CELLS(4));
+  PL_GC_FORBID(t);
+  pl_val* slot = &state->tree;
+  pl_val args[] = {ent->macro ? MOTE_MACRO : MOTE_VALUE, ent->value, 0, 0};
+  while (*slot != 0) {
+    pl_cell* node = pl_ptr(*slot);
+    int cmp = pl_nat_cmp(ent->key, pl_app_head(node));
+    if (cmp == 0) {
+      /* A prepended binding shadows the old value at the same position. */
+      args[2] = pl_app_args(node)[2];
+      args[3] = pl_app_args(node)[3];
+      break;
+    }
+    if (!fresh) {
+      *slot = pl_mk_app_from(t, pl_app_head(node), 4, pl_app_args(node));
+      node = pl_ptr(*slot);
+    }
+    slot = &pl_app_args(node)[cmp < 0 ? 2 : 3];
+  }
+  *slot = pl_mk_app_from(t, ent->key, 4, args);
+  PL_GC_ALLOW(t);
 }
 
 static pl_val en_env_value(en_wisp* w) {
-  en_env_entry** ents = NULL;
-  for (en_env_entry* e = w->env; e != NULL; e = e->next)
-    ax_arrpush(ents, e);
-  en_env_tmp* root = NULL;
-  for (size_t i = (size_t)ax_arrlen(ents); i > 0; i--)
-    root = en_env_tmp_put(w, root, ents[i - 1]);
-  ax_arrfree(ents);
-  pl_val out = en_env_tmp_value(w, root);
-  en_env_tmp_free(w, root);
-  return out;
+  en_wisp_state* state = (en_wisp_state*)w;
+  if (state->managed && state->tree) {
+    size_t pending = ax_arrlenu(state->bindings);
+    if (!pending)
+      return state->tree;
+    for (size_t i = 0; i < pending; i++)
+      en_env_insert(state, &state->bindings[i], false);
+    en_clear_bindings(state);
+    return state->tree;
+  }
+
+  size_t count = 0;
+  for (en_env_entry* e = w->env; e; e = e->next)
+    count++;
+
+  /* Hosts can replace the list or edit entries directly. Compare rooted
+   * bindings in insertion order without retaining any host list pointers. */
+  size_t cached = ax_arrlenu(state->bindings);
+  if (count < cached)
+    cached = 0;
+  ax_arrsetlen(state->bindings, count);
+  size_t i = count;
+  for (en_env_entry* e = w->env; e; e = e->next) {
+    en_binding* b = &state->bindings[--i];
+    if (i < cached && (b->key != e->key_v || b->value != e->val_v ||
+                       b->macro != (bool)e->mac_f))
+      cached = 0;
+    *b = (en_binding){e->key_v, e->val_v, (bool)e->mac_f};
+  }
+  if (!cached)
+    state->tree = 0;
+  for (i = cached; i < count; i++)
+    en_env_insert(state, &state->bindings[i], !cached);
+  if (state->managed)
+    en_clear_bindings(state);
+  return state->tree;
 }
 
 /* ── Macro expansion / law compilation ─────────────────────────────────── */
@@ -910,7 +977,7 @@ static pl_val en_export(en_wisp* w, size_t sym_s, const pl_val* sym_v) {
   }
   /* keep entries alive: they are spliced into a fresh list */
   en_env_entry* old = w->env;
-  w->env = NULL;
+  en_wisp_set_env(w, NULL);
   for (size_t i = 0; i < sym_s; i++)
     en_wisp_putenv(w, keep[i]->key_v, (bool)keep[i]->mac_f, keep[i]->val_v);
   ax_arrfree(keep);

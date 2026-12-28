@@ -6,7 +6,7 @@
 #include <sys/types.h>
 
 #include "axsys/allocator.h"
-#include "enki/wisp.h"
+#include "../src/wisp_internal.h"
 #include "plan/heap.h"
 #include "plan/store.h"
 
@@ -35,7 +35,7 @@ int main(void) {
   const ax_allocator* loc_a = ax_allocator_system();
   pl_store* store = pl_store_new_mem();
   pl_heap* heap = pl_heap_new((size_t)1 << 21, store);
-  en_wisp* w = en_wisp_new(heap);
+  en_wisp* w = en_wisp_new_managed(heap);
   if (w == NULL) {
     fputs("failed to allocate wisp runtime\n", stderr);
     return 1;

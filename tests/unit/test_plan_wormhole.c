@@ -193,6 +193,50 @@ TEST(wormhole, resource_finalization_and_foreign_pressure) {
   ASSERT_EQ(drops, 2); /* live resources also close at store teardown */
 }
 
+TEST(wormhole, resource_sweep_across_bitmap_groups) {
+  test_rt rt = test_rt_new();
+  unsigned drops[130] = {0};
+  for (unsigned i = 0; i < 130; i++) {
+    pl_val v = pl_mk_resource(rt.t, &worm_type, NULL, 0, count_drop, &drops[i]);
+    if (i == 63 || i == 64 || i == 129)
+      pl_vpush(rt.t, v);
+  }
+  collect_shared(rt.store);
+  collect_shared(rt.store);
+  for (unsigned i = 0; i < 130; i++)
+    ASSERT_EQ(drops[i], i == 63 || i == 64 || i == 129 ? 0 : 1);
+  rt.t->vsp = 0;
+  collect_shared(rt.store);
+  test_rt_free(&rt);
+  for (unsigned i = 0; i < 130; i++)
+    ASSERT_EQ(drops[i], 1);
+}
+
+TEST(wormhole, mixed_slab_reuses_resource_slot) {
+  test_rt rt = test_rt_new();
+  unsigned drops = 0;
+  pl_vpush(rt.t, worm(rt.t)); /* ordinary object in the same size class */
+  pl_val first = pl_mk_resource(rt.t, &worm_type, NULL, 0, count_drop, &drops);
+  pl_store_gc_charge(rt.store, first, 1024);
+  collect_shared(rt.store);
+  ASSERT_EQ(drops, 1);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).external_bytes, 0);
+
+  pl_val next = pl_mk_resource(rt.t, &worm_type, NULL, 0, count_drop, &drops);
+  ASSERT_EQ(next, first);
+  pl_vpush(rt.t, next);
+  pl_store_gc_charge(rt.store, next, 2048);
+  collect_shared(rt.store);
+  ASSERT_EQ(drops, 1);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).external_bytes, 2048);
+  rt.t->vsp = 1;
+  collect_shared(rt.store);
+  ASSERT_EQ(drops, 2);
+  ASSERT_EQ(pl_store_gc_stats(rt.store).external_bytes, 0);
+  test_rt_free(&rt);
+  ASSERT_EQ(drops, 2);
+}
+
 TEST(wormhole, resource_rollback_queues_finalizer_once) {
   test_rt rt = test_rt_new();
   unsigned drops = 0;

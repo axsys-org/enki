@@ -12,6 +12,18 @@
 
 char* pl_nat_decimal(const ax_allocator* a, pl_val v, size_t* out_len);
 
+/* pl_heap is public and its allocation fast paths are inlined by callers. */
+typedef struct {
+  pl_heap heap;
+  bool release_pending;
+} pl_heap_state;
+
+static inline pl_heap_state* pl_heap_private(pl_heap* h) {
+  return (pl_heap_state*)h;
+}
+
+void pl_gc_release_unused(pl_heap* h);
+
 /* Native law entry must preserve the evaluator's optional enter hook. */
 bool pl_enter_hook_active(void);
 

@@ -497,6 +497,7 @@ TEST(gc, values_survive_collection) {
   pl_vpush(t, row);
   size_t slot = t->vsp - 1;
 
+  size_t capacity = rt.heap->cells;
   /* churn enough garbage to force several collections */
   for (int i = 0; i < 100000; i++) {
     pl_gc_reserve(t, PL_APP_CELLS(2));
@@ -504,6 +505,10 @@ TEST(gc, values_survive_collection) {
     (void)pl_mk_app_from(t, 0, 2, args);
   }
   pl_gc_collect_now(t);
+  ASSERT_EQ(rt.heap->cells, capacity);
+  ASSERT_EQ(pl_gc_live_cells(rt.heap), PL_APP_CELLS(2));
+  pl_gc_trim(t);
+  ASSERT_LT(rt.heap->cells, capacity);
 
   pl_val moved = t->vstack[slot];
   pl_cell* p = pl_as(PL_TAG_APP, moved);

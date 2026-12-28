@@ -60,7 +60,8 @@ pl_val en_wisp_thunk(en_wisp* w, pl_val v);
 pl_val en_wisp_eval(en_wisp* w, pl_val v);
 char* en_wisp_print(en_wisp* w, pl_val v, size_t* out_s);
 
-/* Environment access (used by the boot driver). */
+/* Replacing the list leaves ownership of the old list with the caller. */
+void en_wisp_set_env(en_wisp* w, en_env_entry* env);
 en_env_entry* en_wisp_getenv(en_wisp* w, pl_val key);
 void en_wisp_putenv(en_wisp* w, pl_val key, bool mac_f, pl_val val);
 
