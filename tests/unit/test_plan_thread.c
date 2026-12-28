@@ -1,6 +1,6 @@
 #include "test.h"
 
-#include "test_plan.h"
+#include "test_eval.h"
 #include "../../pkg/plan/src/internal.h"
 
 /*
@@ -15,17 +15,6 @@
  * test_plan_eval.c.
  */
 
-/* A lazy thunk whose body expr runs under an empty (1-slot) env. */
-static pl_val test_thunk(pl_thread* t, pl_val expr) {
-  size_t base = t->vsp;
-  pl_vpush(t, expr);
-  pl_gc_reserve(t, PL_ENV_CELLS(1) + PL_THUNK_CELLS);
-  pl_val env = pl_mk_env(t, 1);
-  pl_val out = pl_mk_thunk(t, env, t->vstack[base]);
-  t->vsp = base;
-  return out;
-}
-
 /* A thunk computing ((K (K 7 8)) 9) -> 7, K x y = x.  Body code:
  * (0 (0 (0 K) (0 (0 (0 K) 7) 8)) 9); nats are literals (maxArg 0). */
 static pl_val test_k_thunk(pl_thread* t) {
@@ -35,18 +24,6 @@ static pl_val test_k_thunk(pl_thread* t) {
   pl_vpush(t, test_app2(t, 0, t->vstack[base + 1], 8));
   pl_vpush(t, test_app2(t, 0, t->vstack[base], t->vstack[base + 2]));
   pl_val expr = test_app2(t, 0, t->vstack[base + 3], 9);
-  t->vsp = base;
-  return test_thunk(t, expr);
-}
-
-/* A thunk that raises PLAN_EXN(code) when forced: P66 % ("Throw" code). */
-static pl_val test_throwing(pl_thread* t, uint64_t code) {
-  size_t base = t->vsp;
-  pl_val args[1] = {code};
-  pl_vpush(t, test_app(t, ax_s5('T', 'h', 'r', 'o', 'w'), 1, args));
-  pl_vpush(t, test_app1(t, 0, t->vstack[base])); /* (0 row) literal */
-  pl_vpush(t, test_app1(t, 0, test_p66(t)));     /* (0 P66)         */
-  pl_val expr = test_app2(t, 0, t->vstack[base + 2], t->vstack[base + 1]);
   t->vsp = base;
   return test_thunk(t, expr);
 }

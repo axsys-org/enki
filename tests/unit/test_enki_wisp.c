@@ -32,10 +32,13 @@ static void fix_free(wisp_fixture* f) {
   pl_store_free(f->store);
 }
 
+static pl_val eval_form(en_wisp* w, const char* text) {
+  char* cur = (char*)text;
+  return en_wisp_eval(w, en_wisp_parse(w, &cur));
+}
+
 static char* eval_str(wisp_fixture* f, const char* src) {
-  char* cur = (char*)src;
-  pl_val form = en_wisp_parse(f->w, &cur);
-  pl_val out = en_wisp_eval(f->w, form);
+  pl_val out = eval_form(f->w, src);
   out = en_run_nf(f->w, out);
   return en_wisp_print(f->w, out, NULL);
 }
@@ -106,9 +109,8 @@ TEST(wisp, macros_expand) {
   fix_free(&f);
 }
 
-static pl_val macro_form(en_wisp* w, const char* text) {
-  char* cur = (char*)text;
-  return en_wisp_eval(w, en_wisp_parse(w, &cur));
+static void define_env_macro(en_wisp* w) {
+  eval_form(w, "(#macro m (#law \"m\" (m e x) (1 e)))");
 }
 
 static void check_macro_snapshots(wisp_fixture f) {
@@ -119,15 +121,15 @@ static void check_macro_snapshots(wisp_fixture f) {
   /* Return the environment as a quoted value. The first binding remains
    * the root, even when later names sort before it. */
   en_wisp_putenv(w, 'k', false, 42);
-  macro_form(w, "(#macro m (#law \"m\" (m e x) (1 e)))");
+  define_env_macro(w);
   size_t mark = en_root_mark(w);
-  en_root_push(w, macro_form(w, "(m 0)"));
+  en_root_push(w, eval_form(w, "(m 0)"));
   pl_gc_collect_now(w->t);
-  pl_val again = macro_form(w, "(m 0)");
+  pl_val again = eval_form(w, "(m 0)");
   ASSERT_EQ(again, w->tmp_v[mark]);
   en_wisp_putenv(w, 'a', false, 7);
   en_wisp_putenv(w, 'z', false, 8);
-  en_root_push(w, macro_form(w, "(m 0)"));
+  en_root_push(w, eval_form(w, "(m 0)"));
   pl_gc_collect_now(w->t);
   pl_cell* old = pl_as(PL_TAG_APP, w->tmp_v[mark]);
   pl_cell* tree = pl_as(PL_TAG_APP, w->tmp_v[mark + 1]);
@@ -145,11 +147,11 @@ static void check_macro_snapshots(wisp_fixture f) {
   ASSERT_EQ(pl_app_head(pl_ptr(pl_app_args(right)[3])), 'z');
 
   en_wisp_putenv(w, 'k', false, 99);
-  pl_val changed = macro_form(w, "(m 0)");
+  pl_val changed = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_args(pl_ptr(changed))[1], 99);
   ASSERT_EQ(pl_app_args(pl_ptr(w->tmp_v[mark]))[1], 42);
-  macro_form(w, "(#export m k)");
-  pl_val exported = macro_form(w, "(m 0)");
+  eval_form(w, "(#export m k)");
+  pl_val exported = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_head(pl_ptr(exported)), 'm');
   ASSERT_EQ(pl_app_args(pl_ptr(exported))[3], 0);
   en_root_pop(w, mark);
@@ -170,26 +172,26 @@ TEST(wisp, managed_environment_pending_edits) {
   if (setjmp(w->errjmp) != 0)
     FAIL_TEST("wisp error: %s", w->msg_c);
 
-  macro_form(w, "(#macro m (#law \"m\" (m e x) (1 e)))");
-  en_root_push(w, macro_form(w, "(m 0)"));
+  define_env_macro(w);
+  en_root_push(w, eval_form(w, "(m 0)"));
   en_wisp_putenv(w, 'a', false, en_string_nat(w, "moving binding"));
   pl_gc_collect_now(w->t);
-  pl_val tree = macro_form(w, "(m 0)");
+  pl_val tree = eval_form(w, "(m 0)");
   pl_cell* a = pl_ptr(pl_app_args(pl_ptr(tree))[2]);
   ASSERT_EQ(pl_app_args(a)[1], en_wisp_getenv(w, 'a')->val_v);
   ASSERT_EQ(pl_app_args(pl_ptr(w->tmp_v[0]))[2], 0);
 
   en_wisp_putenv(w, 'b', false, 7);
   en_wisp_putenv(w, 'b', true, 8);
-  tree = macro_form(w, "(m 0)");
+  tree = eval_form(w, "(m 0)");
   a = pl_ptr(pl_app_args(pl_ptr(tree))[2]);
   pl_cell* b = pl_ptr(pl_app_args(a)[3]);
   ASSERT_EQ(pl_app_args(b)[1], 8);
   ASSERT_EQ(pl_app_args(b)[0], pl_app_args(pl_ptr(tree))[0]);
 
   en_wisp_putenv(w, 'z', false, 9);
-  macro_form(w, "(#export m)");
-  tree = macro_form(w, "(m 0)");
+  eval_form(w, "(#export m)");
+  tree = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_args(pl_ptr(tree))[2], 0);
   ASSERT_EQ(pl_app_args(pl_ptr(tree))[3], 0);
   fix_free(&f);
@@ -203,15 +205,15 @@ TEST(wisp, direct_environment_replacement) {
 
   en_wisp* other = en_wisp_new(f.heap);
   en_wisp_putenv(w, 'k', false, 42);
-  macro_form(w, "(#macro m (#law \"m\" (m e x) (1 e)))");
-  en_root_push(w, macro_form(w, "(m 0)"));
+  define_env_macro(w);
+  en_root_push(w, eval_form(w, "(m 0)"));
 
   other->env = w->env;
   w->env = NULL;
   en_wisp_putenv(w, 'k', false, 55);
-  macro_form(w, "(#macro m (#law \"m\" (m e x) (1 e)))");
+  define_env_macro(w);
   pl_gc_collect_now(w->t);
-  pl_val tree = macro_form(w, "(m 0)");
+  pl_val tree = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_args(pl_ptr(tree))[1], 55);
   ASSERT_EQ(pl_app_args(pl_ptr(w->tmp_v[0]))[1], 42);
 
@@ -219,7 +221,7 @@ TEST(wisp, direct_environment_replacement) {
   w->env = other->env;
   other->env = swap;
   en_wisp_free(other);
-  tree = macro_form(w, "(m 0)");
+  tree = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_args(pl_ptr(tree))[1], 42);
   fix_free(&f);
 }
@@ -231,27 +233,27 @@ TEST(wisp, direct_binding_edits) {
     FAIL_TEST("wisp error: %s", w->msg_c);
 
   en_wisp_putenv(w, 'k', false, 42);
-  macro_form(w, "(#macro m (#law \"m\" (m e x) (1 e)))");
+  define_env_macro(w);
   en_env_entry* entry = en_wisp_getenv(w, 'k');
-  en_root_push(w, macro_form(w, "(m 0)"));
+  en_root_push(w, eval_form(w, "(m 0)"));
   entry->val_v = 55;
-  pl_val tree = macro_form(w, "(m 0)");
+  pl_val tree = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_args(pl_ptr(tree))[1], 55);
   en_root_push(w, tree);
   pl_gc_collect_now(w->t);
   entry->mac_f = 1;
-  tree = macro_form(w, "(m 0)");
+  tree = eval_form(w, "(m 0)");
   ASSERT_NEQ(pl_app_args(pl_ptr(tree))[0], pl_app_args(pl_ptr(w->tmp_v[1]))[0]);
   ASSERT_EQ(pl_app_args(pl_ptr(w->tmp_v[0]))[1], 42);
   entry->key_v = 'z';
-  tree = macro_form(w, "(m 0)");
+  tree = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_head(pl_ptr(tree)), 'z');
   ASSERT_NULL(en_wisp_getenv(w, 'k'));
   ASSERT_EQ(en_wisp_getenv(w, 'z'), entry);
 
   en_wisp_putenv(w, 'a', false, 73);
   w->env->key_v = 'z';
-  tree = macro_form(w, "(m 0)");
+  tree = eval_form(w, "(m 0)");
   ASSERT_EQ(pl_app_args(pl_ptr(tree))[1], 73);
   ASSERT_EQ(pl_app_args(pl_ptr(tree))[3], 0);
   ASSERT_EQ(en_wisp_getenv(w, 'z')->val_v, 73);

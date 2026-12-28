@@ -154,40 +154,6 @@ baseline checkout and compile with `CFLAGS=-DBENCH_GC2_BASELINE` for the arena
 comparison. Startup, teardown, and checksum traversal are outside timings.
 Raw samples and methodology are in `tests/perf/gc2-results.json`.
 
-### Comparing Reaver boot and GC2
-
-On Linux, keep the two builds in separate directories. Build both Wisp and
-`perf-binaries` with the same flags. From the Enki root, run e.g.
-
-```sh
-python3 tools/bench-runtime.py --cpu 6 --cpu 15 --output timings.jsonl \
-  --before "$OLD/bin/wisp" "$OLD/tests/perf/bench_gc2" \
-  --after "$NEW/bin/wisp" "$NEW/tests/perf/bench_gc2"
-```
-
-Choose CPUs from your allowed mask. Each runs separately. For a noise check,
-pass the same binaries twice. The output file must be new. Use a local tmpfs
-for TMPDIR when comparing warm boots. Each launch gets an empty snapshot
-directory and uses a private compiler cache warmed per build. Boot includes
-process startup and snapshot creation. The runner checks both output streams
-and requires a nonempty snapshot. GC2 allocates 500,000 objects per round
-with 10% live. Two rounds establish the live set and backing spans. Each
-process contributes the median of the next 15 allocation plus full collection
-times. Separate phase medians need not sum to the combined median. The
-driver checks the live chain after every collection.
-
-Block zero warms both builds. Subsequent blocks alternate ABBA and BAAB.
-Each block compares the geometric means of the two builds' times. The
-reported change is the median block ratio minus one, so negative is faster.
-It can differ from the ratio of the two displayed process medians. MAD reports
-the median absolute deviation of block ratios divided by their median. The
-order-statistic interval targets at least 95% coverage for independent
-blocks. Sustained system load can correlate blocks. Treat intervals spanning
-zero as inconclusive and repeat on a quiet host if precision matters.
-The runner waits briefly for each core to be idle before a block and flags
-timeouts. All samples, including warmups and busy blocks, are logged with
-process CPU times, faults, context switches and individual GC phases.
-
 ## Quickstart
 
 Enter the reproducible shell:
@@ -767,6 +733,7 @@ git -C build/sljit-src checkout 39c508d1b8fbae332d60c7450db20236913089da
 make BUILD_TYPE=release SLJIT_DIR="$PWD/build/sljit-src" \
   build/release-sljit/bin/wisp \
   build/release-sljit/tests/unit/test_plan_eval \
+  build/release-sljit/tests/unit/test_plan_numeric \
   build/release-sljit/tests/unit/test_plan_thread \
   build/release-sljit/tests/perf/bench_jit
 ```
@@ -775,8 +742,7 @@ Use the normal development environment for Enki's other dependencies. The
 `-sljit` build-directory suffix is automatic unless `BUILD_DIR` is supplied.
 The external SLJIT source is compiled separately from the project's warning
 policy. On Apple Silicon its allocator uses MAP_JIT and per-thread write
-protection; other platforms use its W^X allocator. Only macOS arm64 has been
-measured for this experiment.
+protection; other platforms use its W^X allocator.
 
 Native execution is enabled when `PL_JIT` is unset or set to `1`.
 `PL_JIT=0` disables it and keeps the bytecode interpreter; other explicit
@@ -812,35 +778,12 @@ instruction. Lazy branches check only the selected result. Unpin proxies use
 the runtime's acquire-load resolution. Force/DeepSeq/Equal retain runtime
 normalization and structural comparison for nonterminal values.
 
-The interpreter can build a unary row with a small natural head and a stack
-slot argument in one dispatch, even with `PL_BATCH=0`. It reserves space for
-one row and reloads the rooted argument after any collection. If the slot
-could read the head itself or either push needs stack growth, it executes
-the original instructions.
-
-The interpreter can read two operands directly for Add, Sub and Cmp followed
-by a branch. The first operand is a stack slot and the second is a slot or
-an immediate small natural. A private overlay changes only the first dispatch.
-The decoder distinguishes literal operands from stack slots for Add and Sub.
-A comparison with a small literal can jump directly to one of three arms
-when all targets are forward.
-
-If an Add or Sub supplies the last argument to a one- or two-argument
-local tail call, the interpreter writes the result directly into the reused
-frame. For two arguments it moves the first argument before storing the
-result. Both paths use the same tail jump and backedge fuel check. The
-overlay preserves interior branch targets and the original code for JIT exits.
-When fuel or stack room is low, a slot depends on the first push, an operand
-needs evaluation or the sum overflows, execution resumes at the original
-push. Backward branches still charge their own fuel step. This optimization
-also runs with construction batching disabled (`PL_BATCH=0`).
-
-SLJIT fuses two pushes (slot then slot or literal) with direct-nat Add or Sub,
-or with Cmp followed by a forward three-way branch. It checks both pushes
-before committing the operation. A failed guard resumes at the first push.
-The interpreter handles resumes inside the sequence, and an incoming branch
-to an interior instruction prevents fusion. A tail block can copy the last
-argument straight from the cached top.
+The interpreter can fuse unary application construction and arithmetic
+on stack slots even with `PL_BATCH=0`. The dispatch overlay preserves the
+original bytecode for branches and resumes. Fused instructions check fuel,
+stack space, operand readiness and overflow before committing. Backward
+branches still charge fuel. SLJIT skips fusion when a branch enters the
+middle of the sequence.
 
 A backward local tail transfer establishes the exact number of arguments.
 For one to three arguments, SLJIT can keep them in registers across a loop
@@ -881,6 +824,7 @@ Correctness checks (repeat with debug/GC_STRESS and UBSan build directories):
 ```sh
 env -u PL_JIT -u PL_JIT_THRESHOLD build/release-sljit/tests/unit/test_plan_eval
 PL_JIT=1 PL_JIT_THRESHOLD=1 build/release-sljit/tests/unit/test_plan_eval
+PL_JIT=1 PL_JIT_THRESHOLD=1 build/release-sljit/tests/unit/test_plan_numeric
 PL_JIT=1 PL_JIT_THRESHOLD=1 build/release-sljit/tests/unit/test_plan_thread
 PL_JIT=0 build/release-sljit/tests/unit/test_plan_eval
 ```

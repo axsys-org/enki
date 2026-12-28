@@ -1,5 +1,5 @@
 #include "test.h"
-#include "test_plan.h"
+#include "test_eval.h"
 #include "../../pkg/plan/src/batch.h"
 #include "../../pkg/plan/src/jit.h"
 
@@ -8,39 +8,23 @@ static bool batching_enabled(void) {
   return v == NULL || strcmp(v, "0") != 0;
 }
 
-static pl_code* decode(pl_thread* t, const pl_val* ops, size_t n) {
-  return pl_bytecode_from_val(test_app(t, 0, n, ops));
-}
-
 TEST(batch, unary_slot_keeps_moving_argument_and_head_alias) {
   for (unsigned alias = 0; alias < 2; alias++) {
     test_rt rt = test_rt_new();
     pl_thread* t = rt.t;
     pl_val ops[] = {OP_PUSH_VAR, 1,         OP_PUSH_LIT, 42,    OP_PUSH_SLOT,
                     alias,       OP_MK_APP, 1,           OP_RET};
-    pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+    pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
     ASSERT_NOT_NULL(c);
     ASSERT_EQ(c->nbatches, 0);
     ASSERT_EQ(c->ops[2], OP_PUSH_LIT);
 #ifndef PL_CACHE_STATS
     ASSERT_EQ(pl_batch_ops(c)[2], OP_LIT_SLOT_APP);
 #endif
-    pl_vpush(t, pl_pin(t, test_law(t, 1, 0, 0)));
-    char error[192];
-    ASSERT(
-        pl_store_save_root(rt.store, t->vstack[0], NULL, error, sizeof error));
-    pl_pin_set_code(pl_ptr(t->vstack[0]), c);
-#ifdef PL_SLJIT
-    pl_op_t* native = c->jit_ops;
-    c->jit_ops = NULL;
-#endif
+    test_code_pin(&rt, 1, c);
+    pl_jit_free(c);
     pl_vpush(t, test_app1(t, 0, 777));
-    pl_vpush(t, t->vstack[0]);
-    pl_vpush(t, t->vstack[1]);
-    pl_gc_reserve(t, PL_THKE_CELLS(2));
-    pl_val call = pl_mk_thke(t, PL_BAN_FAST, 2, t->vstack + 2);
-    t->vsp = 2;
-    pl_thread_start(t, call);
+    test_start_call1(t, t->vstack[0], t->vstack[1]);
     (void)pl_bump(t, pl_gc_headroom(t));
     ASSERT_EQ(pl_thread_run(t, 100), PL_RUN_DONE);
     pl_gc_collect_now(t);
@@ -49,9 +33,6 @@ TEST(batch, unary_slot_keeps_moving_argument_and_head_alias) {
     ASSERT_EQ(pl_app_head(row), 42);
     ASSERT_EQ(pl_app_need(row), 0);
     ASSERT_EQ(pl_app_args(row)[0], alias ? 42 : t->vstack[1]);
-#ifdef PL_SLJIT
-    c->jit_ops = native;
-#endif
     pl_pin_set_code(pl_ptr(t->vstack[0]), NULL);
     pl_bytecode_free(c);
     test_rt_free(&rt);
@@ -76,39 +57,22 @@ TEST(batch, slot_arithmetic_after_construction_preserves_fuel) {
                   OP_CALL_KNOWN, 2,
                   t->vstack[0],  ax_s3('S', 'u', 'b'),
                   OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   ASSERT(c->batches[0].slot_math);
   ASSERT_EQ(c->batches[0].slot_rows, 0);
   ASSERT_EQ(c->batches[0].end, 18);
   ASSERT_EQ(pl_batch_ops(c)[14], OP_SLOT_SUB_LIT);
-  pl_vpush(t, pl_pin(t, test_law(t, 1, 0, 0)));
-  char error[192];
-  ASSERT(pl_store_save_root(rt.store, t->vstack[1], NULL, error, sizeof error));
-  pl_pin_set_code(pl_ptr(t->vstack[1]), c);
-#ifdef PL_SLJIT
-  pl_op_t* native = c->jit_ops;
-  c->jit_ops = NULL;
-#endif
+  test_code_pin(&rt, 1, c);
+  pl_jit_free(c);
   pl_op_t* overlay = c->batch_ops;
   for (unsigned fuel = 2; fuel <= 12; fuel++) {
     unsigned reference = 0;
     for (unsigned fast = 0; fast < 2; fast++) {
       c->batch_ops = fast ? overlay : NULL;
-      pl_vpush(t, t->vstack[1]);
-      pl_vpush(t, 43);
-      pl_gc_reserve(t, PL_THKE_CELLS(2));
-      pl_val call = pl_mk_thke(t, PL_BAN_FAST, 2, t->vstack + 2);
-      t->vsp = 2;
-      pl_thread_start(t, call);
-      unsigned yields = 0;
-      pl_run_status status;
-      while ((status = pl_thread_run(t, fuel)) == PL_RUN_YIELDED) {
-        ASSERT_LT(++yields, 64);
-        pl_gc_collect_now(t);
-      }
-      ASSERT_EQ(status, PL_RUN_DONE);
+      test_start_call1(t, t->vstack[1], 43);
+      unsigned yields = test_run_collect(t, fuel);
       ASSERT_EQ(t->result, 42);
       ASSERT_EQ(t->vsp, 2);
       if (!fast)
@@ -116,9 +80,6 @@ TEST(batch, slot_arithmetic_after_construction_preserves_fuel) {
       ASSERT_EQ(yields, reference);
     }
   }
-#ifdef PL_SLJIT
-  c->jit_ops = native;
-#endif
   pl_pin_set_code(pl_ptr(t->vstack[1]), NULL);
   pl_bytecode_free(c);
   test_rt_free(&rt);
@@ -141,15 +102,12 @@ TEST(batch, sharing_gc_and_fuel_match_unbatched) {
                   0,           OP_PUSH_SLOT,
                   1,           OP_MK_APP,
                   2,           OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   ASSERT_EQ(c->batches[0].cells,
             PL_THKE_CELLS(2) + PL_APP_CELLS(1) + PL_APP_CELLS(2));
-  pl_vpush(t, pl_pin(t, test_law(t, 1, 0, 0)));
-  char error[192];
-  ASSERT(pl_store_save_root(rt.store, t->vstack[0], NULL, error, sizeof error));
-  pl_pin_set_code(pl_ptr(t->vstack[0]), c);
+  test_code_pin(&rt, 1, c);
   pl_op_t* batch = c->batch_ops;
 #ifdef PL_SLJIT
   pl_op_t* native = c->jit_ops;
@@ -178,19 +136,8 @@ TEST(batch, sharing_gc_and_fuel_match_unbatched) {
         t->vsp = 1;
         /* A moving input, including collections between every suspension. */
         pl_vpush(t, test_app1(t, 0, 777));
-        pl_vpush(t, t->vstack[0]);
-        pl_vpush(t, t->vstack[1]);
-        pl_gc_reserve(t, PL_THKE_CELLS(2));
-        pl_val call = pl_mk_thke(t, PL_BAN_FAST, 2, t->vstack + 2);
-        t->vsp = 2;
-        pl_thread_start(t, call);
-        unsigned yields = 0;
-        pl_run_status status;
-        while ((status = pl_thread_run(t, fuel)) == PL_RUN_YIELDED) {
-          ASSERT_LT(++yields, 100);
-          pl_gc_collect_now(t);
-        }
-        ASSERT_EQ(status, PL_RUN_DONE);
+        test_start_call1(t, t->vstack[0], t->vstack[1]);
+        unsigned yields = test_run_collect(t, fuel);
         if (!mode)
           expected = yields;
         ASSERT_EQ(yields, expected);
@@ -223,7 +170,7 @@ TEST(batch, guard_failure_is_transactional_and_stack_can_grow) {
   pl_thread* t = rt.t;
   pl_val ops[] = {OP_PUSH_LIT,  0, OP_PUSH_VAR, 1, OP_MK_APP, 1, OP_PUSH_LIT, 0,
                   OP_PUSH_SLOT, 0, OP_MK_APP,   1, OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   pl_frame fr = {.code = c, .argc = 1};
@@ -262,7 +209,7 @@ TEST(batch, slot_rows_preserve_sharing_and_head_alias_after_gc) {
                   OP_PUSH_LIT, 19, OP_PUSH_SLOT, 1, OP_MK_APP, 1,
                   OP_PUSH_LIT, 23, OP_PUSH_SLOT, 3, OP_MK_APP, 1,
                   OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   ASSERT_EQ(c->batches[0].slot_rows, 3);
@@ -292,7 +239,7 @@ TEST(batch, unary_rows_can_read_their_own_head) {
   pl_val ops[] = {OP_PUSH_LIT, 17, OP_PUSH_SLOT, 0,  OP_MK_APP, 1,
                   OP_PUSH_LIT, 19, OP_PUSH_LIT,  23, OP_MK_APP, 1,
                   OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   pl_frame fr = {.code = c};
@@ -337,7 +284,7 @@ TEST(batch, unary_application_between_thunk_and_plain_pushes) {
                   OP_PUSH_LIT,
                   17,
                   OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   pl_frame fr = {.code = c};
@@ -388,7 +335,7 @@ TEST(batch, interpreted_known_thunk_shared_in_wide_row) {
                   OP_MK_APP,
                   5,
                   OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   pl_vpush(t, test_app1(t, 0, 42));
@@ -425,7 +372,7 @@ TEST(batch, respects_targets_and_eager_shortcuts) {
                   7,           OP_MK_APP, 1,           OP_PUSH_LIT, 0,
                   OP_PUSH_LIT, 8,         OP_MK_APP,   1,           OP_PUSH_LIT,
                   0,           OP_BR,     1,           8,           OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 0);
   pl_bytecode_free(c);
@@ -446,19 +393,19 @@ TEST(batch, respects_targets_and_eager_shortcuts) {
                     OP_MK_APP,
                     1,
                     OP_RET};
-  c = decode(t, eager, sizeof eager / sizeof eager[0]);
+  c = test_decode_ops(t, sizeof eager / sizeof eager[0], eager);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 0);
   pl_bytecode_free(c);
   /* Leave an invalid empty thunk to the ordinary handler's error path. */
   pl_val empty[] = {OP_MK_THK,    0, PL_BAN_SLOW, OP_PUSH_LIT, 0,
                     OP_PUSH_SLOT, 0, OP_MK_APP,   1,           OP_RET};
-  c = decode(t, empty, sizeof empty / sizeof empty[0]);
+  c = test_decode_ops(t, sizeof empty / sizeof empty[0], empty);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 0);
   pl_bytecode_free(c);
   pl_val private_op[] = {OP_BUILD, 0, OP_RET};
-  ASSERT_EQ(decode(t, private_op, 3), NULL);
+  ASSERT_EQ(test_decode_ops(t, 3, private_op), NULL);
   test_rt_free(&rt);
 }
 
@@ -482,7 +429,7 @@ TEST(batch, native_single_rows_preserve_lazy_fields_and_guard_before_stores) {
     ops[n++] = fields;
     uint32_t ret = (uint32_t)n;
     ops[n++] = OP_RET;
-    pl_code* c = decode(t, ops, n);
+    pl_code* c = test_decode_ops(t, n, ops);
     ASSERT_NOT_NULL(c);
     ASSERT_EQ(c->nbatches, 0); /* dynamic head, no batching dependency */
     ASSERT_NOT_NULL(c->jit_ops);
@@ -586,7 +533,7 @@ TEST(batch, native_arithmetic_after_batch_preserves_operands_on_exit) {
                   OP_PUSH_LIT,   21, OP_PUSH_SLOT, 2,
                   OP_CALL_KNOWN, 2,  t->vstack[0], ax_s3('A', 'd', 'd'),
                   OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_NOT_NULL(c->jit_ops);
   ASSERT_EQ(c->nbatches, 1);
@@ -645,7 +592,7 @@ TEST(batch, native_guards_and_known_thunk_layout) {
                   OP_MK_APP,
                   1,
                   OP_RET};
-  pl_code* c = decode(t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   ASSERT_NOT_NULL(c->jit_ops);
@@ -756,7 +703,7 @@ TEST(batch, native_concurrent_heaps) {
                   OP_PUSH_SLOT, 0, OP_MK_APP,   1, OP_RET};
   /* Shared code literals must be store-resident, not a proxy in rt's heap. */
   ops[1] = pl_make(PL_TAG_PIN, pl_pin_resolved(pl_ptr(rt.t->vstack[0])));
-  pl_code* c = decode(rt.t, ops, sizeof ops / sizeof ops[0]);
+  pl_code* c = test_decode_ops(rt.t, sizeof ops / sizeof ops[0], ops);
   ASSERT_NOT_NULL(c);
   ASSERT_EQ(c->nbatches, 1);
   ASSERT_NOT_NULL(c->jit_ops);
