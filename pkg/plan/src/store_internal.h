@@ -12,6 +12,9 @@
 #include "silo_internal.h"
 #include "store_silo_backend.h"
 
+pl_store* pl_store_new_bundle_region(pl_store_backend backend, size_t len,
+                                     bool inventory);
+
 typedef struct pl_store_profile_scope {
   uint64_t lane;
   uint64_t span;

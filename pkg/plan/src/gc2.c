@@ -322,7 +322,8 @@ void pl_gc2_init(pl_store* s, size_t capacity) {
   s->gc2 = g;
   ax_assume(ax_buddy_init(&g->buddy, capacity, GC2_PAGE), "gc2 buddy init");
 #ifdef ENKI_WASM
-  s->lo = calloc(1, capacity);
+  // Initialize spans on acquisition, keeping untouched capacity virtual.
+  s->lo = malloc(capacity);
   ax_assume(s->lo != NULL, "gc2 wasm allocation of %zu bytes failed", capacity);
 #else
   /* Reserve address space without charging the entire (normally 256 GiB)
@@ -439,6 +440,9 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
       GC2_UNLOCK(&g->mu);
       return NULL;
     }
+#ifdef ENKI_WASM
+    memset(s->lo + offset, 0, actual);
+#endif
     size_t stride = klass < GC2_CLASSES ? classes[klass] : actual;
     uint32_t count = (uint32_t)(actual / stride);
     sp = calloc(1, sizeof(*sp) + count * sizeof(gc2_slot));

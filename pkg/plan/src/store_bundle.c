@@ -205,29 +205,23 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
     return NULL;
   }
   memcpy(b->root, entry_hash, 32);
-  pl_store* s = pl_store_new((pl_store_backend){.ctx = b,
-                                                .get = bundle_get,
-                                                .put = bundle_put,
-                                                .has = bundle_has,
-                                                .get_root = bundle_get_root,
-                                                .put_root = bundle_put_root,
-                                                .close = bundle_close});
+  pl_store_backend backend = {.ctx = b,
+                              .get = bundle_get,
+                              .put = bundle_put,
+                              .has = bundle_has,
+                              .get_root = bundle_get_root,
+                              .put_root = bundle_put_root,
+                              .close = bundle_close};
+  pl_store* s = pl_store_new_bundle_region(backend, len, false);
   s->format = PL_STORE_FORMAT_BUNDLE_V1;
-  pl_store* scratch = pl_store_new_mem();
-  pl_heap* heap = pl_heap_new(1U << 16, s);
-  pl_thread* t = pl_thread_new(heap);
+  pl_store* scratch =
+      pl_store_new_bundle_region((pl_store_backend){0}, len, true);
   bundle_reader mem = {.bytes = bytes, .len = len};
   pl_silo_reader reader = bundle_reader_new(&mem);
   pl_silo_scan scan = {0};
-  bool ok = pl_silo_scan_stream(&reader, true, &scan, err, err_cap);
   pl_val row = 0;
-  if (ok && scan.pin_count != 0) {
-    ok = bundle_error(err, err_cap, "bundle inventory has external pins");
-  }
-  if (ok) {
-    ok =
-        pl_silo_build_stream(&reader, scratch, &scan, NULL, &row, err, err_cap);
-  }
+  bool ok =
+      pl_silo_decode_bundle(&reader, scratch, &scan, NULL, &row, err, err_cap);
   pl_silo_scan_free(&scan);
   pl_cell* app = pl_as(PL_TAG_APP, row);
   if (ok && (app == NULL || pl_app_head(app) != 0)) {
@@ -247,28 +241,37 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
       ok = bundle_error(err, err_cap, "out of memory decoding bundle");
       break;
     }
-    for (size_t j = 0; j < n; j++) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const void* data = pl_is_nat63(bar)
+                           ? (const void*)&bar
+                           : (const void*)pl_nat_limb_ptr(pl_ptr(bar));
+    memcpy(stream, data, n);
+#else
+    for (size_t j = 0; j < n; j++)
       stream[j] = pl_nat_byte_at(bar, j);
-    }
+#endif
     bundle_reader inner = {.bytes = stream, .len = n};
     pl_silo_reader rd = bundle_reader_new(&inner);
     pl_silo_scan pins = {0};
-    ok = pl_silo_scan_stream(&rd, true, &pins, err, err_cap);
-    for (size_t j = 0; ok && j < pins.pin_count; j++) {
-      if (!bundle_has(b, pins.pins[j].b)) {
-        ok = bundle_error(err, err_cap,
-                          "missing or out-of-order bundle dependency");
-      }
-    }
-    pl_silo_scan_free(&pins);
+    pl_val body;
+    pl_val* deps = NULL;
+    ok = pl_silo_decode_bundle(&rd, s, &pins, &deps, &body, err, err_cap);
+    // The canonical decoder enforces a unique, fully used, first-occurrence
+    // pin table. Hash the exact bytes it consumed once.
     pl_hash key;
-    ax_sha256(stream, n, key.b);
-    if (ok && bundle_has(b, key.b)) {
-      ok = bundle_error(err, err_cap, "duplicate bundle pin");
+    if (ok) {
+      ax_sha256(stream, n, key.b);
+      if (bundle_has(b, key.b))
+        ok = bundle_error(err, err_cap, "duplicate bundle pin");
     }
     if (ok) {
-      ok = pl_store_load_silo_stream(t, s, stream, n, entry, err, err_cap);
+      *entry =
+          pl_store_try_mk_pin(s, key.b, body, (uint32_t)pins.pin_count, deps);
+      if (!*entry)
+        ok = bundle_error(err, err_cap, "decoded PIN exceeds gc2 capacity");
     }
+    free(deps);
+    pl_silo_scan_free(&pins);
     if (ok) {
       bundle_entry item = {.key = key, .value = {.bytes = stream, .len = n}};
       ax_hmput(b->entries, key, item.value);
@@ -289,8 +292,6 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
   }
   ax_hmfree(seen);
   ax_arrfree(order);
-  pl_thread_free(t);
-  pl_heap_free(heap);
   pl_store_free(scratch);
   if (!ok) {
     pl_store_free(s);

@@ -540,3 +540,34 @@ TEST(silo, malformed_headers_nodes_and_authentication_are_rejected) {
   free(encoded.bytes);
   test_rt_free(&rt);
 }
+
+TEST(silo, bundle_requires_canonical_stream_even_with_matching_hash) {
+  // A single bar containing the canonical stream for 42 and its terminator.
+  const uint8_t row[] = {'S', 'I', 'L', 'O', 1, 0, 0x08, 0x80, 0xc8,
+                         'S', 'I', 'L', 'O', 1, 0, 0xaa, 1};
+  uint8_t hash[32];
+  char err[192] = {0};
+  pl_val entry = 0;
+  ax_sha256(row + 9, sizeof(row) - 10, hash);
+  pl_store* store =
+      pl_store_new_bundle(row, sizeof(row), hash, &entry, err, sizeof(err));
+  ASSERT_NOT_NULL(store);
+  ASSERT_EQ(pl_pin_body(pl_ptr(entry)), 42);
+  uint8_t* encoded = NULL;
+  size_t len = 0;
+  ASSERT(pl_store_bundle_encode(entry, &encoded, &len, err, sizeof(err)), "%s",
+         err);
+  ASSERT_EQ(len, sizeof(row));
+  ASSERT_EQ(memcmp(encoded, row, len), 0);
+  free(encoded);
+  pl_store_free(store);
+
+  // An alternate encoding of the same number must fail before publication.
+  const uint8_t bad[] = {'S', 'I', 'L', 'O', 1, 0, 0x08, 0x80, 0xc9,
+                         'S', 'I', 'L', 'O', 1, 0, 0xc1, 42,   1};
+  ax_sha256(bad + 9, sizeof(bad) - 10, hash);
+  store = pl_store_new_bundle(bad, sizeof(bad), hash, &entry, err, sizeof(err));
+  ASSERT(store == NULL, "accepted noncanonical bundle");
+  ASSERT_EQ(entry, 0);
+  ASSERT_NOT_NULL(strstr(err, "canonical small natural"));
+}
