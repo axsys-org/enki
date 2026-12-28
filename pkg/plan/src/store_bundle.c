@@ -256,8 +256,6 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
     pl_val body;
     pl_val* deps = NULL;
     ok = pl_silo_decode_bundle(&rd, s, &pins, &deps, &body, err, err_cap);
-    // The canonical decoder enforces a unique, fully used, first-occurrence
-    // pin table. Hash the exact bytes it consumed once.
     pl_hash key;
     if (ok) {
       ax_sha256(stream, n, key.b);

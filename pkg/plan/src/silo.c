@@ -1229,7 +1229,7 @@ static bool decode_node(silo_dec* d, uint32_t depth, pl_val* out,
     if (!decode_node(d, depth + 1, &body, &body_info))
       return false;
     info->kind = SILO_NODE_LAW;
-    if (!d->build && d->scan != NULL)
+    if (d->capture_header)
       d->scan->has_law = true;
     if (d->build) {
       pl_cell* p = decode_alloc(d, PL_LAW_CELLS);
@@ -1303,8 +1303,6 @@ static bool scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
                 .err_cap = err_cap};
   silo_node_info info;
   bool ok = decode_header(&d);
-  if (deps)
-    *deps = NULL;
   if (ok && store && scan->pin_count) {
     if (!deps)
       ok = silo_error(err, err_cap, "bundle inventory has external pins");
@@ -1340,10 +1338,13 @@ bool pl_silo_scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
   return scan_stream(r, canonical, scan, NULL, NULL, &ignored, err, err_cap);
 }
 
-// Only for private, unpublished stores discarded on any decode failure.
 bool pl_silo_decode_bundle(pl_silo_reader* r, pl_store* store,
                            pl_silo_scan* scan, pl_val** deps, pl_val* out,
                            char* err, size_t err_cap) {
+  if (deps)
+    *deps = NULL;
+  if (!store || !out)
+    return silo_error(err, err_cap, "invalid Silo bundle arguments");
   return scan_stream(r, true, scan, store, deps, out, err, err_cap);
 }
 

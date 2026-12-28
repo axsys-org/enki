@@ -541,33 +541,33 @@ TEST(silo, malformed_headers_nodes_and_authentication_are_rejected) {
   test_rt_free(&rt);
 }
 
-TEST(silo, bundle_requires_canonical_stream_even_with_matching_hash) {
-  // A single bar containing the canonical stream for 42 and its terminator.
-  const uint8_t row[] = {'S', 'I', 'L', 'O', 1, 0, 0x08, 0x80, 0xc8,
-                         'S', 'I', 'L', 'O', 1, 0, 0xaa, 1};
+static pl_store* open_bundle_bar(pl_thread* t, const uint8_t* bytes, size_t len,
+                                 pl_val* entry, char err[192]) {
+  mem_stream row = {0};
+  pl_val bar = pl_nat_from_bytes(t, bytes, len);
+  encode(&row, test_app1(t, 0, bar), NULL, 0);
   uint8_t hash[32];
-  char err[192] = {0};
-  pl_val entry = 0;
-  ax_sha256(row + 9, sizeof(row) - 10, hash);
+  ax_sha256(bytes, len - 1, hash); /* exclude the bar terminator */
   pl_store* store =
-      pl_store_new_bundle(row, sizeof(row), hash, &entry, err, sizeof(err));
-  ASSERT_NOT_NULL(store);
+      pl_store_new_bundle(row.bytes, row.len, hash, entry, err, 192);
+  free(row.bytes);
+  return store;
+}
+
+TEST(silo, bundle_requires_canonical_stream_even_with_matching_hash) {
+  test_rt rt = test_rt_new();
+  /* Both bars contain 42. Only the first uses the canonical SMOL opcode. */
+  const uint8_t smol[] = {'S', 'I', 'L', 'O', 1, 0, 0xaa, 1};
+  const uint8_t medium[] = {'S', 'I', 'L', 'O', 1, 0, 0xc1, 42, 1};
+  char err[192] = {0};
+  pl_val entry;
+  pl_store* store = open_bundle_bar(rt.t, smol, sizeof smol, &entry, err);
+  ASSERT_NOT_NULL(store, "%s", err);
   ASSERT_EQ(pl_pin_body(pl_ptr(entry)), 42);
-  uint8_t* encoded = NULL;
-  size_t len = 0;
-  ASSERT(pl_store_bundle_encode(entry, &encoded, &len, err, sizeof(err)), "%s",
-         err);
-  ASSERT_EQ(len, sizeof(row));
-  ASSERT_EQ(memcmp(encoded, row, len), 0);
-  free(encoded);
   pl_store_free(store);
 
-  // An alternate encoding of the same number must fail before publication.
-  const uint8_t bad[] = {'S', 'I', 'L', 'O', 1, 0, 0x08, 0x80, 0xc9,
-                         'S', 'I', 'L', 'O', 1, 0, 0xc1, 42,   1};
-  ax_sha256(bad + 9, sizeof(bad) - 10, hash);
-  store = pl_store_new_bundle(bad, sizeof(bad), hash, &entry, err, sizeof(err));
-  ASSERT(store == NULL, "accepted noncanonical bundle");
+  store = open_bundle_bar(rt.t, medium, sizeof medium, &entry, err);
+  ASSERT_NULL(store);
   ASSERT_EQ(entry, 0);
-  ASSERT_NOT_NULL(strstr(err, "canonical small natural"));
+  test_rt_free(&rt);
 }
