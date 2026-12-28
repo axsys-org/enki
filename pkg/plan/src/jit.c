@@ -1145,8 +1145,7 @@ static void batch_load(emitter* e, const pl_code* code,
  * reserves/collects with the original stack rooted. No exits, calls or fuel
  * points occur after the first store. R2 is the cursor, TOP the heap, R4 the
  * variable base; the ordinary top cache is flushed for this whole region. */
-static struct sljit_jump* emit_batch(emitter* e, pl_code* code,
-                                     const pl_batch* b) {
+static void emit_batch(emitter* e, pl_code* code, const pl_batch* b) {
 #if defined(PL_GC_STRESS) || defined(PL_CACHE_STATS)
   /* Keep forced collections and allocation instrumentation authoritative. */
   (void)code;
@@ -1182,10 +1181,6 @@ static struct sljit_jump* emit_batch(emitter* e, pl_code* code,
   binary(e, SLJIT_SUB, SLJIT_R1, SLJIT_R1, 0, SLJIT_R2, 0);
   guard(e, SLJIT_LESS, SLJIT_R1, 0, I, (sljit_sw)b->cells * 8);
   /* The reservation covers the whole batch, so SP can advance once. */
-  const pl_batch_step* end = b->steps + b->nsteps;
-  pl_op_t next = b->end < code->nops ? code->ops[b->end] : 0;
-  bool forward = (next == OP_ADD || next == OP_SUB || next == OP_CMP) &&
-                 b->nsteps >= 2 && batch_push(end - 2) && batch_push(end - 1);
   sljit_sw sp = 0;
   for (uint32_t k = 0; k < b->nsteps; k++) {
     const pl_batch_step* s = b->steps + k;
@@ -1193,12 +1188,7 @@ static struct sljit_jump* emit_batch(emitter* e, pl_code* code,
     bool app = s->unary_app || s->op == OP_MK_APP;
     if (batch_push(s) && !s->unary_app) {
       batch_load(e, code, s);
-      /* Keep the penultimate push in R1 and on the stack. A final slot
-       * read may alias it, and guard exits only spill TOP. */
-      if (forward && s == end - 2)
-        mov(e, SLJIT_R1, 0, SLJIT_R0, 0);
-      if (!forward || s != end - 1)
-        mov(e, M(SP), sp, SLJIT_R0, 0);
+      mov(e, M(SP), sp, SLJIT_R0, 0);
       sp += 8;
       continue;
     }
@@ -1253,12 +1243,7 @@ static struct sljit_jump* emit_batch(emitter* e, pl_code* code,
   }
   binary(e, SLJIT_ADD, SP, SP, 0, I, sp);
   mov(e, M(TOP), OFF(pl_heap, free), SLJIT_R2, 0);
-  if (forward) {
-    mov(e, TOP, 0, SLJIT_R0, 0);
-    return sljit_emit_jump(e->c, SLJIT_JUMP);
-  }
 #endif
-  return NULL;
 }
 
 /* A single data row needs no batch or literal-head proof. Guard the dynamic
@@ -1506,139 +1491,6 @@ static size_t emit_slot_math(emitter* e, const pl_code* code,
   return 8;
 }
 
-/* A local tail transfer establishes an exact operand depth. On a backedge
- * look for a comparison whose forward arm builds the next arguments using
- * only small-nat arithmetic. R0..R(n-1) retain the last committed arguments,
- * and the remaining scratch registers simulate the operand stack. */
-static bool loop_input(const pl_op_t* o, unsigned n) {
-  return (o[0] == OP_PUSH_SLOT && o[1] < n) ||
-         (o[0] == OP_PUSH_LIT && pl_is_nat63(o[1]));
-}
-
-static bool loop_body(const pl_op_t* body, const pl_op_t* tail, unsigned n,
-                      unsigned* room_needed, unsigned* cost) {
-  unsigned depth = 0, peak = 2, fuel = 4; /* Cmp and backward TAILBLK */
-  for (const pl_op_t* o = body; o < tail; o += pl_bytecode_width(o)) {
-    if (loop_input(o, n)) {
-      if (++depth > JIT_SCRATCH_REGS - n)
-        return false;
-      if (peak < depth)
-        peak = depth;
-    } else if ((o[0] == OP_ADD || o[0] == OP_SUB) && depth >= 2) {
-      depth--;
-      fuel += 3;
-    } else {
-      return false;
-    }
-  }
-  *room_needed = peak;
-  *cost = fuel;
-  return depth == n;
-}
-
-/* Slot permutations must preserve all arguments until commit. */
-typedef struct {
-  int reg;
-  sljit_sw imm;
-} loop_value;
-
-static loop_value loop_operand(const pl_op_t* o) {
-  if (o[0] == OP_PUSH_SLOT)
-    return (loop_value){SLJIT_R((int)o[1]), 0};
-  return (loop_value){I, (sljit_sw)o[1]};
-}
-
-/* Resumes and branches into the body bypass this loop. */
-static bool emit_nat_loop(emitter* e, const pl_code* code,
-                          const pl_op_t* tail) {
-  unsigned n = (unsigned)tail[2];
-  const pl_op_t* head = code->ops + tail[1];
-  if (!n || n > JIT_SCRATCH_REGS / 2 || tail - head < 13 ||
-      !loop_input(head, n) || !loop_input(head + 2, n) || head[4] != OP_CMP ||
-      head[8] != OP_BR || head[9] != 3)
-    return false;
-
-  const pl_op_t* body = NULL;
-  unsigned peak = 0, cost = 0, arms = 0;
-  for (unsigned k = 0; k < 3; k++) {
-    const pl_op_t* arm = code->ops + head[10 + k];
-    if (!body && arm >= head + 13 && arm < tail &&
-        loop_body(arm, tail, n, &peak, &cost))
-      body = arm;
-    if (body == arm)
-      arms |= 1u << k;
-  }
-  if (!body || arms == 7)
-    return false;
-
-  e->pc = (uint32_t)tail[1];
-  room(e, peak);
-  for (unsigned k = 0; k < n; k++) {
-    mov(e, SLJIT_R((int)k), 0, M(BASE), (sljit_sw)k * 8);
-    guard(e, SLJIT_SIG_LESS, SLJIT_R((int)k), 0, I, 0);
-  }
-  /* On any exit, replay the uncommitted iteration at the normal header.
-   * This preserves precise yields, overflow promotion and all branch arms. */
-  struct sljit_jump* start = sljit_emit_jump(e->c, SLJIT_JUMP);
-  struct sljit_label* spill = sljit_emit_label(e->c);
-  for (unsigned k = 0; k < n; k++)
-    mov(e, M(BASE), (sljit_sw)k * 8, SLJIT_R((int)k), 0);
-  edge(e, (uint32_t)tail[1]);
-
-  struct sljit_label* loop = sljit_emit_label(e->c);
-  sljit_set_label(start, loop);
-  sljit_set_label(sljit_emit_cmp(e->c, SLJIT_LESS_EQUAL, FUEL, 0, I, cost),
-                  spill);
-  /* Mask bits correspond to less, equal and greater, in branch order. */
-  static const int stop[] = {0,
-                             SLJIT_GREATER_EQUAL,
-                             SLJIT_NOT_EQUAL,
-                             SLJIT_GREATER,
-                             SLJIT_LESS_EQUAL,
-                             SLJIT_EQUAL,
-                             SLJIT_LESS};
-  loop_value x = loop_operand(head), y = loop_operand(head + 2);
-  sljit_set_label(sljit_emit_cmp(e->c, stop[arms], x.reg, x.imm, y.reg, y.imm),
-                  spill);
-
-  /* On a strict comparison arm the larger operand is nonzero. Only
-   * original slot registers can match this proof, never temporaries. */
-  int positive = arms == 4 ? x.reg : arms == 1 ? y.reg : I;
-  loop_value stack[JIT_SCRATCH_REGS];
-  unsigned depth = 0;
-  for (const pl_op_t* o = body; o < tail; o += pl_bytecode_width(o)) {
-    if (o[0] == OP_PUSH_SLOT || o[0] == OP_PUSH_LIT) {
-      stack[depth++] = loop_operand(o);
-      continue;
-    }
-    y = stack[--depth];
-    x = stack[--depth];
-    int dst = SLJIT_R((int)(n + depth));
-    if (o[0] == OP_ADD) {
-      binary(e, SLJIT_ADD | SLJIT_SET_OVERFLOW, dst, x.reg, x.imm, y.reg,
-             y.imm);
-      sljit_set_label(sljit_emit_jump(e->c, SLJIT_OVERFLOW), spill);
-    } else if (positive != I && x.reg == positive && y.reg == I && y.imm == 1) {
-      binary(e, SLJIT_SUB, dst, x.reg, 0, I, 1);
-    } else {
-      binary(e, SLJIT_SUB | SLJIT_SET_LESS, dst, x.reg, x.imm, y.reg, y.imm);
-      (void)sljit_emit_select(e->c, SLJIT_LESS, dst, I, 0, dst);
-    }
-    stack[depth++] = (loop_value){dst, 0};
-  }
-  /* Materialize pending slot copies before overwriting any source. */
-  for (unsigned k = 0; k < n; k++) {
-    int tmp = SLJIT_R((int)(n + k));
-    if (stack[k].reg != tmp)
-      mov(e, tmp, 0, stack[k].reg, stack[k].imm);
-  }
-  for (unsigned k = 0; k < n; k++)
-    mov(e, SLJIT_R((int)k), 0, SLJIT_R((int)(n + k)), 0);
-  binary(e, SLJIT_SUB, FUEL, FUEL, 0, I, cost);
-  sljit_set_label(sljit_emit_jump(e->c, SLJIT_JUMP), loop);
-  return true;
-}
-
 static bool compile_code(pl_code* code) {
   size_t n = code->nops;
   struct sljit_label** labels = calloc(n, sizeof(*labels));
@@ -1674,7 +1526,6 @@ static bool compile_code(pl_code* code) {
   binary(&e, SLJIT_ADD, BASE, VS, 0, BASE, 0);
   (void)sljit_emit_ijump(e.c, SLJIT_JUMP, SLJIT_R2, 0);
 
-  struct sljit_jump* batch_pair = NULL;
   for (size_t pc = 0, next_pc = 0; pc < n; pc = next_pc) {
     const pl_batch* b = pl_batch_at(code, (uint32_t)pc);
     next_pc = b ? b->end : pc + pl_bytecode_width(code->ops + pc);
@@ -1687,7 +1538,7 @@ static bool compile_code(pl_code* code) {
     cached[pc] = e.cached;
     labels[pc] = sljit_emit_label(e.c);
     if (b) {
-      batch_pair = emit_batch(&e, code, b);
+      emit_batch(&e, code, b);
       continue;
     }
     if (o[0] == OP_PUSH_SLOT) {
@@ -1764,12 +1615,6 @@ static bool compile_code(pl_code* code) {
       need(&e, 2);
       top(&e);
       mov(&e, SLJIT_R1, 0, M(SP), -16);
-      /* Batch fallthrough already has both operands. Branch and resume
-       * entries still check depth and reload from the materialized stack. */
-      if (batch_pair) {
-        sljit_set_label(batch_pair, sljit_emit_label(e.c));
-        batch_pair = NULL;
-      }
       guard(&e, SLJIT_LESS_EQUAL, FUEL, 0, I, 3);
       struct sljit_jump* left =
           sljit_emit_cmp(e.c, SLJIT_SIG_LESS, SLJIT_R1, 0, I, 0);
@@ -1852,24 +1697,17 @@ static bool compile_code(pl_code* code) {
       need(&e, (unsigned)o[2]);
       if (o[1] <= pc)
         guard(&e, SLJIT_LESS_EQUAL, FUEL, 0, I, 1);
-      /* Destination <= source: forward copies have memmove semantics.
-       * The last argument may already be in TOP. */
+      flush(&e);
+      /* Destination <= source: forward copies have memmove semantics. */
       for (size_t k = 0; k < o[2]; k++) {
-        if (e.cached && k + 1 == o[2]) {
-          mov(&e, M(BASE), (sljit_sw)k * 8, TOP, 0);
-        } else {
-          mov(&e, SLJIT_R0, 0, M(SP), ((sljit_sw)k - (sljit_sw)o[2]) * 8);
-          mov(&e, M(BASE), (sljit_sw)k * 8, SLJIT_R0, 0);
-        }
+        mov(&e, SLJIT_R0, 0, M(SP), ((sljit_sw)k - (sljit_sw)o[2]) * 8);
+        mov(&e, M(BASE), (sljit_sw)k * 8, SLJIT_R0, 0);
       }
       binary(&e, SLJIT_ADD, SP, BASE, 0, I, (sljit_sw)o[2] * 8);
-      e.cached = false;
-      if (o[1] <= pc) {
+      if (o[1] <= pc)
         binary(&e, SLJIT_SUB, FUEL, FUEL, 0, I, 1);
-        if (emit_nat_loop(&e, code, o))
-          break;
-      }
       edge(&e, (uint32_t)o[1]);
+      e.cached = false;
       break;
     case OP_JMP:
       if (o[1] <= pc) {

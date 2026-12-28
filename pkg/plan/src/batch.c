@@ -66,38 +66,19 @@ static bool overlay(pl_code* c, size_t pc, pl_op_t entry) {
 /* Preserve interior entries for branches and fallback. Only immediate
  * naturals can be copied into the overlay without a GC root. */
 static void prepare_slot_ops(pl_code* c) {
-  for (size_t pc = 0; pc + 6 <= c->nops; pc += pl_bytecode_width(c->ops + pc)) {
+  for (size_t pc = 0; pc + 8 <= c->nops; pc += pl_bytecode_width(c->ops + pc)) {
     const pl_op_t* o = c->ops + pc;
-#ifndef PL_CACHE_STATS
-    if (o[0] == OP_PUSH_LIT && pl_is_nat63(o[1]) && o[2] == OP_PUSH_SLOT &&
-        o[4] == OP_MK_APP && o[5] == 1) {
-      if (!overlay(c, pc, OP_LIT_SLOT_APP))
-        return;
-      continue;
-    }
-#endif
-    if (o[0] != OP_PUSH_SLOT || pc + 8 > c->nops)
+    if (o[0] != OP_PUSH_SLOT)
       continue;
     bool literal = o[2] == OP_PUSH_LIT && pl_is_nat63(o[3]);
     if (!literal && o[2] != OP_PUSH_SLOT)
       continue;
     pl_op_t entry;
-    if (o[4] == OP_ADD || o[4] == OP_SUB) {
-      bool tail =
-          pc + 8 < c->nops && o[8] == OP_TAILBLK && (o[10] == 1 || o[10] == 2);
-      if (o[4] == OP_ADD)
-        entry = tail ? (literal ? OP_SLOT_ADD_LIT_TAIL : OP_SLOT_ADD_TAIL)
-                     : (literal ? OP_SLOT_ADD_LIT : OP_SLOT_ADD);
-      else
-        entry = tail ? (literal ? OP_SLOT_SUB_LIT_TAIL : OP_SLOT_SUB_TAIL)
-                     : (literal ? OP_SLOT_SUB_LIT : OP_SLOT_SUB);
-    } else if (o[4] == OP_CMP && pc + 8 < c->nops && o[8] == OP_BR) {
-      /* Branch width and targets have already been validated. */
-      size_t branch = pc + 8;
-      bool forward =
-          o[9] == 3 && o[10] > branch && o[11] > branch && o[12] > branch;
-      entry = literal && forward ? OP_SLOT_CMP_LIT_BR : OP_SLOT_CMP_BR;
-    } else
+    if (o[4] == OP_ADD)
+      entry = literal ? OP_SLOT_ADD_LIT : OP_SLOT_ADD;
+    else if (o[4] == OP_SUB)
+      entry = literal ? OP_SLOT_SUB_LIT : OP_SLOT_SUB;
+    else
       continue;
     if (!overlay(c, pc, entry))
       return;
@@ -185,7 +166,7 @@ void pl_batch_prepare(pl_code* c, const uint8_t* targets) {
       b.cells += cells;
       if (depth > b.extra)
         b.extra = depth;
-      /* Native lowering still needs the individual steps. */
+      /* Only native batches use the precomputed unary header. */
       if (s.op == OP_MK_APP && s.arg == 1 && b.nsteps >= 2) {
         pl_batch_step* head = &steps[b.nsteps - 2];
         uint32_t arg = head[1].op;
@@ -219,12 +200,6 @@ void pl_batch_prepare(pl_code* c, const uint8_t* targets) {
                     (steps[b.nsteps - 1].op == OP_PUSH_LIT ||
                      steps[b.nsteps - 1].op == OP_PUSH_SLOT) &&
                     c->batch_ops[end - 4] != OP_PUSH_SLOT;
-      uint32_t count = b.nsteps - (b.slot_math ? 2u : 0u);
-      uint32_t i = 0;
-      while (i < count && steps[i].unary_app && steps[i + 1].op == OP_PUSH_SLOT)
-        i += 3;
-      if (i == count)
-        b.slot_rows = (uint8_t)(count / 3);
       memcpy(b.steps, steps, b.nsteps * sizeof(*steps));
       c->batches[c->nbatches++] = b;
     }
@@ -269,20 +244,6 @@ uint32_t pl_batch_run(pl_thread* t, pl_frame* fr, uint32_t start) {
   pl_cell* next = pl_bump(t, b->cells);
   pl_val* sp = t->vstack + t->vsp;
   pl_val* base = t->vstack + fr->argbase;
-  if (b->slot_rows) {
-    const pl_batch_step* s = b->steps;
-    for (uint32_t i = 0; i < b->slot_rows; ++i, s += 3) {
-      pl_val head = c->ops[s->arg];
-      const pl_val* arg = base + s[1].arg;
-      pl_cache_stat_alloc(t, PL_K_APP, PL_APP_CELLS(1));
-      next[0] = s->app_header;
-      next[1] = head;
-      next[2] = arg == sp ? head : *arg;
-      *sp++ = pl_make(PL_TAG_APP, next);
-      next += PL_APP_CELLS(1);
-    }
-    goto done;
-  }
   const pl_val* vars = NULL;
   if (b->vars)
     vars = fr->argc ? t->vstack + (size_t)fr->b : pl_env_slots(pl_ptr(fr->a));
@@ -290,21 +251,6 @@ uint32_t pl_batch_run(pl_thread* t, pl_frame* fr, uint32_t start) {
   const pl_batch_step* end = b->steps + b->nsteps - (b->slot_math ? 2 : 0);
   for (const pl_batch_step* s = b->steps; s < end; ++s) {
     uint32_t n = s->arg;
-    if (s->unary_app) {
-      const pl_batch_step* arg = s + 1;
-      pl_val head = c->ops[n];
-      *sp = head; /* A slot operand can read the head itself. */
-      pl_cache_stat_alloc(t, PL_K_APP, PL_APP_CELLS(1));
-      next[0] = s->app_header;
-      next[1] = head;
-      next[2] = arg->op == OP_PUSH_SLOT  ? base[arg->arg]
-                : arg->op == OP_PUSH_LIT ? c->ops[arg->arg]
-                                         : vars[arg->arg];
-      *sp++ = pl_make(PL_TAG_APP, next);
-      next += PL_APP_CELLS(1);
-      s += 2;
-      continue;
-    }
     switch (s->op) {
     case OP_PUSH_LIT:
       *sp++ = c->ops[n];
@@ -347,7 +293,6 @@ uint32_t pl_batch_run(pl_thread* t, pl_frame* fr, uint32_t start) {
       pl_check(false, "unexpected construction step");
     }
   }
-done:
   assert(next == t->heap->free);
   t->vsp = (size_t)(sp - t->vstack);
   PL_GC_ALLOW(t);

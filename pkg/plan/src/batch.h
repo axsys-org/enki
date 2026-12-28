@@ -6,15 +6,8 @@
 enum {
   OP_SLOT_ADD = PL_OP_COUNT,
   OP_SLOT_SUB,
-  OP_SLOT_CMP_BR,
-  OP_SLOT_CMP_LIT_BR,
   OP_SLOT_SUB_LIT,
   OP_SLOT_ADD_LIT,
-  OP_SLOT_ADD_TAIL,
-  OP_SLOT_SUB_TAIL,
-  OP_SLOT_ADD_LIT_TAIL,
-  OP_SLOT_SUB_LIT_TAIL,
-  OP_LIT_SLOT_APP,
   PL_DISPATCH_COUNT
 };
 
@@ -29,8 +22,7 @@ typedef struct {
 } pl_batch_step;
 typedef struct pl_batch {
   uint32_t start, end, cells, extra, depth, vars, nsteps;
-  bool slot_math;    /* The last two pushes start a fused slot operation. */
-  uint8_t slot_rows; /* Count if only slot-based unary rows remain. */
+  bool slot_math; /* The last two pushes start a fused slot operation. */
   pl_batch_step* steps;
 } pl_batch;
 

@@ -832,17 +832,10 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
       [OP_CALL] = &&x_call,
       [OP_TAILCALL] = &&x_tail,
       [OP_PUSH_SLOT] = &&x_push_slot,
-      [OP_LIT_SLOT_APP] = &&x_lit_slot_app,
       [OP_SLOT_ADD_LIT] = &&x_slot_add_lit,
       [OP_SLOT_SUB_LIT] = &&x_slot_sub_lit,
-      [OP_SLOT_ADD_LIT_TAIL] = &&x_slot_add_lit_tail,
-      [OP_SLOT_SUB_LIT_TAIL] = &&x_slot_sub_lit_tail,
-      [OP_SLOT_ADD_TAIL] = &&x_slot_add_tail,
-      [OP_SLOT_SUB_TAIL] = &&x_slot_sub_tail,
       [OP_SLOT_ADD] = &&x_slot_add,
       [OP_SLOT_SUB] = &&x_slot_sub,
-      [OP_SLOT_CMP_BR] = &&x_slot_cmp_br,
-      [OP_SLOT_CMP_LIT_BR] = &&x_slot_cmp_lit_br,
       [OP_BR] = &&x_br,
       [OP_JMP] = &&x_jmp,
       [OP_ENTRY] = &&x_entry,
@@ -1093,26 +1086,6 @@ x_push_var: {
   DISPATCH();
 }
 
-x_lit_slot_app: {
-  /* One reservation per row. If the slot reads the newly pushed head,
-   * or either push would grow the stack, replay the original pushes. */
-  pl_op_t slot = xops[xpc + 2];
-  if (slot >= t->vsp - fr->argbase || t->vcap - t->vsp < 2)
-    goto x_push_lit;
-  pl_gc_reserve(t, PL_APP_CELLS(1));
-  PL_GC_FORBID(t);
-  pl_cell* row = pl_bump(t, PL_APP_CELLS(1));
-  pl_cache_stat_alloc(t, PL_K_APP, PL_APP_CELLS(1));
-  row[0] = pl_hdr_make(PL_K_APP, 0, 0, PL_APP_CELLS(1));
-  row[1] = xops[xpc];
-  row[2] = t->vstack[fr->argbase + slot];
-  t->vstack[t->vsp++] = pl_make(PL_TAG_APP, row);
-  pl_cache_stat_vpush(t);
-  PL_GC_ALLOW(t);
-  xpc += 5;
-  DISPATCH();
-}
-
 x_push_lit:
   pl_vpush(t, NEXT());
   DISPATCH();
@@ -1248,27 +1221,15 @@ x_mk_thk: {
 
 x_mk_app: {
   argc = (uint32_t)NEXT();
-  /* Choose the fixed size before reserving so the unary allocation and
-   * its headroom check agree. Reload operands after any moving GC. */
-  if (argc == 1) {
-    if (t->vsp - fr->argbase < 2)
-      pl_raise_msg(t, "bytecode stack underflow");
-    pl_gc_reserve(t, PL_APP_CELLS(1));
-    PL_GC_FORBID(t);
-    pl_val* dst = &t->vstack[t->vsp - 2];
-    *dst = pl_mk_app_from(t, *dst, 1, dst + 1);
-    t->vsp--;
-  } else {
-    if (argc == 0 || argc + 1 > t->vsp - fr->argbase)
-      pl_raise_msg(t, "bytecode stack underflow");
-    pl_gc_reserve(t, PL_APP_CELLS(argc));
-    PL_GC_FORBID(t);
-    size_t appbase = t->vsp - argc - 1;
-    t->vstack[appbase] =
-        pl_mk_app_from(t, t->vstack[appbase], argc, &t->vstack[appbase + 1]);
-    t->vsp = appbase + 1;
-  }
-  pl_cache_stat_vpush(t);
+  if (argc == 0 || argc + 1 > t->vsp - fr->argbase)
+    pl_raise_msg(t, "bytecode stack underflow");
+  pl_gc_reserve(t, PL_APP_CELLS(argc));
+  PL_GC_FORBID(t);
+  size_t appbase = t->vsp - argc - 1;
+  pl_val app =
+      pl_mk_app_from(t, t->vstack[appbase], argc, &t->vstack[appbase + 1]);
+  t->vsp = appbase;
+  pl_vpush(t, app);
   PL_GC_ALLOW(t);
   DISPATCH();
 }
@@ -1523,73 +1484,6 @@ x_slot_sub: {
   xpc += 7;
   DISPATCH();
 }
-x_slot_add_tail: {
-  pl_val x, y;
-  if (!slot_args(t, fr, xops + xpc, false, &x, &y))
-    goto x_push_slot;
-  v = x + y;
-  if (!pl_is_nat63(v))
-    goto x_push_slot;
-  goto slot_tail;
-}
-x_slot_sub_tail: {
-  pl_val x, y;
-  if (!slot_args(t, fr, xops + xpc, false, &x, &y))
-    goto x_push_slot;
-  v = x > y ? x - y : 0;
-  goto slot_tail;
-}
-x_slot_add_lit_tail: {
-  pl_val x, y;
-  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
-    goto x_push_slot;
-  v = x + y;
-  if (!pl_is_nat63(v))
-    goto x_push_slot;
-  goto slot_tail;
-}
-x_slot_sub_lit_tail: {
-  pl_val x, y;
-  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
-    goto x_push_slot;
-  v = x > y ? x - y : 0;
-  goto slot_tail;
-}
-slot_tail: {
-  /* slot_args checked at least one live operand. Read it before writing
-   * either destination when the local block takes two arguments. */
-  t->fuel -= 3;
-  xpc += 7;
-  size_t dst = fr->argbase;
-  if (xops[xpc + 2] == 2)
-    t->vstack[dst++] = t->vstack[t->vsp - 1];
-  t->vstack[dst] = v;
-  t->vsp = dst + 1;
-  goto tailblk_jump;
-}
-x_slot_cmp_lit_br: {
-  pl_val x, y;
-  if (!slot_args(t, fr, xops + xpc, true, &x, &y))
-    goto x_push_slot;
-  t->fuel -= 3;
-  /* Exactly three forward arms. No range check or backedge fuel step. */
-  const pl_op_t* arms = xops + xpc + 9;
-  xpc = (uint32_t)(x < y ? arms[0] : x == y ? arms[1] : arms[2]);
-  DISPATCH();
-}
-x_slot_cmp_br: {
-  /* The general comparison accepts either operand shape. Read its
-   * second opcode from canonical code, even on a native exit. */
-  const pl_op_t* o = fr->code->ops + xpc;
-  pl_val x, y;
-  if (!slot_args(t, fr, o, o[1] == OP_PUSH_LIT, &x, &y))
-    goto x_push_slot;
-  t->fuel -= 3;
-  v = x < y ? 0 : (x == y ? 1 : 2);
-  xpc += 8; /* past OP_BR, retaining its range and backedge checks */
-  goto x_br_nat;
-}
-
 x_push_slot: {
   pl_op_t slot = NEXT();
   if (slot >= t->vsp - fr->argbase)
@@ -1603,17 +1497,16 @@ x_br: {
    * stack; arm targets were boundary-checked at ingest.  A backward
    * arm is a loop edge: take a fuel step there, and on exhaustion
    * yield with the jump already taken (PL_RES_RUN resumes exec). */
-  if (t->vsp == fr->argbase)
-    pl_raise_msg(t, "bytecode stack underflow");
-  v = pl_vpop(t);
-  if (!pl_is_nat63(v))
-    pl_raise_msg(t, "exec: branch on non-nat");
-x_br_nat:
   size_t br_pc = xpc - 1;
   pl_op_t m = NEXT();
-  if (v >= m)
+  if (t->vsp == fr->argbase)
+    pl_raise_msg(t, "bytecode stack underflow");
+  pl_val scrut = pl_vpop(t);
+  if (!pl_is_nat63(scrut))
+    pl_raise_msg(t, "exec: branch on non-nat");
+  if (scrut >= m)
     pl_raise_msg(t, "exec: branch out of range");
-  pl_op_t target = xops[xpc + v];
+  pl_op_t target = xops[xpc + scrut];
   xpc = (uint32_t)target;
   if (target <= br_pc && ax_unlikely(--t->fuel == 0) && pl_yield_now(t)) {
     XSYNC();
@@ -1644,26 +1537,14 @@ x_tailblk: {
    * control jumps to the block, so tail recursion runs in constant
    * space.  Every cycle of blocks has a backward jump: take the fuel
    * step there, and on exhaustion yield with the jump already taken. */
-  xpc--; /* point to OP_TAILBLK, as in slot_tail */
-  pl_op_t nargs = xops[xpc + 2];
+  size_t tb_pc = xpc - 1;
+  pl_op_t target = NEXT();
+  pl_op_t nargs = NEXT();
   if (nargs > t->vsp - fr->argbase)
     pl_raise_msg(t, "bytecode stack underflow");
-  /* Forward copies are safe for overlap because destination <= source. */
-  size_t dst = fr->argbase;
-  if (nargs == 1) {
-    t->vstack[dst] = t->vstack[t->vsp - 1];
-  } else if (nargs == 2) {
-    t->vstack[dst] = t->vstack[t->vsp - 2];
-    t->vstack[dst + 1] = t->vstack[t->vsp - 1];
-  } else {
-    memmove(&t->vstack[dst], &t->vstack[t->vsp - nargs],
-            (size_t)nargs * sizeof(pl_val));
-  }
-  t->vsp = dst + (size_t)nargs;
-}
-tailblk_jump: {
-  uint32_t tb_pc = xpc;
-  pl_op_t target = xops[tb_pc + 1];
+  memmove(&t->vstack[fr->argbase], &t->vstack[t->vsp - nargs],
+          (size_t)nargs * sizeof(pl_val));
+  t->vsp = fr->argbase + (size_t)nargs;
   xpc = (uint32_t)target;
   if (target <= tb_pc && ax_unlikely(--t->fuel == 0) && pl_yield_now(t)) {
     XSYNC();
@@ -1742,15 +1623,7 @@ x_sub: {
 }
 x_cmp: {
   NUMERIC_ARGS(x_call_known, 3);
-  v = x < y ? 0 : (x == y ? 1 : 2);
-  /* Use the ordinary branch checks, including fuel on backward edges. */
-  if (xpc + 3 < fr->code->nops && xops[xpc + 3] == OP_BR) {
-    t->fuel -= 3;
-    t->vsp -= 2;
-    xpc += 4;
-    goto x_br_nat;
-  }
-  NUMERIC_RETURN(v);
+  NUMERIC_RETURN(x < y ? 0 : (x == y ? 1 : 2));
 }
 /* Tail entries also replace the current execution frame and consume the
  * thunk-entry fuel step. Keep the original tail path for every fallback. */
