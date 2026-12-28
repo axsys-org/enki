@@ -1659,7 +1659,7 @@ pl_store_format pl_store_get_format(const pl_store* s) {
   return s != NULL ? s->format : PL_STORE_FORMAT_LEGACY_V1;
 }
 
-pl_store* pl_store_new(pl_store_backend backend) {
+static pl_store* new_store(pl_store_backend backend, size_t capacity) {
   PL_STORE_PROFILE("store.open");
   pl_store* s = calloc(1, sizeof(*s));
   ax_assume(s != NULL, "oom");
@@ -1673,7 +1673,7 @@ pl_store* pl_store_new(pl_store_backend backend) {
   ax_assume(pthread_mutex_init(&s->mu, &attr) == 0, "pthread_mutex_init");
   pthread_mutexattr_destroy(&attr);
 #endif
-  pl_gc2_init(s, PL_STORE_REGION_BYTES);
+  pl_gc2_init(s, capacity);
   ax_assume(((uintptr_t)s->hi & ~PL_ADDR_MASK) == 0,
             "store address exceeds 56 bits");
   s->intern = NULL;
@@ -1682,6 +1682,30 @@ pl_store* pl_store_new(pl_store_backend backend) {
   s->compiler_native = true;
   memcpy(s->compiler, pl_plangrm_p6_identity(), sizeof(s->compiler));
   return s;
+}
+
+pl_store* pl_store_new(pl_store_backend backend) {
+  return new_store(backend, PL_STORE_REGION_BYTES);
+}
+
+pl_store* pl_store_new_bundle_region(pl_store_backend backend, size_t len,
+                                     bool inventory) {
+#ifdef ENKI_WASM
+  /* The expanded graph and the temporary inventory have different space
+   * requirements. Choose power-of-two reservations per open, without
+   * changing the default for other stores or overflowing on large inputs. */
+  size_t capacity = PL_STORE_REGION_BYTES;
+  while (capacity < (512u << 20) && len > capacity / 24)
+    capacity *= 2;
+  if (inventory && capacity > PL_STORE_REGION_BYTES)
+    capacity = capacity / 4 > PL_STORE_REGION_BYTES ? capacity / 4
+                                                    : PL_STORE_REGION_BYTES;
+  return new_store(backend, capacity);
+#else
+  AX_UNUSED(len);
+  AX_UNUSED(inventory);
+  return pl_store_new(backend);
+#endif
 }
 
 void pl_store_free(pl_store* s) {

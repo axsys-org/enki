@@ -71,6 +71,14 @@ bool pl_silo_scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
                          char* err, size_t err_cap);
 void pl_silo_scan_free(pl_silo_scan* scan);
 
+/* Decode a canonical bundle member directly into a fresh private store.
+ * Pass NULL for deps on the inventory (no external references allowed).
+ * Otherwise the caller frees *deps, including on failure. Discard the
+ * whole store if any member fails validation. */
+bool pl_silo_decode_bundle(pl_silo_reader* r, pl_store* store,
+                           pl_silo_scan* scan, pl_val** deps, pl_val* out,
+                           char* err, size_t err_cap);
+
 /* Re-read and materialize a stream already accepted by scan_stream.
  * resolved has scan->pin_count entries; only scan->used entries are read. */
 bool pl_silo_build_stream(pl_silo_reader* r, pl_store* store,

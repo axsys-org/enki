@@ -165,7 +165,8 @@ static bool sread_crc(pl_silo_reader* r, void* bytes, size_t len, uint32_t* crc,
                       char* err, size_t cap) {
   if (!sread(r, bytes, len, err, cap))
     return false;
-  *crc = crc32c_update(*crc, bytes, len);
+  if (crc != NULL)
+    *crc = crc32c_update(*crc, bytes, len);
   return true;
 }
 
@@ -740,11 +741,8 @@ static bool nat_accum_init(silo_dec* d, nat_accum* a, uint64_t len) {
 
 static void nat_accum_bytes(nat_accum* a, uint64_t off, const uint8_t* bytes,
                             size_t len) {
-  for (size_t i = 0; i < len; i++) {
-    uint64_t at = off + i;
-    if (at < 8)
-      a->low |= (uint64_t)bytes[i] << (8u * at);
-  }
+  for (size_t i = 0; i < len && off + i < 8; i++)
+    a->low |= (uint64_t)bytes[i] << (8u * (off + i));
   if (len != 0)
     a->last = bytes[len - 1];
   if (a->cells != NULL)
@@ -987,7 +985,8 @@ static bool decode_mnat(silo_dec* d, pl_val* out, silo_node_info* info) {
   while (payload_off < byte_length) {
     uint8_t pbuf[8] = {0};
     uint32_t crc = UINT32_MAX;
-    if (!sread_crc(d->r, pbuf, page_width, &crc, d->err, d->err_cap))
+    uint32_t* page_crc = (flags & 1u) ? &crc : NULL;
+    if (!sread_crc(d->r, pbuf, page_width, page_crc, d->err, d->err_cap))
       goto fail;
     uint64_t page_len = getle(pbuf, page_width);
     if (page_len == 0 || page_len > PL_SILO_MAX_NAT_BYTES ||
@@ -1014,7 +1013,7 @@ static bool decode_mnat(silo_dec* d, pl_val* out, silo_node_info* info) {
       size_t n = (size_t)(page_len - page_done);
       if (n > leaf_rem)
         n = leaf_rem;
-      if (!sread_crc(d->r, leafbuf + leaf_len, n, &crc, d->err, d->err_cap))
+      if (!sread_crc(d->r, leafbuf + leaf_len, n, page_crc, d->err, d->err_cap))
         goto fail;
       nat_accum_bytes(&accum, payload_off, leafbuf + leaf_len, n);
       leaf_len += n;
@@ -1039,7 +1038,7 @@ static bool decode_mnat(silo_dec* d, pl_val* out, silo_node_info* info) {
           unopened_node parent = unopened[0];
           stbds_arrdel(unopened, 0);
           uint8_t children[64], actual_parent[32];
-          if (!sread_crc(d->r, children, sizeof(children), &crc, d->err,
+          if (!sread_crc(d->r, children, sizeof(children), page_crc, d->err,
                          d->err_cap))
             goto fail;
           silo_node_hash(parent.start, parent.count, children, children + 32,
@@ -1230,7 +1229,7 @@ static bool decode_node(silo_dec* d, uint32_t depth, pl_val* out,
     if (!decode_node(d, depth + 1, &body, &body_info))
       return false;
     info->kind = SILO_NODE_LAW;
-    if (!d->build && d->scan != NULL)
+    if (d->capture_header)
       d->scan->has_law = true;
     if (d->build) {
       pl_cell* p = decode_alloc(d, PL_LAW_CELLS);
@@ -1286,8 +1285,9 @@ void pl_silo_scan_free(pl_silo_scan* scan) {
   memset(scan, 0, sizeof(*scan));
 }
 
-bool pl_silo_scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
-                         char* err, size_t err_cap) {
+static bool scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
+                        pl_store* store, pl_val** deps, pl_val* out, char* err,
+                        size_t err_cap) {
   if (r == NULL || r->read == NULL || r->rewind == NULL || scan == NULL)
     return silo_error(err, err_cap, "invalid Silo reader");
   memset(scan, 0, sizeof(*scan));
@@ -1295,13 +1295,32 @@ bool pl_silo_scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
     return false;
   silo_dec d = {.r = r,
                 .scan = scan,
+                .store = store,
+                .build = store != NULL,
                 .canonical = canonical,
                 .capture_header = true,
                 .err = err,
                 .err_cap = err_cap};
-  pl_val ignored = 0;
   silo_node_info info;
-  bool ok = decode_header(&d) && decode_node(&d, 0, &ignored, &info);
+  bool ok = decode_header(&d);
+  if (ok && store && scan->pin_count) {
+    if (!deps)
+      ok = silo_error(err, err_cap, "bundle inventory has external pins");
+    else if (!(*deps = calloc(scan->pin_count, sizeof(pl_val))))
+      ok = silo_error(err, err_cap, "out of memory resolving bundle pins");
+    else {
+      // Only preceding inventory entries are interned in this fresh store.
+      for (size_t i = 0; ok && i < scan->pin_count; ++i) {
+        (*deps)[i] = pl_store_intern_get(store, scan->pins[i].b);
+        if (!(*deps)[i])
+          ok = silo_error(err, err_cap,
+                          "missing or out-of-order bundle dependency");
+      }
+      d.resolved = *deps;
+    }
+  }
+  if (ok)
+    ok = decode_node(&d, 0, out, &info);
   if (ok && r->pos != r->len)
     ok = silo_error(err, err_cap, "trailing bytes after Silo root node");
   if (ok && canonical && d.next_canonical_pin != scan->pin_count)
@@ -1311,6 +1330,22 @@ bool pl_silo_scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
   if (!ok)
     pl_silo_scan_free(scan);
   return ok;
+}
+
+bool pl_silo_scan_stream(pl_silo_reader* r, bool canonical, pl_silo_scan* scan,
+                         char* err, size_t err_cap) {
+  pl_val ignored;
+  return scan_stream(r, canonical, scan, NULL, NULL, &ignored, err, err_cap);
+}
+
+bool pl_silo_decode_bundle(pl_silo_reader* r, pl_store* store,
+                           pl_silo_scan* scan, pl_val** deps, pl_val* out,
+                           char* err, size_t err_cap) {
+  if (deps)
+    *deps = NULL;
+  if (!store || !out)
+    return silo_error(err, err_cap, "invalid Silo bundle arguments");
+  return scan_stream(r, true, scan, store, deps, out, err, err_cap);
 }
 
 bool pl_silo_build_stream(pl_silo_reader* r, pl_store* store,

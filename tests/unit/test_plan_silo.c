@@ -540,3 +540,34 @@ TEST(silo, malformed_headers_nodes_and_authentication_are_rejected) {
   free(encoded.bytes);
   test_rt_free(&rt);
 }
+
+static pl_store* open_bundle_bar(pl_thread* t, const uint8_t* bytes, size_t len,
+                                 pl_val* entry, char err[192]) {
+  mem_stream row = {0};
+  pl_val bar = pl_nat_from_bytes(t, bytes, len);
+  encode(&row, test_app1(t, 0, bar), NULL, 0);
+  uint8_t hash[32];
+  ax_sha256(bytes, len - 1, hash); /* exclude the bar terminator */
+  pl_store* store =
+      pl_store_new_bundle(row.bytes, row.len, hash, entry, err, 192);
+  free(row.bytes);
+  return store;
+}
+
+TEST(silo, bundle_requires_canonical_stream_even_with_matching_hash) {
+  test_rt rt = test_rt_new();
+  /* Both bars contain 42. Only the first uses the canonical SMOL opcode. */
+  const uint8_t smol[] = {'S', 'I', 'L', 'O', 1, 0, 0xaa, 1};
+  const uint8_t medium[] = {'S', 'I', 'L', 'O', 1, 0, 0xc1, 42, 1};
+  char err[192] = {0};
+  pl_val entry;
+  pl_store* store = open_bundle_bar(rt.t, smol, sizeof smol, &entry, err);
+  ASSERT_NOT_NULL(store, "%s", err);
+  ASSERT_EQ(pl_pin_body(pl_ptr(entry)), 42);
+  pl_store_free(store);
+
+  store = open_bundle_bar(rt.t, medium, sizeof medium, &entry, err);
+  ASSERT_NULL(store);
+  ASSERT_EQ(entry, 0);
+  test_rt_free(&rt);
+}
