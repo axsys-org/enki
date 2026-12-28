@@ -602,22 +602,6 @@ void pl_memo_stats(uint64_t* probes, uint64_t* hits, uint64_t* records) {
 /* Lock order is save_mu -> mu.  save_mu serializes persistence operations and
  * the compiler machine; mu protects the arena and in-memory registries. */
 
-void pl_store_lock(pl_store* s) {
-#ifdef ENKI_WASM
-  AX_UNUSED(s);
-#else
-  ax_assume(pthread_mutex_lock(&s->mu) == 0, "pthread_mutex_lock");
-#endif
-}
-
-void pl_store_unlock(pl_store* s) {
-#ifdef ENKI_WASM
-  AX_UNUSED(s);
-#else
-  ax_assume(pthread_mutex_unlock(&s->mu) == 0, "pthread_mutex_unlock");
-#endif
-}
-
 void pl_store_save_lock(pl_store* s) {
 #ifdef ENKI_WASM
   AX_UNUSED(s);
@@ -639,12 +623,6 @@ void pl_store_save_unlock(pl_store* s) {
 
 pl_cell* pl_store_try_alloc(pl_store* s, size_t cells) {
   return pl_gc2_alloc(s, cells);
-}
-
-pl_cell* pl_store_alloc(pl_store* s, size_t cells) {
-  pl_cell* p = pl_store_try_alloc(s, cells);
-  ax_assume(p != NULL, "gc2 exhausted (request collection at a safe boundary)");
-  return p;
 }
 
 /* Opaque rollback tokens, not byte offsets. Callers retain mu across the

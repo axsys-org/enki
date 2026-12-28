@@ -446,15 +446,25 @@ void pl_gc2_destroy(pl_store* s) {
   free(g);
 }
 
-pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+void pl_store_lock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
+  pl_check(pthread_mutex_lock(&s->mu) == 0, "pthread_mutex_lock");
+#endif
+}
+
+void pl_store_unlock(pl_store* s) {
+#ifdef ENKI_WASM
+  AX_UNUSED(s);
+#else
+  pl_check(pthread_mutex_unlock(&s->mu) == 0, "pthread_mutex_unlock");
+#endif
+}
+
+static gc2_span* acquire_span(pl_store* s, size_t klass, size_t bytes) {
   struct pl_gc2* g = s->gc2;
-  if (!cells || cells > SIZE_MAX / sizeof(pl_cell))
-    return NULL;
-  size_t bytes = cells * sizeof(pl_cell), klass = 0;
-  while (klass < GC2_CLASSES && classes[klass] < bytes)
-    klass++;
-  pl_store_lock(s);
-  gc2_span* sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
+  gc2_span* sp = NULL;
   /* Sweep before growing/reusing a span. No new allocation is ever placed
    * in a span still on this epoch's sweep queue. */
   while (!sp && g->work_n) {
@@ -465,10 +475,8 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
     size_t actual;
     size_t offset =
         ax_buddy_alloc(&g->buddy, bytes < GC2_PAGE ? GC2_PAGE : bytes, &actual);
-    if (offset == SIZE_MAX) {
-      pl_store_unlock(s);
+    if (offset == SIZE_MAX)
       return NULL;
-    }
     size_t stride = klass < GC2_CLASSES ? classes[klass] : actual;
     uint32_t count = (uint32_t)(actual / stride);
     uint32_t groups = (count + 63) / 64;
@@ -494,7 +502,26 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
     g->stats.span_bytes += actual;
     available(g, sp);
   }
-  ax_assume(sp->nonfull, "gc2 full slab in allocation list");
+  return sp;
+}
+
+static inline ax_always_inline pl_cell* alloc_cells(pl_store* s, size_t cells) {
+  struct pl_gc2* g = s->gc2;
+  if (!cells || cells > SIZE_MAX / sizeof(pl_cell))
+    return NULL;
+  size_t bytes = cells * sizeof(pl_cell), klass = 0;
+  while (klass < GC2_CLASSES && classes[klass] < bytes)
+    klass++;
+  pl_store_lock(s);
+  gc2_span* sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
+  if (ax_unlikely(!sp)) {
+    sp = acquire_span(s, klass, bytes);
+    if (!sp) {
+      pl_store_unlock(s);
+      return NULL;
+    }
+  }
+  pl_check(sp->nonfull, "gc2 full slab in allocation list");
   uint32_t k = (uint32_t)__builtin_ctzll(sp->nonfull);
   gc2_group* group = &sp->groups[k];
   uint32_t i = k * 64 + (uint32_t)__builtin_ctzll(group->free);
@@ -504,18 +531,29 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
     if (!sp->nonfull)
       unavailable(g, sp);
   }
-  ax_assume(g->serial < SIZE_MAX, "gc2 allocation serial overflow");
+  pl_check(g->serial < SIZE_MAX, "gc2 allocation serial overflow");
   sp->serial[i] = ++g->serial;
+  const size_t stride = sp->stride;
   sp->used++;
-  g->stats.allocated_bytes += sp->stride;
-  g->allocated_since = sp->stride > SIZE_MAX - g->allocated_since
+  g->stats.allocated_bytes += stride;
+  g->allocated_since = stride > SIZE_MAX - g->allocated_since
                            ? SIZE_MAX
-                           : g->allocated_since + sp->stride;
+                           : g->allocated_since + stride;
   if (g->threshold && g->allocated_since >= g->budget)
     __atomic_store_n(&g->requested, true, __ATOMIC_RELEASE);
-  pl_cell* out = (pl_cell*)(s->lo + sp->offset + i * sp->stride);
+  pl_cell* out = (pl_cell*)(s->lo + sp->offset + i * stride);
   pl_store_unlock(s);
   return out;
+}
+
+pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+  return alloc_cells(s, cells);
+}
+
+pl_cell* pl_store_alloc(pl_store* s, size_t cells) {
+  pl_cell* p = alloc_cells(s, cells);
+  pl_check(p != NULL, "gc2 exhausted (request collection at a safe boundary)");
+  return p;
 }
 
 size_t pl_gc2_checkpoint(pl_store* s) {
@@ -560,7 +598,8 @@ void pl_gc2_rollback(pl_store* s, size_t checkpoint) {
   pl_store_unlock(s);
 }
 
-static gc2_span* find_slot(pl_store* s, pl_val v, uint32_t* index) {
+static inline ax_always_inline gc2_span* find_slot(pl_store* s, pl_val v,
+                                                   uint32_t* index) {
   uintptr_t addr = pl_addr(v);
   if (addr < (uintptr_t)s->lo || addr >= (uintptr_t)s->hi)
     return NULL;
@@ -625,8 +664,18 @@ static uintptr_t heap_end(gc2_trace* tr, uintptr_t addr) {
   return 0;
 }
 
+static size_t mark_actor(gc2_trace* tr, uintptr_t addr) {
+  uintptr_t end = heap_end(tr, addr);
+  pl_check(!(addr & 7) && end, "gc2 unregistered heap root");
+  if (ax_hmgeti(tr->seen, addr) >= 0)
+    return 0;
+  ax_hmput(tr->seen, addr, true);
+  return end - addr;
+}
+
 /* Return true only if this visit discovers an object to scan. */
-static bool trace_mark(gc2_trace* tr, pl_val v, bool shared) {
+static inline ax_always_inline bool trace_mark(gc2_trace* tr, pl_val v,
+                                               bool shared) {
   if (pl_is_nat63(v))
     return false;
   pl_store* s = tr->store;
@@ -637,7 +686,7 @@ static bool trace_mark(gc2_trace* tr, pl_val v, bool shared) {
   if (addr >= (uintptr_t)s->lo && addr < (uintptr_t)s->hi) {
     uint32_t i;
     gc2_span* sp = find_slot(s, v, &i);
-    ax_assume(sp != NULL, "gc2 root points at a freed/non-object address");
+    pl_check(sp != NULL, "gc2 root points at a freed/non-object address");
     uint64_t bit = slot_bit(i);
     gc2_group* group = &sp->groups[i / 64];
     if (group->marked & bit)
@@ -646,18 +695,15 @@ static bool trace_mark(gc2_trace* tr, pl_val v, bool shared) {
     s->gc2->stats.live_bytes += sp->stride;
     available_bytes = sp->stride;
   } else {
-    ax_assume(!shared, "gc2 object references an actor heap");
-    uintptr_t end = heap_end(tr, addr);
-    ax_assume(!(addr & 7) && end, "gc2 unregistered heap root");
-    available_bytes = end - addr;
-    if (ax_hmgeti(tr->seen, addr) >= 0)
+    pl_check(!shared, "gc2 object references an actor heap");
+    available_bytes = mark_actor(tr, addr);
+    if (!available_bytes)
       return false;
-    ax_hmput(tr->seen, addr, true);
   }
   /* The world stays stopped from validation through queue drain. */
   uint32_t cells = pl_hdr_cells(pl_ptr(v)[0]);
-  ax_assume(cells && cells <= available_bytes / sizeof(pl_cell),
-            "invalid object size during gc2");
+  pl_check(cells && cells <= available_bytes / sizeof(pl_cell),
+           "invalid object size during gc2");
   return true;
 }
 

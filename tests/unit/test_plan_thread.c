@@ -2,9 +2,6 @@
 
 #include "test_plan.h"
 #include "../../pkg/plan/src/internal.h"
-#ifdef __linux__
-#include <sys/mman.h>
-#endif
 
 /*
  * Suspension core: pl_thread_start / pl_thread_run /
@@ -54,7 +51,7 @@ static pl_val test_throwing(pl_thread* t, uint64_t code) {
   return test_thunk(t, expr);
 }
 
-#if defined(__linux__) && defined(MADV_FREE) && !defined(PL_GC_STRESS)
+#if !defined(ENKI_WASM) && !defined(PL_GC_STRESS)
 TEST(thread, allocation_defers_page_release_across_fuel_yields) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;

@@ -763,6 +763,14 @@ static inline uint32_t pl_lookup_primitive(pl_thread* t, uint64_t opset,
 static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
                                    uint8_t entry0);
 
+static ax_cold void reserve_kal_pair(pl_thread* t, pl_val* env, pl_val* expr) {
+  pl_vpush(t, *env);
+  pl_vpush(t, *expr);
+  pl_gc_reserve(t, 2 * PL_THUNK_CELLS);
+  *expr = pl_vpop(t);
+  *env = pl_vpop(t);
+}
+
 /* entry is a pl_resume_kind: EVAL evaluates v, RETURN delivers v to the
  * top frame, RUN re-enters compiled code at the top F_EXEC frame's
  * saved offset (v is unused).
@@ -824,6 +832,7 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
       [OP_CALL] = &&x_call,
       [OP_TAILCALL] = &&x_tail,
       [OP_PUSH_SLOT] = &&x_push_slot,
+      [OP_LIT_SLOT_APP] = &&x_lit_slot_app,
       [OP_SLOT_ADD_LIT] = &&x_slot_add_lit,
       [OP_SLOT_SUB_LIT] = &&x_slot_sub_lit,
       [OP_SLOT_ADD_LIT_TAIL] = &&x_slot_add_lit_tail,
@@ -1017,7 +1026,7 @@ exec: {
    * branch through op_tbl.  The installed compiler is trusted, so the
    * fetch and opcode bounds checks are debug-only. The decoder rejects
    * non-executable opcodes and strips the law directory; the optional
-   * private dispatch overlays add slot arithmetic, OP_BUILD and OP_JIT.
+   * private dispatch overlays fuse pushes and add OP_BUILD and OP_JIT.
    */
 #define NEXT()  (assert(xpc < fr->code->nops), xops[xpc++])
 #define XSYNC() (fr->k = xpc)
@@ -1081,6 +1090,26 @@ x_push_var: {
   if (slot >= pl_env_n(pl_ptr(fr->a)))
     pl_raise_msg(t, "exec: variable out of range");
   pl_vpush(t, pl_env_slots(pl_ptr(fr->a))[slot]);
+  DISPATCH();
+}
+
+x_lit_slot_app: {
+  /* One reservation per row. If the slot reads the newly pushed head,
+   * or either push would grow the stack, replay the original pushes. */
+  pl_op_t slot = xops[xpc + 2];
+  if (slot >= t->vsp - fr->argbase || t->vcap - t->vsp < 2)
+    goto x_push_lit;
+  pl_gc_reserve(t, PL_APP_CELLS(1));
+  PL_GC_FORBID(t);
+  pl_cell* row = pl_bump(t, PL_APP_CELLS(1));
+  pl_cache_stat_alloc(t, PL_K_APP, PL_APP_CELLS(1));
+  row[0] = pl_hdr_make(PL_K_APP, 0, 0, PL_APP_CELLS(1));
+  row[1] = xops[xpc];
+  row[2] = t->vstack[fr->argbase + slot];
+  t->vstack[t->vsp++] = pl_make(PL_TAG_APP, row);
+  pl_cache_stat_vpush(t);
+  PL_GC_ALLOW(t);
+  xpc += 5;
   DISPATCH();
 }
 
@@ -1893,11 +1922,12 @@ eval_expr:
          *
          */
         if (pl_is_whnf(pl_app_args(p)[0]) && pl_is_whnf(pl_app_args(p)[1])) {
-          pl_vpush(t, env);
-          pl_vpush(t, expr);
-          pl_gc_reserve(t, 2 * PL_THUNK_CELLS);
-          expr = t->vstack[t->vsp - 1];
-          env = t->vstack[t->vsp - 2];
+          /* Only a collecting reservation needs the two roots. */
+#if !defined(PL_GC_STRESS) && !defined(PL_CACHE_STATS)
+          if (ax_unlikely((size_t)(t->heap->limit - t->heap->free) <
+                          2 * PL_THUNK_CELLS))
+#endif
+            reserve_kal_pair(t, &env, &expr);
           PL_GC_FORBID(t);
           pl_cell* ep = pl_ptr(expr);
           pl_val xv = pl_kal1(t, env, pl_app_args(ep)[1]);
@@ -1909,7 +1939,6 @@ eval_expr:
                        pl_app_n(inner) == 2 && t->fuel > 1;
           v = enter ? fun : pl_kal1(t, env, fun);
           PL_GC_ALLOW(t);
-          t->vsp -= 2;
           fr = pl_fpush(t);
           fr->kind = PL_F_APPLY;
           fr->b = xv;

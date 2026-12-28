@@ -19,8 +19,8 @@
 /* This helper never grows a stack, allocates, collects, forces a value, runs
  * a hook, or invokes bytecode. Published code/native entries are acquired via
  * the existing pin accessors and fn publication. All guards precede mutation.
- * The temporary resolved prefix reproduces pl_strict_entry, including its
- * partial writeback when a later strict argument still needs evaluation. */
+ * Only indirections in the ready strict prefix need writeback. Leave fuel
+ * in the native register. emit_law_call checks it and charges on success. */
 static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
                                      sljit_uw count, sljit_uw continuation) {
 #if defined(TRACY_ENABLE) || defined(PL_GC_STRESS) || defined(PL_CACHE_STATS)
@@ -31,7 +31,7 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
   return 0;
 #else
   bool tail = continuation == PL_JIT_RETURN;
-  if (count < 2 || count > 33 || t->fuel <= 1 || t->fsp == 0 ||
+  if (count < 2 || count > 33 || t->fsp == 0 ||
       caller != &t->fstack[t->fsp - 1] ||
       (caller->kind != PL_F_EXEC && caller->kind != PL_F_EXECV) ||
       t->vsp < caller->argbase || count > t->vsp - caller->argbase ||
@@ -55,7 +55,7 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
       atomic_load_explicit(&code->jit->fn, memory_order_acquire) == NULL)
     return 0;
   uint32_t pc = 0;
-  uint64_t mask = code->strict_mask, prefix = 0;
+  uint64_t mask = code->strict_mask, resolved = 0;
   pl_val values[32];
   if (mask != 0 && (mask >> arity) == 0) {
     while (mask) {
@@ -70,8 +70,10 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
       }
       if (!pl_is_whnf(v))
         break;
-      values[i] = v;
-      prefix |= UINT64_C(1) << i;
+      if (links) {
+        values[i] = v;
+        resolved |= UINT64_C(1) << i;
+      }
       mask &= mask - 1;
     }
     if (mask == 0)
@@ -80,10 +82,10 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
   if (pc >= code->nops || code->jit->entries[pc] == 0)
     return 0;
   sljit_uw entry = code->jit->entries[pc];
-  while (prefix) {
-    unsigned i = (unsigned)__builtin_ctzll(prefix);
+  while (resolved) {
+    unsigned i = (unsigned)__builtin_ctzll(resolved);
     t->vstack[group + 1 + i] = values[i];
-    prefix &= prefix - 1;
+    resolved &= resolved - 1;
   }
   pl_frame* callee;
   if (tail) {
@@ -100,7 +102,6 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
                        .argc = (uint32_t)count,
                        .b = (pl_val)dest,
                        .code = code};
-  t->fuel--;
   return entry;
 #endif
 }
@@ -1112,6 +1113,16 @@ static void emit_primitive(emitter* e, const pl_op_t* o, jit_prim prim,
   }
 }
 
+/* Direct naturals need no relocation. Moving values stay in rooted code. */
+static void load_literal(emitter* e, int reg, const pl_op_t* literal) {
+  if (pl_is_nat63(*literal)) {
+    mov(e, reg, 0, I, (sljit_sw)*literal);
+  } else {
+    mov(e, reg, 0, I, (sljit_sw)(uintptr_t)literal);
+    mov(e, reg, 0, M(reg), 0);
+  }
+}
+
 #if !defined(PL_GC_STRESS) && !defined(PL_CACHE_STATS)
 static bool batch_push(const pl_batch_step* s) {
   return s->op == OP_PUSH_LIT || s->op == OP_PUSH_SLOT || s->op == OP_PUSH_VAR;
@@ -1120,8 +1131,7 @@ static bool batch_push(const pl_batch_step* s) {
 static void batch_load(emitter* e, const pl_code* code,
                        const pl_batch_step* s) {
   if (s->op == OP_PUSH_LIT) {
-    mov(e, SLJIT_R0, 0, I, (sljit_sw)(uintptr_t)&code->ops[s->arg]);
-    mov(e, SLJIT_R0, 0, M(SLJIT_R0), 0);
+    load_literal(e, SLJIT_R0, &code->ops[s->arg]);
   } else if (s->op == OP_PUSH_VAR) {
     mov(e, SLJIT_R0, 0, M(SLJIT_R4), (sljit_sw)s->arg * 8);
   } else {
@@ -1194,13 +1204,18 @@ static struct sljit_jump* emit_batch(emitter* e, pl_code* code,
     }
     if (s->unary_app) {
       batch_load(e, code, s);
-      /* Entry depth is at least b->depth. Materialize the head only
-       * when the following slot read could refer to that very push. */
-      if (s[1].op == OP_PUSH_SLOT && s[1].arg >= b->depth + sp / 8)
-        mov(e, M(SP), sp, SLJIT_R0, 0);
       mov(e, M(SLJIT_R2), 0, I, (sljit_sw)s->app_header);
       mov(e, M(SLJIT_R2), 8, SLJIT_R0, 0);
+      /* A slot at BASE + arg may be the head at SP + sp. In that case
+       * keep the head in R0 and skip the load from the unwritten slot. */
+      struct sljit_jump* alias = NULL;
+      if (s[1].op == OP_PUSH_SLOT && s[1].arg >= b->depth + sp / 8) {
+        binary(e, SLJIT_ADD, SLJIT_R1, BASE, 0, I, (sljit_sw)s[1].arg * 8 - sp);
+        alias = sljit_emit_cmp(e->c, SLJIT_EQUAL, SLJIT_R1, 0, SP, 0);
+      }
       batch_load(e, code, s + 1);
+      if (alias)
+        sljit_set_label(alias, sljit_emit_label(e->c));
       mov(e, M(SLJIT_R2), 16, SLJIT_R0, 0);
       k += 2;
       cells = PL_APP_CELLS(1);
@@ -1229,8 +1244,8 @@ static struct sljit_jump* emit_batch(emitter* e, pl_code* code,
             SLJIT_R0, 0);
       }
     }
-    binary(e, SLJIT_AND, SLJIT_R0, SLJIT_R2, 0, I, (sljit_sw)PL_ADDR_MASK);
-    binary(e, SLJIT_OR, SLJIT_R0, SLJIT_R0, 0, I,
+    /* pl_space_alloc checks that the semispace fits in PL_ADDR_MASK. */
+    binary(e, SLJIT_OR, SLJIT_R0, SLJIT_R2, 0, I,
            (sljit_sw)((uint64_t)(app ? PL_TAG_APP : PL_TAG_DEFER) << 56));
     binary(e, SLJIT_ADD, SLJIT_R2, SLJIT_R2, 0, I, (sljit_sw)cells * 8);
     mov(e, M(SP), sp, SLJIT_R0, 0);
@@ -1406,7 +1421,6 @@ static void emit_law_call(emitter* e, const pl_op_t* o) {
   binary(e, SLJIT_SUB, SLJIT_R0, SP, 0, VS, 0);
   binary(e, SLJIT_LSHR, SLJIT_R0, SLJIT_R0, 0, I, 3);
   mov(e, M(T), OFF(pl_thread, vsp), SLJIT_R0, 0);
-  mov(e, M(T), OFF(pl_thread, fuel), FUEL, 0);
   mov(e, SLJIT_R0, 0, T, 0);
   mov(e, SLJIT_R1, 0, F, 0);
   mov(e, SLJIT_R2, 0, I, count);
@@ -1414,22 +1428,18 @@ static void emit_law_call(emitter* e, const pl_op_t* o) {
   (void)sljit_emit_icall(e->c, SLJIT_CALL, SLJIT_ARGS4(W, P, P, W, W), I,
                          SLJIT_FUNC_ADDR(enter_law));
   guard(e, SLJIT_EQUAL, SLJIT_R0, 0, I, 0);
-  /* Every region has the same native frame/register convention. Rebind its
-   * saved VM registers and jump to the callee's entry stub, retaining the
-   * original C return address. Only the VM stack carries call continuations. */
-  mov(e, SLJIT_R1, 0, M(T), OFF(pl_thread, fsp));
-  binary(e, SLJIT_SUB, SLJIT_R1, SLJIT_R1, 0, I, 1);
-  binary(e, SLJIT_MUL, SLJIT_R1, SLJIT_R1, 0, I, sizeof(pl_frame));
-  mov(e, F, 0, M(T), OFF(pl_thread, fstack));
-  binary(e, SLJIT_ADD, F, F, 0, SLJIT_R1, 0);
-  mov(e, SP, 0, M(T), OFF(pl_thread, vsp));
-  binary(e, SLJIT_SHL, SP, SP, 0, I, 3);
-  binary(e, SLJIT_ADD, SP, VS, 0, SP, 0);
-  mov(e, FUEL, 0, M(T), OFF(pl_thread, fuel));
-  (void)sljit_emit_op1(e->c, SLJIT_MOV_U32, BASE, 0, M(F),
-                       OFF(pl_frame, argbase));
-  binary(e, SLJIT_SHL, BASE, BASE, 0, I, 3);
-  binary(e, SLJIT_ADD, BASE, VS, 0, BASE, 0);
+  /* enter_law cannot grow either stack. A tail call reuses F and may
+   * move its operands. A normal call pushes one frame and keeps SP.
+   * Both start with an empty operand stack and charge one fuel step. */
+  if (tail) {
+    mov(e, SP, 0, M(T), OFF(pl_thread, vsp));
+    binary(e, SLJIT_SHL, SP, SP, 0, I, 3);
+    binary(e, SLJIT_ADD, SP, VS, 0, SP, 0);
+  } else {
+    binary(e, SLJIT_ADD, F, F, 0, I, sizeof(pl_frame));
+  }
+  mov(e, BASE, 0, SP, 0);
+  binary(e, SLJIT_SUB, FUEL, FUEL, 0, I, 1);
   (void)sljit_emit_ijump(e->c, SLJIT_JUMP, SLJIT_R0, 0);
 }
 
@@ -1466,8 +1476,7 @@ static size_t emit_slot_math(emitter* e, const pl_code* code,
   if (o[2] == OP_PUSH_SLOT) {
     mov(e, SLJIT_R1, 0, M(BASE), (sljit_sw)o[3] * 8);
   } else {
-    mov(e, SLJIT_R1, 0, I, (sljit_sw)(uintptr_t)(o + 3));
-    mov(e, SLJIT_R1, 0, M(SLJIT_R1), 0);
+    load_literal(e, SLJIT_R1, o + 3);
   }
   binary(e, SLJIT_OR, SLJIT_R2, SLJIT_R0, 0, SLJIT_R1, 0);
   guard(e, SLJIT_SIG_LESS, SLJIT_R2, 0, I, 0);
@@ -1592,6 +1601,9 @@ static bool emit_nat_loop(emitter* e, const pl_code* code,
   sljit_set_label(sljit_emit_cmp(e->c, stop[arms], x.reg, x.imm, y.reg, y.imm),
                   spill);
 
+  /* On a strict comparison arm the larger operand is nonzero. Only
+   * original slot registers can match this proof, never temporaries. */
+  int positive = arms == 4 ? x.reg : arms == 1 ? y.reg : I;
   loop_value stack[JIT_SCRATCH_REGS];
   unsigned depth = 0;
   for (const pl_op_t* o = body; o < tail; o += pl_bytecode_width(o)) {
@@ -1606,6 +1618,8 @@ static bool emit_nat_loop(emitter* e, const pl_code* code,
       binary(e, SLJIT_ADD | SLJIT_SET_OVERFLOW, dst, x.reg, x.imm, y.reg,
              y.imm);
       sljit_set_label(sljit_emit_jump(e->c, SLJIT_OVERFLOW), spill);
+    } else if (positive != I && x.reg == positive && y.reg == I && y.imm == 1) {
+      binary(e, SLJIT_SUB, dst, x.reg, 0, I, 1);
     } else {
       binary(e, SLJIT_SUB | SLJIT_SET_LESS, dst, x.reg, x.imm, y.reg, y.imm);
       (void)sljit_emit_select(e->c, SLJIT_LESS, dst, I, 0, dst);
@@ -1709,10 +1723,7 @@ static bool compile_code(pl_code* code) {
       break;
     case OP_PUSH_LIT:
       room(&e, 1);
-      /* Load through the owning decoded stream; do not invent ownership
-       * or relocation rules for literal objects in executable memory. */
-      mov(&e, SLJIT_R0, 0, I, (sljit_sw)(uintptr_t)&code->ops[pc + 1]);
-      mov(&e, SLJIT_R0, 0, M(SLJIT_R0), 0);
+      load_literal(&e, SLJIT_R0, o + 1);
       push(&e);
       break;
     case OP_PUSH_SLOT:

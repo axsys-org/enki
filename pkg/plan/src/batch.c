@@ -65,10 +65,18 @@ static bool overlay(pl_code* c, size_t pc, pl_op_t entry) {
 
 /* Preserve interior entries for branches and fallback. Only immediate
  * naturals can be copied into the overlay without a GC root. */
-static void prepare_slot_math(pl_code* c) {
-  for (size_t pc = 0; pc + 8 <= c->nops; pc += pl_bytecode_width(c->ops + pc)) {
+static void prepare_slot_ops(pl_code* c) {
+  for (size_t pc = 0; pc + 6 <= c->nops; pc += pl_bytecode_width(c->ops + pc)) {
     const pl_op_t* o = c->ops + pc;
-    if (o[0] != OP_PUSH_SLOT)
+#ifndef PL_CACHE_STATS
+    if (o[0] == OP_PUSH_LIT && pl_is_nat63(o[1]) && o[2] == OP_PUSH_SLOT &&
+        o[4] == OP_MK_APP && o[5] == 1) {
+      if (!overlay(c, pc, OP_LIT_SLOT_APP))
+        return;
+      continue;
+    }
+#endif
+    if (o[0] != OP_PUSH_SLOT || pc + 8 > c->nops)
       continue;
     bool literal = o[2] == OP_PUSH_LIT && pl_is_nat63(o[3]);
     if (!literal && o[2] != OP_PUSH_SLOT)
@@ -107,7 +115,7 @@ void pl_batch_prepare(pl_code* c, const uint8_t* targets) {
 #endif
   if (c->nops > 8192)
     return;
-  prepare_slot_math(c);
+  prepare_slot_ops(c);
   if (!enabled)
     return;
   for (size_t pc = 0; pc < c->nops;) {
@@ -205,6 +213,18 @@ void pl_batch_prepare(pl_code* c, const uint8_t* targets) {
         free(b.steps);
         return;
       }
+      /* Native lowering consumes the full plan. In the interpreter a
+       * slot operation can take over the two trailing pushes. */
+      b.slot_math = b.nsteps >= 2 && steps[b.nsteps - 2].op == OP_PUSH_SLOT &&
+                    (steps[b.nsteps - 1].op == OP_PUSH_LIT ||
+                     steps[b.nsteps - 1].op == OP_PUSH_SLOT) &&
+                    c->batch_ops[end - 4] != OP_PUSH_SLOT;
+      uint32_t count = b.nsteps - (b.slot_math ? 2u : 0u);
+      uint32_t i = 0;
+      while (i < count && steps[i].unary_app && steps[i + 1].op == OP_PUSH_SLOT)
+        i += 3;
+      if (i == count)
+        b.slot_rows = (uint8_t)(count / 3);
       memcpy(b.steps, steps, b.nsteps * sizeof(*steps));
       c->batches[c->nbatches++] = b;
     }
@@ -249,11 +269,25 @@ uint32_t pl_batch_run(pl_thread* t, pl_frame* fr, uint32_t start) {
   pl_cell* next = pl_bump(t, b->cells);
   pl_val* sp = t->vstack + t->vsp;
   pl_val* base = t->vstack + fr->argbase;
+  if (b->slot_rows) {
+    const pl_batch_step* s = b->steps;
+    for (uint32_t i = 0; i < b->slot_rows; ++i, s += 3) {
+      pl_val head = c->ops[s->arg];
+      const pl_val* arg = base + s[1].arg;
+      pl_cache_stat_alloc(t, PL_K_APP, PL_APP_CELLS(1));
+      next[0] = s->app_header;
+      next[1] = head;
+      next[2] = arg == sp ? head : *arg;
+      *sp++ = pl_make(PL_TAG_APP, next);
+      next += PL_APP_CELLS(1);
+    }
+    goto done;
+  }
   const pl_val* vars = NULL;
   if (b->vars)
     vars = fr->argc ? t->vstack + (size_t)fr->b : pl_env_slots(pl_ptr(fr->a));
 
-  const pl_batch_step* end = b->steps + b->nsteps;
+  const pl_batch_step* end = b->steps + b->nsteps - (b->slot_math ? 2 : 0);
   for (const pl_batch_step* s = b->steps; s < end; ++s) {
     uint32_t n = s->arg;
     if (s->unary_app) {
@@ -313,10 +347,11 @@ uint32_t pl_batch_run(pl_thread* t, pl_frame* fr, uint32_t start) {
       pl_check(false, "unexpected construction step");
     }
   }
+done:
   assert(next == t->heap->free);
   t->vsp = (size_t)(sp - t->vstack);
   PL_GC_ALLOW(t);
-  return b->end;
+  return b->slot_math ? b->end - 4 : b->end;
 }
 
 void pl_batch_free(pl_code* c) {

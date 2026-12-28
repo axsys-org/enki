@@ -594,8 +594,9 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
 }
 
 static void pl_gc_flip(pl_thread* t, pl_heap* h) {
+  if (!pl_heap_private(h)->release_pending)
+    pl_space_reuse(h->to, h->cells);
   pl_heap_private(h)->release_pending = false;
-  pl_space_reuse(h->to, h->cells);
   pl_collect_into(t, h, h->to);
   pl_cell* old_from = h->from;
   h->from = h->to;
@@ -619,9 +620,9 @@ void pl_gc_release_unused(pl_heap* h) {
 
 static void pl_gc_collect_for_allocation(pl_thread* t, pl_heap* h) {
   pl_gc_flip(t, h);
-#if defined(__linux__) && defined(MADV_FREE) && !defined(ENKI_WASM)
-  /* Defer MADV_FREE across fuel yields to avoid costly first writes
-   * when a runnable thread reuses the inactive space. */
+#ifndef ENKI_WASM
+  /* Keep small semispaces in use across flips and fuel yields. Only
+   * advise the inactive space once the thread stops running. */
   if (h->cells * sizeof(pl_cell) <= 512 * 1024) {
     if (t->suspendable)
       pl_heap_private(h)->release_pending = true;

@@ -25,18 +25,17 @@ GC_STRESS=1 make BUILD_TYPE=debug BUILD_DIR=build/stress test
 
 ## Actor heap page reuse
 
-On Linux, allocation collections on semispaces up to 512 KiB use
-`MADV_FREE` to let the kernel reclaim inactive pages. Writing to those pages
-again immediately can be expensive. During `pl_thread_run`, the collector
-therefore reuses them across flips and fuel yields. When the thread finishes,
+During a native `pl_thread_run`, allocation collections reuse semispaces up
+to 512 KiB across flips and fuel yields. This avoids repeatedly handing pages
+back to the kernel just before writing them again. When the thread finishes,
 blocks, raises an uncaught exception or is freed, it marks only the current
-inactive space reclaimable. A runnable thread can keep up to 512 KiB of
-inactive pages resident. Even after advice, pages can count toward RSS until
-reclaimed. Unused cells may contain old data.
+inactive space reclaimable. Linux uses `MADV_FREE` when available. macOS uses
+`MADV_FREE_REUSABLE` and pairs it with `MADV_FREE_REUSE` before reuse.
 
-Host allocations outside a run still advise the inactive space immediately.
-Larger semispaces, explicit collections, trims and failed advice calls retain
-the immediate discard policy.
+A runnable thread can keep up to 512 KiB of inactive pages resident. Even
+after advice, pages can count toward RSS until reclaimed. Unused cells may
+contain old data. Host allocations outside a run, larger semispaces, explicit
+collections and trims still advise or discard the inactive space immediately.
 
 ## Shared heap (gc2)
 
@@ -52,7 +51,9 @@ identifies groups with free slots. Sweep rebuilds free bits from survivor
 marks, masks off padding in the last group and accounts for reclaimed
 bytes once per slab. Allocation serials remain separate for rollback and
 are valid only in occupied slots. The marker follows the last child of an
-object directly, keeping linear chains off the worklist.
+object directly, keeping linear chains off the worklist. It checks shared
+slots and sets their mark bits inline. Only actor objects need an address
+range lookup and a separate set of visited addresses.
 
 GC2 marks while store mutators are stopped, removes dead weak index entries,
 then resumes execution and sweeps in a background thread. Allocators can help
@@ -809,6 +810,12 @@ instruction. Lazy branches check only the selected result. Unpin proxies use
 the runtime's acquire-load resolution. Force/DeepSeq/Equal retain runtime
 normalization and structural comparison for nonterminal values.
 
+The interpreter can build a unary row with a small natural head and a stack
+slot argument in one dispatch, even with `PL_BATCH=0`. It reserves space for
+one row and reloads the rooted argument after any collection. If the slot
+could read the head itself or either push needs stack growth, it executes
+the original instructions.
+
 The interpreter can read two operands directly for Add, Sub and Cmp followed
 by a branch. The first operand is a stack slot and the second is a slot or
 an immediate small natural. A private overlay changes only the first dispatch.
@@ -838,6 +845,8 @@ For one to three arguments, SLJIT can keep them in registers across a loop
 whose header compares two slots or immediate naturals and branches three
 ways. The repeating arm can push arguments and immediate naturals and apply
 Add or Sub while the temporary operands fit in the remaining registers.
+If a strict comparison proves a slot positive, subtracting one from that
+original slot needs no clamp. Computed values still use saturating subtraction.
 The first transfer checks argument tags and stack capacity. Each iteration
 must have enough fuel for the entire path before it can commit its new
 arguments. On overflow, low fuel or a different branch, the last committed
@@ -952,7 +961,9 @@ The decoder groups straight-line pushes and at least two fixed-size APP or
 THKE constructions into bounded plans (64 instructions, 4096 cells).
 The interpreter checks the input depth and variables before reserving stack
 and heap space once. On success it executes the prepared steps and resumes
-at the first instruction after the plan. A literal head, one pushed argument
+after the plan, except when the final two pushes begin a fused slot operation.
+In that case the interpreter leaves both pushes to that operation.
+A literal head, one pushed argument
 and a unary APP can execute in one step with a precomputed object header.
 A failed guard leaves the machine untouched and dispatches the original
 instruction.
@@ -980,10 +991,11 @@ batch's original interpreter entry.
 When a batch ends in two pushes followed by Add, Sub or Cmp, native execution
 passes the operands directly in registers. Resuming at the arithmetic opcode
 still loads both operands from the VM stack.
-There are no native entry points in the middle of construction. Literal loads
-still go through canonical decoded bytecode, and newly constructed objects can
-be shared by later steps. Known primitive thunks retain their resolved index
-and NOUPD flag; potentially raising primitives remain lazy.
+There are no native entry points in the middle of construction. SLJIT embeds
+direct naturals as immediates and loads moving literals from canonical decoded
+bytecode. Later steps can share newly constructed objects. Known primitive
+thunks retain their resolved index and NOUPD flag. Potentially raising
+primitives remain lazy.
 
 `PL_GC_STRESS` and `PL_CACHE_STATS` builds deliberately use the C batch path to
 retain forced collections and allocation counters. The native batch tests

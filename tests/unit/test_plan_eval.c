@@ -276,6 +276,38 @@ TEST(apply, nested_kal_function_keeps_lazy_arg_across_yield) {
   }
 }
 
+TEST(apply, kal_reservation_preserves_environment_and_operands) {
+  /* With one fuel step left, both sides of ((K slot1) (id 9)) need
+   * thunks. Exercise an exact fit and a collecting reservation. */
+  for (size_t spare = 0; spare <= 2 * PL_THUNK_CELLS; spare += PL_THUNK_CELLS) {
+    test_rt rt = test_rt_new();
+    pl_thread* t = rt.t;
+    pl_vpush(t, test_app2(t, 0, test_law(t, 2, 0, 1), 1));
+    pl_vpush(t, test_app2(t, 0, test_law(t, 1, 0, 1), 9));
+    pl_vpush(t, test_app2(t, 0, t->vstack[0], t->vstack[1]));
+    pl_vpush(t, test_app1(t, 42, 7));
+    pl_gc_reserve(t, PL_ENV_CELLS(2) + PL_THUNK_CELLS);
+    pl_val env = pl_mk_env(t, 2);
+    pl_env_slots(pl_ptr(env))[1] = t->vstack[3];
+    pl_val call = pl_mk_thunk(t, env, t->vstack[2]);
+    t->vsp = 0;
+    pl_thread_start(t, call);
+    (void)pl_bump(t, pl_gc_headroom(t) - spare);
+    ASSERT_EQ(pl_thread_run(t, 2), PL_RUN_YIELDED);
+    ASSERT_EQ(t->vsp, 0);
+    pl_gc_collect_now(t);
+    ASSERT_EQ(pl_thread_run(t, 100), PL_RUN_DONE);
+    pl_cell* result = pl_as(PL_TAG_APP, pl_thread_result(t));
+    ASSERT_NOT_NULL(result);
+    ASSERT_EQ(pl_app_head(result), 42);
+    ASSERT_EQ(pl_app_n(result), 1);
+    ASSERT_EQ(pl_app_args(result)[0], 7);
+    ASSERT_EQ(t->vsp, 0);
+    ASSERT_EQ(t->fsp, 0);
+    test_rt_free(&rt);
+  }
+}
+
 TEST(apply, slow_bytecode_thunk_applies_unknown_arity) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
@@ -4039,13 +4071,16 @@ TEST(sljit, exact_law_calls_transfer_frames_natively) {
       jit_warm_law(t, caller);
       for (unsigned proxy = 0; proxy < 2; proxy++) {
         for (unsigned local = 0; local < 2; local++) {
-          for (unsigned depth = 0; depth <= 8; depth += 8) {
+          /* Exercise sparse writeback with either strict slot already ready. */
+          for (unsigned indirect = 0; indirect < 4; indirect++) {
+            unsigned first = (indirect & 1) ? 8 : 0;
+            unsigned second = (indirect & 2) ? 8 : 0;
             t->fsp = 0;
             t->vsp = 3;
             pl_vpush(t, t->vstack[1]);
             pl_vpush(t, t->vstack[proxy ? 2 : 0]);
-            pl_vpush(t, jit_test_indirections(t, 7, depth));
-            pl_vpush(t, jit_test_indirections(t, 42, depth));
+            pl_vpush(t, jit_test_indirections(t, 7, first));
+            pl_vpush(t, jit_test_indirections(t, 42, second));
             pl_frame* fr = pl_fpush(t);
             *fr = (pl_frame){.kind = local ? PL_F_EXEC : PL_F_EXECV,
                              .code = caller,
@@ -4063,7 +4098,7 @@ TEST(sljit, exact_law_calls_transfer_frames_natively) {
             ASSERT_EQ(fr->argc, 3);
             ASSERT_EQ(fr->argbase, fr->b + 3);
             ASSERT_EQ(fr->a, 0);
-            ASSERT_EQ(t->fuel, strict ? 98 : 98 - depth);
+            ASSERT_EQ(t->fuel, strict ? 98 : 98 - second);
             ASSERT_EQ(t->vstack[t->vsp - 1], 42);
             ASSERT_EQ(t->heap->free, before);
             if (!tail)
@@ -5394,6 +5429,54 @@ TEST(sljit, numeric_loop_commits_whole_iterations) {
     }
     t->vsp = 1;
     pl_bytecode_free(c);
+  }
+  test_rt_free(&rt);
+}
+
+TEST(sljit, loop_subtraction_uses_only_the_proven_positive_slot) {
+  if (getenv("PL_JIT") && strcmp(getenv("PL_JIT"), "1") != 0)
+    SKIP_TEST("disabled by PL_JIT");
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+  pl_vpush(t, test_p66(t));
+  enum { HEAD = 7, DONE = 20, BODY = 23, TAIL = 33 };
+  /* Enter the same body on each possible comparison outcome. One
+   * iteration must commit before the next header runs out of fuel. */
+  for (unsigned arm = 0; arm < 3; arm++) {
+    for (unsigned step = 1; step <= 2; step++) {
+      // clang-format off
+      pl_val ops[] = {
+        OP_PUSH_LIT, 0, OP_PUSH_LIT, 0, OP_TAILBLK, HEAD, 2,
+        OP_PUSH_SLOT, 0, OP_PUSH_SLOT, 1,
+        OP_CALL_KNOWN, 2, t->vstack[0], ax_s3('C', 'm', 'p'),
+        OP_BR, 3, arm == 0 ? BODY : DONE, arm == 1 ? BODY : DONE,
+        arm == 2 ? BODY : DONE,
+        OP_PUSH_SLOT, 0, OP_RET,
+        OP_PUSH_SLOT, 0, OP_PUSH_LIT, step,
+        OP_CALL_KNOWN, 2, t->vstack[0], ax_s3('S', 'u', 'b'),
+        OP_PUSH_SLOT, 1, OP_TAILBLK, HEAD, 2, OP_RET
+      };
+      // clang-format on
+      pl_code* c = test_decode_ops(t, sizeof ops / sizeof ops[0], ops);
+      ASSERT_NOT_NULL(c);
+      ASSERT_NOT_NULL(c->jit_ops);
+      ASSERT_EQ(c->ops[TAIL], OP_TAILBLK);
+      pl_frame fr = {.code = c, .argbase = 1};
+      t->fuel = 100;
+      for (unsigned k = 0; k < 128 && !pl_jit_compiled(c); k++)
+        ASSERT_EQ(pl_jit_run(t, &fr, TAIL), TAIL);
+      ASSERT(pl_jit_compiled(c));
+      pl_vpush(t, arm == 2 ? 1 : 0);
+      pl_vpush(t, arm == 0 ? 1 : 0);
+      t->fuel = 9;
+      ASSERT_EQ(pl_jit_run(t, &fr, TAIL), HEAD);
+      ASSERT_EQ(t->fuel, 1);
+      ASSERT_EQ(t->vsp, 3);
+      ASSERT_EQ(t->vstack[1], 0);
+      ASSERT_EQ(t->vstack[2], arm == 0 ? 1 : 0);
+      t->vsp = 1;
+      pl_bytecode_free(c);
+    }
   }
   test_rt_free(&rt);
 }
