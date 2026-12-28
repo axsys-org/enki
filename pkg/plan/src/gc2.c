@@ -58,6 +58,7 @@ typedef struct gc2_span {
   size_t offset, bytes, stride, klass;
   uint64_t nonfull;
   uint32_t count, used;
+  uint32_t active; /* lowest set bit index of nonfull while available */
   bool available;
   /* Only slabs holding host resources need a finalizer table. */
   gc2_finalizer** finalizers;
@@ -238,7 +239,10 @@ static void unavailable(struct pl_gc2* g, gc2_span* sp) {
 }
 
 static void available(struct pl_gc2* g, gc2_span* sp) {
-  if (sp->klass == GC2_CLASSES || sp->available || !sp->nonfull)
+  if (sp->klass == GC2_CLASSES || !sp->nonfull)
+    return;
+  sp->active = (uint32_t)__builtin_ctzll(sp->nonfull);
+  if (sp->available)
     return;
   sp->avail_prev = NULL;
   sp->avail_next = g->available[sp->klass];
@@ -522,7 +526,7 @@ static inline ax_always_inline pl_cell* alloc_cells(pl_store* s, size_t cells) {
     }
   }
   pl_check(sp->nonfull, "gc2 full slab in allocation list");
-  uint32_t k = (uint32_t)__builtin_ctzll(sp->nonfull);
+  uint32_t k = sp->active;
   gc2_group* group = &sp->groups[k];
   uint32_t i = k * 64 + (uint32_t)__builtin_ctzll(group->free);
   group->free &= group->free - 1;
@@ -530,6 +534,8 @@ static inline ax_always_inline pl_cell* alloc_cells(pl_store* s, size_t cells) {
     sp->nonfull &= sp->nonfull - 1;
     if (!sp->nonfull)
       unavailable(g, sp);
+    else
+      sp->active = (uint32_t)__builtin_ctzll(sp->nonfull);
   }
   pl_check(g->serial < SIZE_MAX, "gc2 allocation serial overflow");
   sp->serial[i] = ++g->serial;

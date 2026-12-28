@@ -47,7 +47,9 @@ own buddy extent. Empty spans are discarded and coalesced. Live objects never
 move. Actor semispaces continue to use their existing mappings.
 
 A slab tracks free and marked slots in groups of 64. A summary bitmap
-identifies groups with free slots. Sweep rebuilds free bits from survivor
+identifies groups with free slots. Each slab remembers the first such
+group until it fills, sweep runs or rollback frees slots. This skips a
+bitmap search on most allocations. Sweep rebuilds free bits from survivor
 marks, masks off padding in the last group and accounts for reclaimed
 bytes once per slab. Allocation serials remain separate for rollback and
 are valid only in occupied slots. The marker follows the last child of an

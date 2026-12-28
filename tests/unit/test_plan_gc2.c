@@ -241,6 +241,31 @@ TEST(gc2, bitmap_boundaries_and_rollback_after_sweep) {
   }
 }
 
+TEST(gc2, skip_full_groups_and_rewind_on_rollback) {
+  test_rt rt = test_rt_new();
+  pl_val holes[3];
+  unsigned n = 0;
+  for (unsigned i = 0; i < 256; i++) {
+    pl_val v = app(rt.store, i);
+    if (i == 63 || i == 192 || i == 255)
+      holes[n++] = v;
+    else
+      pl_vpush(rt.t, v);
+  }
+  collect_wait(rt.store);
+  pl_store_lock(rt.store);
+  size_t mark = pl_store_mark(rt.store);
+  for (unsigned pass = 0; pass < 2; pass++) {
+    for (unsigned i = 0; i < 3; i++) {
+      pl_val v = app(rt.store, 0);
+      ASSERT_EQ(v, holes[i]);
+    }
+    pl_store_release(rt.store, mark);
+  }
+  pl_store_unlock(rt.store);
+  test_rt_free(&rt);
+}
+
 TEST(gc2, rollback_and_large_extent_reuse) {
   test_rt rt = test_rt_new();
   pl_store_lock(rt.store);
