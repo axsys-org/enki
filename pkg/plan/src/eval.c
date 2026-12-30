@@ -17,6 +17,7 @@
 #include "axsys/perf.h"
 #include "host_internal.h"
 #include "internal.h"
+#include "plan/law_prof.h"
 #include "jit.h"
 #include "plan/build.h"
 #include "plan/canon.h"
@@ -901,18 +902,25 @@ defer_thunk: {
   fr->kind = PL_F_UPDATE;
   fr->a = v;
   fr->b = expr; /* retained so exceptional unwind can restore the thunk */
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_thunk(t, 2);
   goto eval_expr;
 }
 
 defer_thke: {
   pl_cell* p = pl_ptr(v);
-  if (pl_thke_bane(p) & PL_BAN_NOUPD)
+  if (pl_thke_bane(p) & PL_BAN_NOUPD) {
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_on_thunk(t, 1);
     goto eval_thke_v; /* Zero/Once entry count: no blackhole, no update
                          frame; re-entry re-evaluates */
+  }
   if ((pl_hdr_flags(p[0]) & PL_F_HOLE) != 0)
     pl_raise_msg(t, "<<loop>>");
   __atomic_store_n(&p[0], pl_hdr_set_flag(p[0], PL_F_HOLE), __ATOMIC_RELEASE);
   pl_push_thke_update(t, base, v);
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_thunk(t, 0);
   goto eval_thke_v;
 }
 eval_thke_v: {
@@ -1024,14 +1032,20 @@ x_jit: {
   fr = &t->fstack[t->fsp - 1];
   xops = pl_jit_ops(fr->code);
   if (xpc == PL_JIT_RETURN) {
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_on_jit_run(t, fr->code, true, 0);
     v = pl_vpop(t);
     t->vsp = fr->kind == PL_F_EXECV ? (size_t)fr->b : fr->argbase;
     t->fsp--;
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_sync_fsp(t);
     pl_profile_tail_pop(t);
     goto ret; /* native code already charged argument/result/entry fuel */
   }
   fr->k = xpc;
   pl_op_t op = pl_batch_ops(fr->code)[xpc++];
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_jit_run(t, fr->code, false, (uint32_t)fr->code->ops[xpc - 1]);
   goto* op_tbl[op];
 }
 #endif
@@ -1244,6 +1258,8 @@ x_ret:
    * model expects it */
   t->vsp = fr->kind == PL_F_EXECV ? (size_t)fr->b : fr->argbase;
   t->fsp--;
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_sync_fsp(t);
   if (t->fuel > 1 && pl_is_whnf(v)) {
     t->fuel--;
     goto ret;
@@ -1257,6 +1273,8 @@ x_ret_ready:
   assert(pl_is_whnf(v));
   t->vsp = fr->kind == PL_F_EXECV ? (size_t)fr->b : fr->argbase;
   t->fsp--;
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_sync_fsp(t);
   if (t->fuel > 1) {
     t->fuel--;
     goto ret;
@@ -1984,6 +2002,12 @@ judge: {
       fr->code = scode;
       fr->k = pl_strict_entry(t, scode, hbase + 1, argc);
       fr->argbase = (uint32_t)t->vsp;
+      if (ax_unlikely(pl_law_prof_active())) {
+        bool is_jit_entry =
+            pl_jit_ops(scode)[fr->k] == OP_JIT;
+        pl_law_prof_enter_law(t, t->vstack[hbase], scode, (uint32_t)(t->fsp - 1),
+                              is_jit_entry, 1);
+      }
       goto exec;
     }
     /* An unpinned law some compiled code implements as a local block:
@@ -2004,8 +2028,17 @@ judge: {
       fr->code = (pl_code*)lb->code;
       fr->k = lb->target;
       fr->argbase = (uint32_t)(hbase + 1);
+      if (ax_unlikely(pl_law_prof_active())) {
+        bool is_jit_entry =
+            pl_jit_ops(lb->code)[lb->target] == OP_JIT;
+        pl_law_prof_enter_law(t, t->vstack[hbase], lb->code,
+                              (uint32_t)(t->fsp - 1), is_jit_entry, 2);
+      }
       goto exec;
     }
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_enter_law(t, t->vstack[hbase], scode, (uint32_t)t->fsp, false,
+                            3);
   }
   pl_cell* lp = pl_lawp(t->vstack[hbase]);
   ax_assume(pl_law_arity(lp) == argc, "JUDGE: arity mismatch");
@@ -2116,6 +2149,8 @@ ret_nf: {
     t->fsp--;
     goto ret;
   }
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_nf_visit(t);
   fr->kind = PL_F_NFOBJ;
   fr->a = v;
   fr->k = 0;
@@ -2462,6 +2497,8 @@ opdeep_next:
     while (fr->k < fr->argc && ((d->deep_mask >> fr->k) & 1u) == 0)
       fr->k++;
     if (fr->k < fr->argc) {
+      if (ax_unlikely(pl_law_prof_active()))
+        pl_law_prof_on_deep_force(t);
       /* read through the frame before push_nf may move the array */
       size_t slot = fr->argbase + fr->k;
       pl_push_nf(t);
@@ -2486,6 +2523,15 @@ op_body_ready: {
                         * not record (covers direct ops, the io hook,
                         * and coordination requests alike) */
   pl_val r;
+  bool lp_op = ax_unlikely(pl_law_prof_active());
+  uint64_t lp_t0 = 0, lp_a0 = 0, lp_p0 = 0;
+  if (lp_op) {
+    struct timespec lts;
+    clock_gettime(CLOCK_MONOTONIC, &lts);
+    lp_t0 = (uint64_t)lts.tv_sec * UINT64_C(1000000000) + (uint64_t)lts.tv_nsec;
+    lp_a0 = pl_heap_cum_alloc_bytes(t->heap);
+    lp_p0 = pl_heap_cum_promo_bytes(t->heap);
+  }
   if (ax_unlikely(d->host_effect && t->rplan_effect_f != NULL))
     t->rplan_effect_f(t);
   /* direct host effects route through per-thread / replay interceptors */
@@ -2499,6 +2545,18 @@ op_body_ready: {
       r = pl_host_effect_run(t, d->host_op, argbase);
   } else {
     r = d->body(t, argbase);
+  }
+  if (lp_op) {
+    struct timespec lts;
+    clock_gettime(CLOCK_MONOTONIC, &lts);
+    uint64_t lp_t1 =
+        (uint64_t)lts.tv_sec * UINT64_C(1000000000) + (uint64_t)lts.tv_nsec;
+    uint64_t lp_a1 = pl_heap_cum_alloc_bytes(t->heap);
+    uint64_t lp_p1 = pl_heap_cum_promo_bytes(t->heap);
+    pl_law_prof_on_primop(t, opi, d->opset, d->name, d->name_c, d->argc,
+                          lp_t1 >= lp_t0 ? lp_t1 - lp_t0 : 0,
+                          lp_a1 >= lp_a0 ? lp_a1 - lp_a0 : 0,
+                          lp_p1 >= lp_p0 ? lp_p1 - lp_p0 : 0);
   }
   t->centry_depth--;
   t->vsp = argbase - 1; /* drop args and the name slot */

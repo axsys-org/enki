@@ -19,6 +19,8 @@
 
 #include "axsys/allocator.h"
 #include "axsys/assume.h"
+#include "axsys/diag.h"
+#include "plan/law_prof.h"
 #include "axsys/profile.h"
 #include "axsys/util.h"
 #include "enki/actor.h"
@@ -973,6 +975,7 @@ typedef struct wisp_gui_args {
 
 static void* wisp_gui_render_thread(void* raw) {
   wisp_gui_args* a = raw;
+  ax_diag_set_thread_name("Render/VM-Root");
   pl_nogfx_set_render_thread();
   a->rc = wisp_run_body(a->argc, a->argv, a->argi, a->file_root_c, a->mounts,
                         a->mount_count, a->profile_json_c, a->tracy_wait_s,
@@ -1164,6 +1167,9 @@ static int boot_from_files(int argc, char** argv, pl_file_mount* mounts) {
 }
 
 int main(int argc, char** argv) {
+  ax_diag_init();
+  pl_law_prof_init();
+  ax_diag_set_thread_name("OS-Main/Cocoa-SDL");
   en_bundle bundle;
   char bundle_err[256];
   int found = en_bundle_locate(&bundle, bundle_err, sizeof(bundle_err));
@@ -1204,6 +1210,8 @@ int main(int argc, char** argv) {
   pl_file_mount* mounts = calloc((size_t)argc + 1, sizeof(*mounts));
   ax_assume(mounts != NULL, "oom");
   int status = boot_from_files(argc, argv, mounts);
+  pl_law_prof_finish();
+  ax_diag_finish();
   for (size_t i = 0; mounts[i].root; i++)
     free((void*)mounts[i].root);
   free(mounts);

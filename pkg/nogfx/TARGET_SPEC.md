@@ -635,6 +635,8 @@ in `include/buffer_ops.def`, preserving all existing operation indices.
 | `GfxUploadBuffer` | [CpuGpuRange, ByteBuffer] | [destination_offset, source_offset, count] | unit |
 | `GfxUploadBufferRelocated` | [CpuGpuRange, ByteBuffer, refs...] | [destination_offset, source_offset, count, relocations] | unit |
 | `GfxUploadBufferBatch` | [CpuGpuRange, ByteBuffer] | \[\[[destination_offset, source_offset, count], ...\]\] | unit |
+| `DiagMark` | [] | [cat, kind, phase, a, b, c, d] | 0 |
+| `DiagConfig` | [] | [] | [enabled, level, exp_mask, nursery_bytes, old_alloc, old_live, gc2_live, gc2_alloc] |
 
 Source bytes are borrowed until completion of the call, copied directly to the
 CPU-visible GPU allocation, and never encoded through the bar bridge protocol.

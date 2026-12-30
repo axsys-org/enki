@@ -20,6 +20,7 @@
 #include "plan/debug.h"
 #include "plan/eval.h"
 #include "axsys/allocator.h"
+#include "axsys/diag.h"
 #include "plan/nat.h"
 #include "plan/rplan.h"
 #include "plan/nogfx.h"
@@ -923,13 +924,17 @@ static er_mt_executor* er_gfx_wake_ex = NULL;
 void er_gfx_wake(void) {
   pthread_mutex_lock(&er_gfx_wake_mu);
   er_mt_executor* ex = er_gfx_wake_ex;
+  uint64_t gen = 0;
   if (ex != NULL) {
     pthread_mutex_lock(&ex->sys->mu);
     ex->gfx_wake_gen++;
+    gen = ex->gfx_wake_gen;
     pthread_cond_signal(&ex->controller_cv);
     pthread_mutex_unlock(&ex->sys->mu);
   }
   pthread_mutex_unlock(&er_gfx_wake_mu);
+  if (gen && ax_diag_enabled())
+    ax_diag_emit(AX_DCAT_INPUT, AX_DK_OS_WAKE, AX_DPH_INSTANT, gen, 0, 0, 0);
 }
 
 static void er_gfx_wake_register(er_mt_executor* ex) {
@@ -949,8 +954,17 @@ static void er_gfx_wake_unregister(er_mt_executor* ex) {
 }
 
 static void er_controller_wait(er_mt_executor* ex) {
-  if (!ex->sys->gfx_pending_n) {
+  bool diag = ax_diag_enabled();
+  uint64_t t0 = diag ? ax_diag_now_ns() : 0;
+  uint64_t wg0 = ex->gfx_wake_gen;
+  size_t pend = ex->sys->gfx_pending_n;
+  if (!pend) {
     pthread_cond_wait(&ex->controller_cv, &ex->sys->mu);
+    if (diag) {
+      uint64_t t1 = ax_diag_now_ns();
+      ax_diag_emit_at(t1, AX_DCAT_SCHED, AX_DK_CTRL_WAIT, AX_DPH_COMPLETE,
+                      t1 - t0, 0, ex->gfx_wake_gen != wg0 ? 1u : 0u, 0);
+    }
     return;
   }
   struct timespec until;
@@ -961,6 +975,12 @@ static void er_controller_wait(er_mt_executor* ex) {
     until.tv_nsec -= 1000000000;
   }
   pthread_cond_timedwait(&ex->controller_cv, &ex->sys->mu, &until);
+  if (diag) {
+    uint64_t t1 = ax_diag_now_ns();
+    ax_diag_emit_at(t1, AX_DCAT_SCHED, AX_DK_CTRL_WAIT, AX_DPH_COMPLETE,
+                    t1 - t0, (uint64_t)pend,
+                    ex->gfx_wake_gen != wg0 ? 1u : 0u, 0);
+  }
 }
 #endif
 
@@ -1553,7 +1573,15 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
     if (root->status == ER_ACTOR_RUNNABLE) {
       pthread_mutex_unlock(&sys->mu);
       er_gc2_poll(sys->store);
+      bool d_mw = ax_diag_enabled();
+      uint64_t mw0 = d_mw ? ax_diag_now_ns() : 0;
       pl_store_mutator_enter(sys->store);
+      if (d_mw) {
+        uint64_t mw1 = ax_diag_now_ns();
+        if (mw1 - mw0 >= 50000u)
+          ax_diag_emit_at(mw1, AX_DCAT_SCHED, AX_DK_MUTATOR_WAIT,
+                          AX_DPH_COMPLETE, mw1 - mw0, 0, 0, 0);
+      }
       gc2_active = true;
       pl_run_status s = pl_thread_run(root->t, sys->cfg.root_quantum);
       pthread_mutex_lock(&sys->mu);

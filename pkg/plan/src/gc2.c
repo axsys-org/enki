@@ -1,6 +1,7 @@
 #include "gc2_internal.h"
 #include "axsys/assume.h"
 #include "axsys/buddy.h"
+#include "axsys/diag.h"
 #include "axsys/ds.h"
 #include "batch.h"
 #include "old_heap.h"
@@ -1280,24 +1281,33 @@ static void mark_concurrent_and_pause2(pl_store* s) {
   pthread_cond_broadcast(&g->world_cv);
   pthread_mutex_unlock(&g->world_mu);
 
-  if (trace) {
+  if (trace || ax_diag_enabled()) {
     uint64_t t_p2_1 = gc2_mono_ns();
-    double p1_ms = (double)g->cycle_p1_ns / 1e6;
-    double stop1_ms = (double)g->cycle_stop1_ns / 1e6;
-    double conc_ms = (double)(t_conc1 - t_conc0) / 1e6;
-    double stop2_ms = (double)(t_p2_0 - t_conc1) / 1e6;
-    double p2_ms = (double)(t_p2_1 - t_p2_0) / 1e6;
-    fprintf(stderr,
-            "[GC2] stw=%.2fms (p1=%.2fms stop1=%.2fms p2=%.2fms stop2=%.2fms) "
-            "conc_mark=%.2fms live=%.2fMB alloc_since=%.2fMB budget=%.2fMB "
-            "ext=%.2fMB spans=%zu force=%d\n",
-            p1_ms + p2_ms, p1_ms, stop1_ms, p2_ms, stop2_ms, conc_ms,
-            (double)live_after / (1024.0 * 1024.0),
-            (double)g->cycle_alloc_before / (1024.0 * 1024.0),
-            (double)g->cycle_budget_before / (1024.0 * 1024.0),
-            (double)g->cycle_ext_before / (1024.0 * 1024.0), n,
-            g->cycle_force ? 1 : 0);
-    fflush(stderr);
+    if (ax_diag_enabled()) {
+      uint64_t stop2_ns = t_p2_0 >= t_conc1 ? (t_p2_0 - t_conc1) : 0;
+      uint64_t p2_ns = t_p2_1 >= t_p2_0 ? (t_p2_1 - t_p2_0) : 0;
+      uint64_t conc_ns = t_conc1 >= t_conc0 ? (t_conc1 - t_conc0) : 0;
+      ax_diag_emit_at(t_p2_1, AX_DCAT_GC, AX_DK_GC2_P2, AX_DPH_COMPLETE,
+                      p2_ns, stop2_ns, (uint64_t)live_after, conc_ns);
+    }
+    if (trace) {
+      double p1_ms = (double)g->cycle_p1_ns / 1e6;
+      double stop1_ms = (double)g->cycle_stop1_ns / 1e6;
+      double conc_ms = (double)(t_conc1 - t_conc0) / 1e6;
+      double stop2_ms = (double)(t_p2_0 - t_conc1) / 1e6;
+      double p2_ms = (double)(t_p2_1 - t_p2_0) / 1e6;
+      fprintf(stderr,
+              "[GC2] stw=%.2fms (p1=%.2fms stop1=%.2fms p2=%.2fms stop2=%.2fms) "
+              "conc_mark=%.2fms live=%.2fMB alloc_since=%.2fMB budget=%.2fMB "
+              "ext=%.2fMB spans=%zu force=%d\n",
+              p1_ms + p2_ms, p1_ms, stop1_ms, p2_ms, stop2_ms, conc_ms,
+              (double)live_after / (1024.0 * 1024.0),
+              (double)g->cycle_alloc_before / (1024.0 * 1024.0),
+              (double)g->cycle_budget_before / (1024.0 * 1024.0),
+              (double)g->cycle_ext_before / (1024.0 * 1024.0), n,
+              g->cycle_force ? 1 : 0);
+      fflush(stderr);
+    }
   }
 }
 #endif
@@ -1354,7 +1364,8 @@ static bool collect(pl_store* s, bool force) {
   return true;
 #else
   bool trace = gc2_trace_enabled();
-  uint64_t t0 = trace ? gc2_mono_ns() : 0;
+  bool diag = ax_diag_enabled();
+  uint64_t t0 = (trace || diag) ? gc2_mono_ns() : 0;
 
   /* Claim the right to initiate a collection cycle before stopping the world.
    * Non-forced polls never stall behind an active concurrent mark/sweep. */
@@ -1418,16 +1429,16 @@ retry:
     return false;
   }
   pthread_mutex_unlock(&g->world_mu);
-  uint64_t t_p1_0 = trace ? gc2_mono_ns() : 0;
+  uint64_t t_p1_0 = (trace || diag) ? gc2_mono_ns() : 0;
 
   /* No mutator can own save_mu/mu now. Follow the store's lock order. */
   pl_store_save_lock(s);
   pl_store_lock(s);
   pthread_mutex_lock(&g->mu);
-  g->cycle_trace = trace;
+  g->cycle_trace = trace || diag;
   g->cycle_force = force;
   g->cycle_t0_ns = t0;
-  g->cycle_stop1_ns = trace ? (t_p1_0 - t0) : 0;
+  g->cycle_stop1_ns = (trace || diag) ? (t_p1_0 - t0) : 0;
   g->cycle_alloc_before = g->allocated_since;
   g->cycle_budget_before = g->budget;
   g->cycle_ext_before = g->stats.external_bytes;
@@ -1440,7 +1451,13 @@ retry:
   __atomic_store_n(&g->requested, false, __ATOMIC_RELEASE);
   __atomic_store_n(&g->marking, true, __ATOMIC_RELEASE);
   g->collecting = false;
-  g->cycle_p1_ns = trace ? (gc2_mono_ns() - t_p1_0) : 0;
+  uint64_t t_p1_1 = (trace || diag) ? gc2_mono_ns() : 0;
+  g->cycle_p1_ns = (trace || diag) ? (t_p1_1 - t_p1_0) : 0;
+  if (diag) {
+    ax_diag_emit_at(t_p1_1, AX_DCAT_GC, AX_DK_GC2_P1, AX_DPH_COMPLETE,
+                    g->cycle_p1_ns, g->cycle_stop1_ns,
+                    (uint64_t)g->stats.live_bytes, force ? 1u : 0u);
+  }
   pthread_cond_broadcast(&g->cv);
   pthread_mutex_unlock(&g->mu);
   pl_store_unlock(s);

@@ -284,7 +284,13 @@ if (op == "FontShape") {
   auto input = get<sf_shape_request>(c, at(d, 0));
   sf_result* owner = nullptr;
   const sf_run* out = nullptr;
+  uint64_t fs_t0 = (ax_diag_enabled() && ax_diag_level() >= 2) ? ax_diag_now_ns() : 0;
   sfcheck(sf_shape((sf_font*)p->ptr, &input, &owner, &out));
+  if (fs_t0) {
+    uint64_t fs_t1 = ax_diag_now_ns();
+    ax_diag_emit_at(fs_t1, AX_DCAT_LAYOUT, AX_DK_FONT_SHAPE, AX_DPH_COMPLETE,
+                    fs_t1 - fs_t0, out ? (uint64_t)out->count : 0, 0, 0);
+  }
   std::unique_ptr<sf_result, decltype(&sf_release)> guard(owner, sf_release);
   V v = val(*out);
   size_t count = out->count;
@@ -585,12 +591,33 @@ if (op == "GfxWaitTimeline") {
   auto want = get<uint64_t>(c, at(d, 0));
   /* Never block the UI/executor controller thread: park the actor until
    * completed >= want so other actors can still submit/signal work. */
-  c.pending = nogfx_timeline_completed_value(sem) < want;
+  uint64_t comp = nogfx_timeline_completed_value(sem);
+  c.pending = comp < want;
+  if (c.pending)
+    arm_timeline_wake(p, want);
+  if (ax_diag_enabled()) {
+    uint64_t& wstart = p->wait_deadlines[c.session];
+    if (c.pending) {
+      if (!wstart) {
+        wstart = ax_diag_now_ns();
+        ax_diag_emit_at(wstart, AX_DCAT_GPU, AX_DK_GFX_WAIT_TL_B, AX_DPH_BEGIN,
+                        want, comp, 0, 0);
+      }
+    } else if (wstart) {
+      uint64_t wend = ax_diag_now_ns();
+      ax_diag_emit_at(wend, AX_DCAT_GPU, AX_DK_GFX_WAIT_TL_E, AX_DPH_END,
+                      want, comp, wend - wstart, 0);
+      p->wait_deadlines.erase(c.session);
+    }
+  }
   return c.result;
 }
 if (op == "GfxWaitIdle") {
   c.args(d, 0, 1);
-  c.pending = device_busy(c.handle(0, "Device"));
+  auto dev = c.handle(0, "Device");
+  c.pending = device_busy(dev);
+  if (c.pending)
+    arm_device_idle_wake(dev);
   return c.result;
 }
 if (op == "GfxCreateGpuHeap") {
@@ -814,19 +841,15 @@ if (op == "GfxResetCommandPool") {
   nogfx_reset_command_pool((nogfx_command_pool*)p->ptr);
   ++p->generation;
   p->timestamps.clear();
-  for (auto& w : resources)
-    if (auto q = w.lock())
-      if (q->kind == "Commands" && q->parent.lock() == p) {
-        clear_cmd_ready(q);
-        ++q->generation;
-        for (auto& fw : resources)
-          if (auto fv = fw.lock())
-            if (fv->kind == "FrameView" && fv->parent.lock() == q)
-              close_resource(fv);
-        q->state = 4;
-        q->deps.clear();
-        depend(q, p);
-      }
+  auto cmds = std::move(p->pool_cmds);
+  p->pool_cmds.clear();
+  for (auto& w : cmds)
+    if (auto q = w.lock()) {
+      q->state = 4;
+      q->deps.clear();
+      close_resource(q, /*stale_gen=*/true);
+    }
+  retire();
   return c.result;
 }
 if (op == "GfxBeginCommands") {
@@ -838,6 +861,8 @@ if (op == "GfxBeginCommands") {
   q->parent_generation = p->generation;
   q->value = p->value;
   depend(q, p);
+  p->pool_cmds.push_back(q);
+  register_recording(q);
   c.output(q);
   return c.result;
 }
@@ -845,7 +870,13 @@ if (op == "GfxEndCommands") {
   c.args(d, 0, 1);
   auto p = commands(c, 0);
   require(p->state == 0, "render pass still active");
+  uint64_t ec_t0 = ax_diag_enabled() ? ax_diag_now_ns() : 0;
   nogfx_end_commands((nogfx_command_buffer*)p->ptr);
+  if (ec_t0) {
+    uint64_t ec_t1 = ax_diag_now_ns();
+    ax_diag_emit_at(ec_t1, AX_DCAT_GPU, AX_DK_GFX_END_CMDS, AX_DPH_COMPLETE,
+                    ec_t1 - ec_t0, 0, 0, 0);
+  }
   p->state = 2;
   return c.result;
 }
@@ -856,6 +887,15 @@ if (op == "GfxSubmit") {
   uint32_t queue = get<uint32_t>(c, at(d, 1));
   auto flight = prepare_submit(c, dev, desc, queue, false);
   nogfx_submit((nogfx_device*)dev->ptr, &desc, queue);
+  if (flight.timeline)
+    promote_unsubmitted_waits(flight.timeline, flight.value);
+  if (ax_diag_enabled()) {
+    uint64_t s_ns = ax_diag_now_ns();
+    ax_diag_emit_at(s_ns, AX_DCAT_GPU, AX_DK_GFX_SUBMIT, AX_DPH_INSTANT,
+                    flight.value, (uint64_t)flights.size() + 1u, 0, 0);
+    if (flight.timeline)
+      gpu_obs_enqueue(flight.timeline, flight.value, s_ns);
+  }
   flights.push_back(std::move(flight));
   return c.result;
 }
@@ -866,6 +906,19 @@ if (op == "GfxSubmitAndPresent") {
   uint32_t queue = 0;
   auto flight = prepare_submit(c, dev, desc, queue, true);
   nogfx_submit_and_present((nogfx_device*)dev->ptr, &desc);
+  if (flight.timeline)
+    promote_unsubmitted_waits(flight.timeline, flight.value);
+  if (!g_replay_first_present.load(std::memory_order_relaxed)) {
+    g_replay_first_present.store(true, std::memory_order_release);
+    g_replay_cv.notify_all();
+  }
+  if (ax_diag_enabled()) {
+    uint64_t s_ns = ax_diag_now_ns();
+    ax_diag_emit_at(s_ns, AX_DCAT_GPU, AX_DK_GFX_SUBMIT, AX_DPH_INSTANT,
+                    flight.value, (uint64_t)flights.size() + 1u, 1, 0);
+    if (flight.timeline)
+      gpu_obs_enqueue(flight.timeline, flight.value, s_ns);
+  }
   flights.push_back(std::move(flight));
   return c.result;
 }
@@ -873,13 +926,21 @@ if (op == "GfxAcquire") {
   c.args(d, 0, 1);
   auto p = commands(c, 0);
   require(p->state == 0 && p->value == 0 && !p->ready, "acquire state");
+  uint64_t acq_t0 = ax_diag_enabled() ? ax_diag_now_ns() : 0;
   auto f = nogfx_acquire((nogfx_command_buffer*)p->ptr);
+  if (acq_t0) {
+    uint64_t acq_t1 = ax_diag_now_ns();
+    ax_diag_emit_at(acq_t1, AX_DCAT_GPU, AX_DK_GFX_ACQUIRE, AX_DPH_COMPLETE,
+                    acq_t1 - acq_t0, (uint64_t)f.extent.x, (uint64_t)f.extent.y,
+                    f.render_view ? 1u : 0u);
+  }
   c.result = row({val(f.extent), absent()});
   if (f.render_view) {
     auto q = make("FrameView", f.render_view);
     q->parent = p;
     q->parent_generation = p->generation;
     depend(q, p->deps[0]);
+    p->cmd_views.push_back(q);
     c.output(q);
     c.result.a[1] = some(num(0));
     p->ready = true;

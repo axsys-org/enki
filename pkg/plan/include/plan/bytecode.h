@@ -44,6 +44,7 @@ typedef struct pl_code {
 #if defined(PL_SLJIT) || defined(PL_AOT)
   struct pl_jit* jit; /* optional process-local native regions */
   pl_op_t* jit_ops;   /* dispatch overlay; canonical decoded ops stay intact */
+  uint8_t jit_reject_reason;
 #endif
 } pl_code;
 

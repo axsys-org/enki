@@ -417,10 +417,23 @@ struct pl_heap {
   struct pl_old_heap* old;
   pl_cell** remset;
   size_t remset_n, remset_cap;
+  uint64_t diag_nursery_cum_bytes;
+  uint64_t diag_promo_cum_bytes;
 #ifndef NDEBUG
   int forbid_depth;
 #endif
 };
+
+static inline uint64_t pl_heap_cum_alloc_bytes(const pl_heap* h) {
+  if (!h)
+    return 0;
+  return h->diag_nursery_cum_bytes +
+         (uint64_t)((size_t)(h->free - h->from) * sizeof(pl_cell));
+}
+
+static inline uint64_t pl_heap_cum_promo_bytes(const pl_heap* h) {
+  return h ? h->diag_promo_cum_bytes : 0;
+}
 
 static inline ax_always_inline bool pl_heap_is_old(const pl_heap* h,
                                                    const pl_cell* p) {

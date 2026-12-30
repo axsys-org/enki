@@ -12,6 +12,8 @@
 #endif
 
 #include "axsys/assume.h"
+#include "axsys/diag.h"
+#include "plan/law_prof.h"
 #include "axsys/ds.h"
 #include "axsys/perf.h"
 #include "internal.h"
@@ -609,7 +611,11 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
   for (size_t i = 0; i < h->nroots; i++)
     if (h->roots[i].fn == pl_thread_roots)
       pl_collect_update_targets(&gc, h->roots[i].ctx);
+  size_t before_used = (size_t)(h->free - h->from);
   h->live_cells = (size_t)(gc.target_free - target);
+  if (before_used > h->live_cells)
+    h->diag_nursery_cum_bytes +=
+        (uint64_t)((before_used - h->live_cells) * sizeof(pl_cell));
   h->free = gc.target_free;
 }
 
@@ -882,7 +888,8 @@ static void pl_minor_collect(pl_thread* t, pl_heap* h, size_t need_cells,
   ax_assume(h->forbid_depth == 0, "collection inside a no-collect window (I1)");
 #endif
   int trace = pl_gc_trace_level();
-  uint64_t t0 = trace ? pl_gc_mono_ns() : 0;
+  bool diag = ax_diag_enabled();
+  uint64_t t0 = (trace || diag) ? pl_gc_mono_ns() : 0;
   size_t before_used = (size_t)(h->free - h->from);
 
   struct pl_old_heap* old = h->old;
@@ -943,23 +950,37 @@ static void pl_minor_collect(pl_thread* t, pl_heap* h, size_t need_cells,
   h->free = h->from;
   h->limit = h->from + h->cells;
   h->live_cells = 0;
+  h->diag_nursery_cum_bytes += (uint64_t)(before_used * sizeof(pl_cell));
+  h->diag_promo_cum_bytes += (uint64_t)(mc.promoted_cells * sizeof(pl_cell));
+  if (ax_unlikely(pl_law_prof_enabled)) {
+    pl_law_prof_on_minor_gc(t, (uint64_t)(before_used * sizeof(pl_cell)),
+                            (uint64_t)(mc.promoted_cells * sizeof(pl_cell)));
+  }
 
   /* Drive Old-Gen concurrent SATB mark / remark / sweep state machine now that
    * the nursery and remset are completely empty. */
   pl_old_maybe_step_major(t, h, force_major);
 
-  if (trace) {
+  if (trace || diag) {
     uint64_t t1 = pl_gc_mono_ns();
-    double ms = (double)(t1 - t0) / 1e6;
-    if (ms >= 0.5 || trace >= 2) {
-      fprintf(stderr,
-              "[GC-minor] dt=%.2fms promo=%.2fMB used=%.2fMB old_alloc=%.2fMB "
-              "old_live=%.2fMB\n",
-              ms,
-              (double)(mc.promoted_cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
-              (double)(before_used * sizeof(pl_cell)) / (1024.0 * 1024.0),
-              (double)pl_old_allocated_bytes(old) / (1024.0 * 1024.0),
-              (double)pl_old_live_bytes(old) / (1024.0 * 1024.0));
+    if (diag) {
+      ax_diag_emit_at(t1, AX_DCAT_GC, AX_DK_GC1_MINOR, AX_DPH_COMPLETE,
+                      t1 - t0, (uint64_t)(before_used * sizeof(pl_cell)),
+                      (uint64_t)(mc.promoted_cells * sizeof(pl_cell)),
+                      (uint64_t)pl_old_allocated_bytes(old));
+    }
+    if (trace) {
+      double ms = (double)(t1 - t0) / 1e6;
+      if (ms >= 0.5 || trace >= 2) {
+        fprintf(stderr,
+                "[GC-minor] dt=%.2fms promo=%.2fMB used=%.2fMB old_alloc=%.2fMB "
+                "old_live=%.2fMB\n",
+                ms,
+                (double)(mc.promoted_cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
+                (double)(before_used * sizeof(pl_cell)) / (1024.0 * 1024.0),
+                (double)pl_old_allocated_bytes(old) / (1024.0 * 1024.0),
+                (double)pl_old_live_bytes(old) / (1024.0 * 1024.0));
+      }
     }
   }
 }
@@ -970,7 +991,8 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h, size_t need_cells) {
     return;
   }
   int trace = pl_gc_trace_level();
-  uint64_t t0 = trace ? pl_gc_mono_ns() : 0;
+  bool diag = ax_diag_enabled();
+  uint64_t t0 = (trace || diag) ? pl_gc_mono_ns() : 0;
   size_t before_used = (size_t)(h->free - h->from);
   size_t before_cells = h->cells;
   pl_gc_scavenge(t, h);

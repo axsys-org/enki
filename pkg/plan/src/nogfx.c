@@ -1,4 +1,7 @@
 #include "internal.h"
+#include "axsys/diag.h"
+#include "old_heap.h"
+#include "plan/law_prof.h"
 #include "plan/nogfx.h"
 #include "plan/bytebuffer.h"
 #include "plan/nat.h"
@@ -117,6 +120,80 @@ static pl_val failure(pl_thread* t, const char* message) {
 }
 bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
                       pl_val data, pl_val* result) {
+  if (strcmp(name, "DiagMark") == 0) {
+    pl_val d = pl_resolve(data);
+    pl_cell* dp = pl_as(PL_TAG_APP, d);
+    if (pl_resolve(handles) != 0 || dp == NULL || pl_app_head(dp) != 0 ||
+        pl_app_n(dp) < 3) {
+      *result = failure(t, "DiagMark expects empty handles and [cat,kind,ph,...]");
+      return true;
+    }
+    if (ax_diag_enabled() || ax_unlikely(pl_law_prof_enabled)) {
+      uint32_t dn = pl_app_n(dp);
+      pl_val* da = pl_app_args(dp);
+      uint16_t cat = (uint16_t)pl_nat_u64_clamp(pl_resolve(da[0]));
+      uint16_t kind = (uint16_t)pl_nat_u64_clamp(pl_resolve(da[1]));
+      uint32_t phase = (uint32_t)pl_nat_u64_clamp(pl_resolve(da[2]));
+      uint64_t a = dn > 3 ? pl_nat_u64_clamp(pl_resolve(da[3])) : 0;
+      uint64_t b = dn > 4 ? pl_nat_u64_clamp(pl_resolve(da[4])) : 0;
+      uint64_t c = dn > 5 ? pl_nat_u64_clamp(pl_resolve(da[5])) : 0;
+      uint64_t dd = dn > 6 ? pl_nat_u64_clamp(pl_resolve(da[6])) : 0;
+      if (ax_diag_enabled())
+        ax_diag_emit(cat, kind, phase, a, b, c, dd);
+      if (ax_unlikely(pl_law_prof_enabled))
+        pl_law_prof_on_diag_mark(t, cat, kind, a);
+    }
+    size_t base = t->vsp;
+    pl_vpush(t, 0);
+    pl_vpush(t, 0);
+    pl_vpush(t, 0);
+    *result = row(t, base);
+    return true;
+  }
+  if (strcmp(name, "DiagConfig") == 0) {
+    if (pl_resolve(handles) != 0 || pl_resolve(data) != 0) {
+      *result = failure(t, "DiagConfig expects empty handles and data");
+      return true;
+    }
+    uint64_t enabled = ax_diag_enabled() ? 1u : 0u;
+    uint64_t level = ax_diag_level();
+    uint64_t exp_mask = ax_diag_exp_mask();
+    pl_heap* h = t->heap;
+    uint64_t nursery_b =
+        h ? (uint64_t)((size_t)(h->free - h->from) * sizeof(pl_cell)) : 0;
+    uint64_t old_alloc =
+        (h && h->old) ? (uint64_t)pl_old_allocated_bytes(h->old) : 0;
+    uint64_t old_live =
+        (h && h->old) ? (uint64_t)pl_old_live_bytes(h->old) : 0;
+    uint64_t gc2_live = 0, gc2_alloc = 0;
+    pl_store* st = h ? pl_heap_store(h) : NULL;
+    if (st != NULL) {
+      pl_gc2_stats gs = pl_store_gc_stats(st);
+      gc2_live = (uint64_t)gs.live_bytes;
+      gc2_alloc = (uint64_t)gs.allocated_bytes;
+    }
+    uint64_t cum_alloc = pl_heap_cum_alloc_bytes(h);
+    uint64_t cum_promo = pl_heap_cum_promo_bytes(h);
+    size_t base = t->vsp;
+    pl_vpush(t, 0);
+    size_t vb = t->vsp;
+    pl_gc_reserve(t, PL_NAT_CELLS(1) * 10 + PL_APP_CELLS(10));
+    pl_vpush(t, pl_mk_nat_u64(t, enabled));
+    pl_vpush(t, pl_mk_nat_u64(t, level));
+    pl_vpush(t, pl_mk_nat_u64(t, exp_mask));
+    pl_vpush(t, pl_mk_nat_u64(t, nursery_b));
+    pl_vpush(t, pl_mk_nat_u64(t, old_alloc));
+    pl_vpush(t, pl_mk_nat_u64(t, old_live));
+    pl_vpush(t, pl_mk_nat_u64(t, gc2_live));
+    pl_vpush(t, pl_mk_nat_u64(t, gc2_alloc));
+    pl_vpush(t, pl_mk_nat_u64(t, cum_alloc));
+    pl_vpush(t, pl_mk_nat_u64(t, cum_promo));
+    pl_val vrow = row(t, vb);
+    pl_vpush(t, vrow);
+    pl_vpush(t, 0);
+    *result = row(t, base);
+    return true;
+  }
 #ifndef PL_NOGFX
   (void)name;
   (void)handles;
@@ -200,6 +277,10 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
   static atomic_uint_fast64_t next_session = 1;
   if (!t->nogfx_session)
     t->nogfx_session = atomic_fetch_add(&next_session, 1);
+  bool lp_ng = ax_unlikely(pl_law_prof_active());
+  uint64_t lp_t0 = lp_ng ? ax_diag_now_ns() : 0;
+  uint64_t lp_a0 = lp_ng ? pl_heap_cum_alloc_bytes(t->heap) : 0;
+  uint64_t lp_p0 = lp_ng ? pl_heap_cum_promo_bytes(t->heap) : 0;
   ng_reply* reply;
   if (buffer_upload) {
     const uint8_t* source;
@@ -257,6 +338,16 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
   pl_val out = row(t, result_base);
   t->vsp = base;
   *result = out;
+  if (lp_ng) {
+    uint64_t lp_t1 = ax_diag_now_ns();
+    uint64_t lp_a1 = pl_heap_cum_alloc_bytes(t->heap);
+    uint64_t lp_p1 = pl_heap_cum_promo_bytes(t->heap);
+    pl_law_prof_on_native_op(t, "nogfx", name, lp_t1 >= lp_t0 ? lp_t1 - lp_t0 : 0,
+                             lp_a1 >= lp_a0 ? lp_a1 - lp_a0 : 0,
+                             lp_p1 >= lp_p0 ? lp_p1 - lp_p0 : 0);
+  }
+  if (ax_unlikely(pl_law_prof_enabled) && strcmp(name, "GfxAcquire") == 0)
+    pl_law_prof_on_gfx_acquire_done(t);
   return true;
 #endif
 }

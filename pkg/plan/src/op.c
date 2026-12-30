@@ -14,6 +14,8 @@
 #include "axsys/allocator.h"
 #include "axsys/assume.h"
 #include "axsys/base58.h"
+#include "axsys/diag.h"
+#include "plan/law_prof.h"
 #include "axsys/sha256.h"
 #include "axsys/util.h"
 #include "gc2_internal.h"
@@ -805,10 +807,25 @@ static pl_val op_gc_collect(pl_thread* t, size_t ab) {
   size_t used_cells = (size_t)(h->free - h->from);
   size_t alloc_cells =
       used_cells > h->live_cells ? used_cells - h->live_cells : 0;
-  if (min_bytes > 0 && alloc_cells * sizeof(pl_cell) < min_bytes)
+  bool diag = ax_diag_enabled();
+  uint64_t t0 = diag ? ax_diag_now_ns() : 0;
+  if (min_bytes > 0 && alloc_cells * sizeof(pl_cell) < min_bytes) {
+    if (diag && ax_diag_level() >= 2) {
+      uint64_t t1 = ax_diag_now_ns();
+      ax_diag_emit_at(t1, AX_DCAT_GC, AX_DK_GC1_MANUAL, AX_DPH_COMPLETE,
+                      t1 - t0, min_bytes, 0,
+                      (uint64_t)(used_cells * sizeof(pl_cell)));
+    }
     return 0;
+  }
   pl_gc_collect_now(t);
   uint64_t live_bytes = (uint64_t)pl_gc_live_cells(t->heap) * sizeof(pl_cell);
+  if (diag) {
+    uint64_t t1 = ax_diag_now_ns();
+    ax_diag_emit_at(t1, AX_DCAT_GC, AX_DK_GC1_MANUAL, AX_DPH_COMPLETE,
+                    t1 - t0, min_bytes, 1,
+                    (uint64_t)(used_cells * sizeof(pl_cell)));
+  }
   pl_gc_reserve(t, PL_NAT_CELLS(1));
   return pl_mk_nat_u64(t, live_bytes ? live_bytes : 1u);
 }
@@ -907,7 +924,16 @@ static void pl_eq_publish(pl_store* store, pl_val proxy, pl_val target) {
   pl_store_save_unlock(store);
 }
 
-static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0) {
+static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0, pl_thread* prof_t) {
+  bool prof = prof_t != NULL && ax_unlikely(pl_law_prof_active());
+  uint64_t t0 = 0, a_b0 = 0;
+  uint64_t pairs = 0, ptr_hits = 0, pin_hits = 0, app_n = 0, nat_c = 0;
+  if (prof) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    t0 = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    a_b0 = pl_heap_cum_alloc_bytes(prof_t->heap);
+  }
   pl_eq_stack s;
   s.items = s.inline_buf;
   s.n = 0;
@@ -920,11 +946,18 @@ static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0) {
       pl_eq_publish(store, p.a, p.b);
       continue;
     }
+    if (prof)
+      pairs++;
     pl_val a = pl_resolve(p.a);
     pl_val b = pl_resolve(p.b);
-    if (a == b)
+    if (a == b) {
+      if (prof)
+        ptr_hits++;
       continue;
+    }
     if (pl_is_nat(a) && pl_is_nat(b)) {
+      if (prof)
+        nat_c++;
       eq = pl_nat_eq(a, b);
       continue;
     }
@@ -936,13 +969,18 @@ static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0) {
     case PL_TAG_PIN: {
       a = pl_eq_resolve_pin(a);
       b = pl_eq_resolve_pin(b);
-      if (a == b)
+      if (a == b) {
+        if (prof)
+          ptr_hits++;
         break;
+      }
       const uint8_t* ah = pl_pin_hash(a);
       const uint8_t* bh = pl_pin_hash(b);
-      if (ah != NULL && bh != NULL)
+      if (ah != NULL && bh != NULL) {
+        if (prof)
+          pin_hits++;
         eq = memcmp(ah, bh, 32) == 0;
-      else {
+      } else {
         if ((ah != NULL) != (bh != NULL)) {
           /* LIFO completion marker: publish only after the entire body has
            * compared equal, including any nested PINs. */
@@ -964,6 +1002,8 @@ static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0) {
       break;
     }
     case PL_TAG_APP: {
+      if (prof)
+        app_n++;
       pl_cell *pa = pl_ptr(a), *pb = pl_ptr(b);
       uint32_t n = pl_app_n(pa);
       if (n != pl_app_n(pb)) {
@@ -982,12 +1022,21 @@ static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0) {
   }
   if (s.items != s.inline_buf)
     free(s.items);
+  if (prof) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t t1 = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    uint64_t a_b1 = pl_heap_cum_alloc_bytes(prof_t->heap);
+    pl_law_prof_on_equal(prof_t, t1 >= t0 ? t1 - t0 : 0, pairs, ptr_hits,
+                         pin_hits, app_n, nat_c, eq,
+                         a_b1 >= a_b0 ? a_b1 - a_b0 : 0);
+  }
   return eq;
 }
 
 static pl_val op_equal(pl_thread* t, size_t ab) {
   /* both args deep via mask */
-  return pl_eq_deep(pl_heap_store(t->heap), ARG(0), ARG(1)) ? 1 : 0;
+  return pl_eq_deep(pl_heap_store(t->heap), ARG(0), ARG(1), t) ? 1 : 0;
 }
 
 static pl_val op_install(pl_thread* t, size_t ab) {

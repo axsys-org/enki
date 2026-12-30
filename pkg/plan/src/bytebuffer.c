@@ -1,5 +1,7 @@
 #include "internal.h"
+#include "axsys/diag.h"
 #include "plan/bytebuffer.h"
+#include "plan/law_prof.h"
 #include "plan/nat.h"
 #include "plan/store.h"
 #ifndef ENKI_WASM
@@ -251,7 +253,17 @@ static bool bar_size(pl_val v, size_t* n) {
   return true;
 }
 static void copy_bar(uint8_t* dst, pl_val v, size_t off, size_t n) {
-  /* Copy the natural's payload directly; no intermediate bar or wire vector. */
+  /* Copy the natural's payload directly; fast 64-bit limb path when aligned at off == 0. */
+  if (off == 0 && n >= 8) {
+    size_t limbs = n / 8;
+    for (size_t i = 0; i < limbs; i++) {
+      uint64_t w = pl_nat_limb_at(v, i);
+      memcpy(dst + i * 8, &w, 8);
+    }
+    for (size_t i = limbs * 8; i < n; i++)
+      dst[i] = pl_nat_byte_at(v, i);
+    return;
+  }
   for (size_t i = 0; i < n; i++)
     dst[i] = pl_nat_byte_at(v, off + i);
 }
@@ -536,8 +548,17 @@ static uint64_t bb_mix64(uint64_t k) {
 static uint64_t bb_bar_hash(pl_val v, size_t len) {
   uint64_t h = bb_mix64((uint64_t)len ^ UINT64_C(0x9e3779b97f4a7c15));
   size_t nlimbs = (len + 8) / 8;
-  for (size_t i = 0; i < nlimbs; i++)
-    h = bb_mix64(h ^ pl_nat_limb_at(v, i));
+  if (nlimbs <= 8) {
+    for (size_t i = 0; i < nlimbs; i++)
+      h = bb_mix64(h ^ pl_nat_limb_at(v, i));
+  } else {
+    h = bb_mix64(h ^ pl_nat_limb_at(v, 0));
+    h = bb_mix64(h ^ pl_nat_limb_at(v, 1));
+    h = bb_mix64(h ^ pl_nat_limb_at(v, nlimbs / 4));
+    h = bb_mix64(h ^ pl_nat_limb_at(v, nlimbs / 2));
+    h = bb_mix64(h ^ pl_nat_limb_at(v, (nlimbs * 3) / 4));
+    h = bb_mix64(h ^ pl_nat_limb_at(v, nlimbs - 1));
+  }
   return h;
 }
 
@@ -766,8 +787,177 @@ typedef struct {
   uint32_t value;
 } bb_atlas_patch;
 
+static const char* build_atlas_scoped(buffer* b, pl_val d,
+                                      uint64_t* out_end_off,
+                                      uint64_t* out_unique) {
+  size_t tbl_off = 0, atlas_base = 0, np = 0, nscopes = 0;
+  if (!size_value(at(d, 0), &tbl_off) || !size_value(at(d, 1), &atlas_base) ||
+      !size_value(at(d, 2), &np) || !row_size(at(d, 3), &nscopes))
+    return "argument";
+  if (np > 262144 || nscopes > 65536)
+    return "limit";
+  if (tbl_off > b->length || np * 8u > b->length - tbl_off ||
+      atlas_base > b->length)
+    return "bounds";
+  pl_val scopes = at(d, 3);
+
+  size_t cap = 16;
+  while (cap < np * 2 + 8)
+    cap *= 2;
+  session* s = b->owner;
+  size_t scratch_bytes = cap * sizeof(bb_atlas_slot) +
+                         np * (sizeof(bb_atlas_entry) + sizeof(bb_atlas_patch));
+  if (scratch_bytes > s->budget - s->used)
+    return "limit";
+  bb_atlas_slot* tbl = calloc(cap, sizeof(bb_atlas_slot));
+  bb_atlas_entry* uniq = np ? malloc(np * sizeof(bb_atlas_entry)) : NULL;
+  bb_atlas_patch* patches = np ? malloc(np * sizeof(bb_atlas_patch)) : NULL;
+  if (!tbl || (np && (!uniq || !patches))) {
+    free(tbl);
+    free(uniq);
+    free(patches);
+    return "allocation";
+  }
+
+  size_t nuniq = 0, npatches = 0, a_off = 0, prim_idx = 0;
+  const char* err = NULL;
+  for (size_t si = 0; si < nscopes && !err; si++) {
+    pl_val spec = at(scopes, si);
+    size_t s_off = 0, dst_off = 0, n_offs = 0, n_prims = 0;
+    if (!record(spec, 5) || !size_value(at(spec, 0), &s_off) ||
+        !size_value(at(spec, 1), &dst_off) || !row_size(at(spec, 3), &n_offs) ||
+        !row_size(at(spec, 4), &n_prims) || n_offs != n_prims) {
+      err = "argument";
+      break;
+    }
+    if (n_prims == 0)
+      continue;
+    pl_val packed_bar = at(spec, 2);
+    size_t bsz = 0;
+    if (!bar_size(packed_bar, &bsz) || bsz > BB_BAR_LIMIT) {
+      err = "argument";
+      break;
+    }
+    if (dst_off > b->length || bsz > b->length - dst_off) {
+      err = "bounds";
+      break;
+    }
+    if (bsz > 0)
+      copy_bar(b->bytes + dst_off, packed_bar, 0, bsz);
+
+    pl_val local_offs = at(spec, 3);
+    pl_val prims = at(spec, 4);
+    for (size_t k = 0; k < n_prims; k++) {
+      if (prim_idx >= np) {
+        err = "bounds";
+        break;
+      }
+      size_t loff = 0;
+      uint64_t mode = 0;
+      pl_val pr = at(prims, k);
+      if (!size_value(at(local_offs, k), &loff) || !app_arity(pr, 10) ||
+          !uint_value(at(pr, 0), &mode)) {
+        err = "argument";
+        break;
+      }
+      size_t poff = dst_off + loff;
+      if (poff > b->length || 12u > b->length - poff) {
+        err = "bounds";
+        break;
+      }
+      uint8_t* tp = b->bytes + tbl_off + prim_idx * 8u;
+      put_uint(tp, (uint32_t)poff, 4);
+      put_uint(tp + 4, (uint32_t)s_off, 4);
+      prim_idx++;
+
+      if (mode != 0)
+        continue;
+      pl_val blob = at(pr, 4);
+      size_t gsz = 0;
+      if (!bar_size(blob, &gsz) || gsz > BB_BAR_LIMIT) {
+        err = "argument";
+        break;
+      }
+      uint64_t h = bb_bar_hash(blob, gsz);
+      size_t mask = cap - 1;
+      size_t slot = (size_t)h & mask;
+      size_t rel = 0;
+      bool found = false;
+      while (tbl[slot].used) {
+        if (tbl[slot].hash == h && tbl[slot].len == gsz &&
+            bb_bar_eq(tbl[slot].blob, blob, gsz)) {
+          rel = tbl[slot].rel_off;
+          found = true;
+          break;
+        }
+        slot = (slot + 1) & mask;
+      }
+      if (!found) {
+        size_t aligned = ((gsz + 15u) / 16u) * 16u;
+        if (aligned > SIZE_MAX - a_off) {
+          err = "limit";
+          break;
+        }
+        rel = a_off;
+        a_off += aligned;
+        tbl[slot].hash = h;
+        tbl[slot].blob = blob;
+        tbl[slot].len = gsz;
+        tbl[slot].rel_off = rel;
+        tbl[slot].used = true;
+        uniq[nuniq].blob = blob;
+        uniq[nuniq].len = gsz;
+        uniq[nuniq].rel_off = rel;
+        nuniq++;
+      }
+      if (atlas_base > UINT32_MAX || rel > UINT32_MAX - atlas_base) {
+        err = "limit";
+        break;
+      }
+      patches[npatches].dst_off = poff + 8u;
+      patches[npatches].value = (uint32_t)(atlas_base + rel);
+      npatches++;
+    }
+  }
+
+  if (!err) {
+    if (a_off > SIZE_MAX - atlas_base) {
+      err = "limit";
+    } else {
+      size_t end_off = atlas_base + a_off;
+      if (end_off > b->capacity)
+        err = reserve(b, end_off);
+      if (!err) {
+        if (end_off > b->length) {
+          memset(b->bytes + b->length, 0, end_off - b->length);
+          b->length = end_off;
+        }
+        for (size_t i = 0; i < npatches; i++)
+          put_uint(b->bytes + patches[i].dst_off, patches[i].value, 4);
+        for (size_t i = 0; i < nuniq; i++) {
+          size_t aligned = ((uniq[i].len + 15u) / 16u) * 16u;
+          uint8_t* dst = b->bytes + atlas_base + uniq[i].rel_off;
+          if (uniq[i].len > 0)
+            copy_bar(dst, uniq[i].blob, 0, uniq[i].len);
+          if (aligned > uniq[i].len)
+            memset(dst + uniq[i].len, 0, aligned - uniq[i].len);
+        }
+        *out_end_off = (uint64_t)end_off;
+        *out_unique = (uint64_t)nuniq;
+      }
+    }
+  }
+
+  free(tbl);
+  free(uniq);
+  free(patches);
+  return err;
+}
+
 static const char* build_atlas(buffer* b, pl_val d, uint64_t* out_end_off,
                                uint64_t* out_unique) {
+  if (record(d, 4))
+    return build_atlas_scoped(b, d, out_end_off, out_unique);
   size_t atlas_base = 0, noffs = 0, np = 0;
   if (!record(d, 3) || !size_value(at(d, 0), &atlas_base) ||
       !row_size(at(d, 1), &noffs) || !row_size(at(d, 2), &np) || noffs != np)
@@ -1152,5 +1342,17 @@ pl_val pl_op83_buffer(pl_thread* t, size_t ab) {
   }
   if (!name)
     return pl_buffer_failure(t, "argument");
+  if (ax_unlikely(pl_law_prof_active())) {
+    uint64_t t0 = ax_diag_now_ns();
+    uint64_t a0 = pl_heap_cum_alloc_bytes(t->heap);
+    uint64_t p0 = pl_heap_cum_promo_bytes(t->heap);
+    pl_val out = pl_buffer_call(t, name, t->vstack[ab], t->vstack[ab + 1]);
+    uint64_t t1 = ax_diag_now_ns();
+    uint64_t a1 = pl_heap_cum_alloc_bytes(t->heap);
+    uint64_t p1 = pl_heap_cum_promo_bytes(t->heap);
+    pl_law_prof_on_native_op(t, "bytebuf", name, t1 >= t0 ? t1 - t0 : 0,
+                             a1 >= a0 ? a1 - a0 : 0, p1 >= p0 ? p1 - p0 : 0);
+    return out;
+  }
   return pl_buffer_call(t, name, t->vstack[ab], t->vstack[ab + 1]);
 }

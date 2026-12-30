@@ -1,5 +1,8 @@
 #include "../include/bridge.h"
+#include "../../axsys/include/axsys/diag.h"
 #include <nogfx/nogfx.h>
+#include <fstream>
+#include <sstream>
 #include <shrine/font.h>
 #include <shrine/input_sdl.h>
 #include <SDL3/SDL_metal.h>
@@ -34,6 +37,7 @@
 #include <vector>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #endif
 namespace {
@@ -168,15 +172,26 @@ struct FontOptCache {
 };
 constexpr size_t kFontGlyphCacheMaxEntries = 8192;
 struct N;
+struct H;
+struct TimelineWaiter;
 using P = std::shared_ptr<N>;
 std::atomic<uint32_t> g_in_frame_count{0};
+void unregister_resource(N* p);
+void unregister_recording(N* p);
+void stop_timeline_waiter(const std::shared_ptr<TimelineWaiter>& w);
 struct N {
   std::string kind;
   void* ptr = nullptr;
   std::function<void()> destroy;
   std::vector<P> deps;
   std::vector<P> timestamps;
+  std::vector<std::weak_ptr<N>> pool_cmds;
+  std::vector<std::weak_ptr<N>> cmd_views;
+  std::vector<std::weak_ptr<H>> my_wrappers;
+  std::shared_ptr<TimelineWaiter> tl_waiter;
   std::weak_ptr<N> parent;
+  size_t res_idx = SIZE_MAX;
+  size_t rec_idx = SIZE_MAX;
   uint64_t generation = 0, parent_generation = 0, offset = 0, size = 0,
            serial = 0, value = 0;
   unsigned state = 0, memory = 0;
@@ -194,6 +209,14 @@ struct N {
   size_t glyph_cache_entries = 0;
   std::unordered_map<uintptr_t, uint64_t> wait_deadlines;
   ~N() {
+    if (tl_waiter) {
+      auto w = std::move(tl_waiter);
+      stop_timeline_waiter(w);
+    }
+    if (res_idx != SIZE_MAX || rec_idx != SIZE_MAX) {
+      unregister_recording(this);
+      unregister_resource(this);
+    }
     if (kind == "Commands" && ready) {
       ready = false;
       uint32_t prev = g_in_frame_count.load(std::memory_order_relaxed);
@@ -208,6 +231,7 @@ struct N {
 };
 struct H {
   P p;
+  bool stale = false;
 };
 std::recursive_mutex mutex;
 std::vector<P> garbage;
@@ -218,10 +242,49 @@ struct Flight {
 };
 std::vector<Flight> flights;
 std::vector<std::weak_ptr<N>> hosts;
-std::vector<std::weak_ptr<N>> resources;
-std::vector<std::weak_ptr<H>> wrappers;
+std::vector<std::pair<N*, std::weak_ptr<N>>> resources;
+std::vector<std::pair<N*, std::weak_ptr<N>>> active_recording_cmds;
 bool weak_dirty = false;
 uint32_t poll_compact_ticks = 0;
+void register_resource(const P& p) {
+  if (!p || p->res_idx != SIZE_MAX)
+    return;
+  p->res_idx = resources.size();
+  resources.emplace_back(p.get(), p);
+}
+void unregister_resource(N* p) {
+  std::lock_guard<std::recursive_mutex> g(mutex);
+  size_t idx = p->res_idx;
+  if (idx == SIZE_MAX || idx >= resources.size() || resources[idx].first != p)
+    return;
+  size_t last = resources.size() - 1;
+  if (idx != last) {
+    resources[idx] = std::move(resources[last]);
+    resources[idx].first->res_idx = idx;
+  }
+  resources.pop_back();
+  p->res_idx = SIZE_MAX;
+}
+void register_recording(const P& p) {
+  if (!p || p->rec_idx != SIZE_MAX)
+    return;
+  p->rec_idx = active_recording_cmds.size();
+  active_recording_cmds.emplace_back(p.get(), p);
+}
+void unregister_recording(N* p) {
+  std::lock_guard<std::recursive_mutex> g(mutex);
+  size_t idx = p->rec_idx;
+  if (idx == SIZE_MAX || idx >= active_recording_cmds.size() ||
+      active_recording_cmds[idx].first != p)
+    return;
+  size_t last = active_recording_cmds.size() - 1;
+  if (idx != last) {
+    active_recording_cmds[idx] = std::move(active_recording_cmds[last]);
+    active_recording_cmds[idx].first->rec_idx = idx;
+  }
+  active_recording_cmds.pop_back();
+  p->rec_idx = SIZE_MAX;
+}
 std::vector<uintptr_t> closing_sessions;
 std::deque<std::pair<uintptr_t, V>> diagnostics;
 thread_local uintptr_t calling_session = 0;
@@ -257,6 +320,152 @@ std::mutex g_render_thread_mu;
 bool g_render_thread_set = false;
 std::thread::id g_render_thread_id{};
 std::atomic<void (*)(void)> g_wake_cb{nullptr};
+struct TimelineWaiter {
+  std::mutex mu;
+  std::condition_variable cv;
+  P timeline;
+  uint64_t wait_val = 0;
+  bool in_wait = false;
+  bool stop = false;
+  std::thread th;
+};
+struct PendingUnsubmittedWait {
+  std::weak_ptr<N> timeline;
+  uint64_t want = 0;
+};
+std::vector<PendingUnsubmittedWait> g_unsubmitted_waits;
+
+void stop_timeline_waiter(const std::shared_ptr<TimelineWaiter>& w) {
+  if (!w)
+    return;
+  {
+    std::lock_guard<std::mutex> lk(w->mu);
+    w->stop = true;
+    w->cv.notify_all();
+  }
+  if (w->th.joinable()) {
+    if (w->th.get_id() == std::this_thread::get_id())
+      w->th.detach();
+    else
+      w->th.join();
+  }
+}
+
+void arm_timeline_wake(const P& tl, uint64_t want) {
+  if (!tl || tl->closed.load(std::memory_order_acquire) || want == 0)
+    return;
+  auto* sem = (nogfx_timeline_semaphore*)tl->ptr;
+  if (!sem)
+    return;
+  if (nogfx_timeline_completed_value(sem) >= want) {
+    auto cb = g_wake_cb.load(std::memory_order_acquire);
+    if (cb)
+      cb();
+    return;
+  }
+  /* Never block a worker thread on an unsubmitted timeline value; record it
+   * and arm the blocking wait as soon as GfxSubmit advances tl->value >= want. */
+  if (want > tl->value) {
+    for (auto& u : g_unsubmitted_waits) {
+      if (u.timeline.lock() == tl && u.want == want)
+        return;
+    }
+    g_unsubmitted_waits.push_back(PendingUnsubmittedWait{tl, want});
+    return;
+  }
+  if (!tl->tl_waiter) {
+    auto w = std::make_shared<TimelineWaiter>();
+    w->th = std::thread([w] {
+      ax_diag_set_thread_name("GPU-Timeline-Wake");
+      for (;;) {
+        P tl_ref;
+        uint64_t target = 0;
+        {
+          std::unique_lock<std::mutex> lk(w->mu);
+          w->cv.wait(lk, [&] { return w->stop || w->wait_val != 0; });
+          if (w->stop && w->wait_val == 0)
+            break;
+          target = w->wait_val;
+          tl_ref = w->timeline;
+          w->in_wait = true;
+        }
+        if (tl_ref && tl_ref->ptr && target > 0) {
+          nogfx_wait_timeline(nogfx_timeline_point{
+              (nogfx_timeline_semaphore*)tl_ref->ptr, target});
+        }
+        P drop_ref;
+        {
+          std::lock_guard<std::mutex> lk(w->mu);
+          w->in_wait = false;
+          if (w->wait_val == target) {
+            w->wait_val = 0;
+            drop_ref = std::move(w->timeline);
+          }
+          w->cv.notify_all();
+        }
+        /* Return any strong timeline refs to bridge garbage under mutex so
+         * nogfx_destroy_timeline_semaphore never runs on the waiter thread. */
+        if (tl_ref || drop_ref) {
+          std::lock_guard<std::recursive_mutex> g(mutex);
+          if (tl_ref)
+            garbage.push_back(std::move(tl_ref));
+          if (drop_ref)
+            garbage.push_back(std::move(drop_ref));
+          weak_dirty = true;
+        }
+        auto cb = g_wake_cb.load(std::memory_order_acquire);
+        if (cb)
+          cb();
+      }
+    });
+    tl->tl_waiter = std::move(w);
+  }
+  auto& w = tl->tl_waiter;
+  {
+    std::lock_guard<std::mutex> lk(w->mu);
+    if (w->stop)
+      return;
+    if (w->wait_val == 0 || want < w->wait_val) {
+      w->wait_val = want;
+      w->timeline = tl;
+      w->cv.notify_one();
+    }
+  }
+}
+
+void promote_unsubmitted_waits(const P& tl, uint64_t submitted_val) {
+  if (g_unsubmitted_waits.empty() || !tl)
+    return;
+  std::vector<uint64_t> ready_wants;
+  g_unsubmitted_waits.erase(
+      std::remove_if(g_unsubmitted_waits.begin(), g_unsubmitted_waits.end(),
+                     [&](const PendingUnsubmittedWait& u) {
+                       auto sp = u.timeline.lock();
+                       if (!sp || sp->closed.load(std::memory_order_acquire))
+                         return true;
+                       if (sp == tl && u.want <= submitted_val) {
+                         ready_wants.push_back(u.want);
+                         return true;
+                       }
+                       return false;
+                     }),
+      g_unsubmitted_waits.end());
+  for (uint64_t want : ready_wants)
+    arm_timeline_wake(tl, want);
+}
+
+void arm_device_idle_wake(const P& dev) {
+  std::unordered_map<N*, std::pair<P, uint64_t>> max_by_tl;
+  for (auto& f : flights) {
+    if (f.device == dev && f.timeline) {
+      auto& slot = max_by_tl[f.timeline.get()];
+      if (!slot.first || f.value > slot.second)
+        slot = {f.timeline, f.value};
+    }
+  }
+  for (auto& [raw, pair] : max_by_tl)
+    arm_timeline_wake(pair.first, pair.second);
+}
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
 std::mutex g_os_main_mu;
 std::condition_variable g_os_main_cv;
@@ -271,6 +480,243 @@ struct MacHostEntry {
 std::mutex g_mac_hosts_mu;
 std::vector<MacHostEntry> g_mac_hosts;
 #endif
+
+/* ── Diagnostic GPU Timeline Completion Observer & Autonomous Replay ───── */
+struct GpuObsItem {
+  P timeline;
+  uint64_t serial = 0;
+  uint64_t submit_ns = 0;
+};
+std::mutex g_gpu_obs_mu;
+std::condition_variable g_gpu_obs_cv;
+std::deque<GpuObsItem> g_gpu_obs_q;
+bool g_gpu_obs_running = false;
+bool g_gpu_obs_stop = false;
+std::thread g_gpu_obs_thread;
+
+void gpu_obs_enqueue(const P& tl, uint64_t serial, uint64_t submit_ns) {
+  if (!tl || !ax_diag_enabled())
+    return;
+  std::lock_guard<std::mutex> g(g_gpu_obs_mu);
+  if (!g_gpu_obs_running) {
+    g_gpu_obs_running = true;
+    g_gpu_obs_stop = false;
+    g_gpu_obs_thread = std::thread([] {
+      ax_diag_set_thread_name("GPU-Timeline-Observer");
+      for (;;) {
+        GpuObsItem item;
+        {
+          std::unique_lock<std::mutex> lk(g_gpu_obs_mu);
+          g_gpu_obs_cv.wait(lk, [] { return g_gpu_obs_stop || !g_gpu_obs_q.empty(); });
+          if (g_gpu_obs_stop && g_gpu_obs_q.empty())
+            break;
+          item = g_gpu_obs_q.front();
+          g_gpu_obs_q.pop_front();
+        }
+        while (!item.timeline->closed.load(std::memory_order_acquire)) {
+          uint64_t done = nogfx_timeline_completed_value(
+              (nogfx_timeline_semaphore*)item.timeline->ptr);
+          if (done >= item.serial) {
+            uint64_t now = ax_diag_now_ns();
+            ax_diag_emit_at(now, AX_DCAT_GPU, AX_DK_GFX_GPU_DONE, AX_DPH_INSTANT,
+                            item.serial,
+                            now >= item.submit_ns ? (now - item.submit_ns) : 0,
+                            item.submit_ns, 0);
+            break;
+          }
+          if (g_gpu_obs_stop)
+            break;
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+      }
+    });
+    g_gpu_obs_thread.detach();
+  }
+  g_gpu_obs_q.push_back(GpuObsItem{tl, serial, submit_ns});
+  g_gpu_obs_cv.notify_one();
+}
+
+struct ReplayCmd {
+  double t_ms = 0.0;
+  std::string kind;
+  double a = 0.0;
+  double b = 0.0;
+  int64_t c = 0;
+  std::string text;
+};
+std::atomic<bool> g_replay_started{false};
+std::atomic<bool> g_replay_first_present{false};
+std::atomic<uint32_t> g_replay_win_id{0};
+std::mutex g_replay_mu;
+std::condition_variable g_replay_cv;
+
+static std::vector<ReplayCmd> load_replay_csv(const char* path) {
+  std::vector<ReplayCmd> cmds;
+  std::ifstream in(path);
+  if (!in)
+    return cmds;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#')
+      continue;
+    std::vector<std::string> cols;
+    std::stringstream ss(line);
+    std::string tok;
+    while (std::getline(ss, tok, ','))
+      cols.push_back(tok);
+    if (cols.size() < 2)
+      continue;
+    ReplayCmd rc;
+    rc.t_ms = std::stod(cols[0]);
+    rc.kind = cols[1];
+    if (cols.size() > 2 && !cols[2].empty())
+      rc.a = std::stod(cols[2]);
+    if (cols.size() > 3 && !cols[3].empty())
+      rc.b = std::stod(cols[3]);
+    if (cols.size() > 4 && !cols[4].empty())
+      rc.c = std::stoll(cols[4]);
+    if (cols.size() > 5)
+      rc.text = cols[5];
+    cmds.push_back(std::move(rc));
+  }
+  return cmds;
+}
+
+static void maybe_start_replay_thread(uint32_t win_id) {
+  const char* path = getenv("SHRINE_REPLAY");
+  if (!path || !path[0])
+    return;
+  g_replay_win_id.store(win_id, std::memory_order_release);
+  bool expected = false;
+  if (!g_replay_started.compare_exchange_strong(expected, true,
+                                                std::memory_order_acq_rel))
+    return;
+  std::string path_copy(path);
+  std::thread([path_copy] {
+    ax_diag_set_thread_name("Replay-Injector");
+    auto cmds = load_replay_csv(path_copy.c_str());
+    if (cmds.empty())
+      return;
+    /* Wait until first frame is presented (or 1.5s timeout for no_present). */
+    {
+      std::unique_lock<std::mutex> lk(g_replay_mu);
+      g_replay_cv.wait_for(lk, std::chrono::milliseconds(1500), [] {
+        return g_replay_first_present.load(std::memory_order_acquire);
+      });
+    }
+    const char* wu_env = getenv("SHRINE_REPLAY_WARMUP_MS");
+    int warmup_ms = (wu_env && wu_env[0]) ? atoi(wu_env) : 300;
+    if (warmup_ms > 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(warmup_ms));
+
+    uint64_t base_ns = ax_diag_now_ns();
+    float cur_x = 0.0f, cur_y = 0.0f;
+    SDL_MouseButtonFlags btn_mask = 0;
+    std::vector<std::unique_ptr<std::string>> text_keepalive;
+    text_keepalive.reserve(256);
+    uint64_t ev_id = 0;
+    uint32_t wid = g_replay_win_id.load(std::memory_order_acquire);
+
+    for (const auto& rc : cmds) {
+      uint64_t intended_ns = base_ns + (uint64_t)(rc.t_ms * 1000000.0);
+      for (;;) {
+        uint64_t now = ax_diag_now_ns();
+        if (now >= intended_ns)
+          break;
+        uint64_t rem = intended_ns - now;
+        if (rem > 500000ULL) {
+          std::this_thread::sleep_for(std::chrono::nanoseconds(rem - 350000ULL));
+        } else {
+          std::this_thread::yield();
+        }
+      }
+      uint64_t push_mono = ax_diag_now_ns();
+      uint64_t push_sdl = SDL_GetTicksNS();
+      ++ev_id;
+      SDL_Event ev{};
+      uint32_t enc_x = (uint32_t)(int32_t)std::lround(rc.a);
+      uint32_t enc_y = (uint32_t)(int32_t)std::lround(rc.b);
+      if (rc.kind == "down") {
+        ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        ev.button.timestamp = push_sdl;
+        ev.button.windowID = wid;
+        ev.button.which = 1;
+        uint8_t b = rc.c > 0 ? (uint8_t)rc.c : 1u;
+        ev.button.button = b;
+        ev.button.down = true;
+        ev.button.clicks = 1;
+        ev.button.x = (float)rc.a;
+        ev.button.y = (float)rc.b;
+        cur_x = ev.button.x;
+        cur_y = ev.button.y;
+        btn_mask |= SDL_BUTTON_MASK(b);
+      } else if (rc.kind == "up") {
+        ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        ev.button.timestamp = push_sdl;
+        ev.button.windowID = wid;
+        ev.button.which = 1;
+        uint8_t b = rc.c > 0 ? (uint8_t)rc.c : 1u;
+        ev.button.button = b;
+        ev.button.down = false;
+        ev.button.clicks = 1;
+        ev.button.x = (float)rc.a;
+        ev.button.y = (float)rc.b;
+        cur_x = ev.button.x;
+        cur_y = ev.button.y;
+        btn_mask &= ~SDL_BUTTON_MASK(b);
+      } else if (rc.kind == "move") {
+        ev.type = SDL_EVENT_MOUSE_MOTION;
+        ev.motion.timestamp = push_sdl;
+        ev.motion.windowID = wid;
+        ev.motion.which = 1;
+        ev.motion.state = btn_mask;
+        ev.motion.x = (float)rc.a;
+        ev.motion.y = (float)rc.b;
+        ev.motion.xrel = ev.motion.x - cur_x;
+        ev.motion.yrel = ev.motion.y - cur_y;
+        cur_x = ev.motion.x;
+        cur_y = ev.motion.y;
+      } else if (rc.kind == "key_down" || rc.kind == "key_up") {
+        bool down = (rc.kind == "key_down");
+        ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        ev.key.timestamp = push_sdl;
+        ev.key.windowID = wid;
+        ev.key.scancode = (SDL_Scancode)(int)rc.a;
+        ev.key.mod = (SDL_Keymod)(uint16_t)(int)rc.b;
+        ev.key.key = (SDL_Keycode)rc.c;
+        ev.key.down = down;
+        ev.key.repeat = false;
+      } else if (rc.kind == "text") {
+        ev.type = SDL_EVENT_TEXT_INPUT;
+        ev.text.timestamp = push_sdl;
+        ev.text.windowID = wid;
+        text_keepalive.push_back(std::make_unique<std::string>(rc.text));
+        ev.text.text = text_keepalive.back()->c_str();
+      } else if (rc.kind == "wheel") {
+        ev.type = SDL_EVENT_MOUSE_WHEEL;
+        ev.wheel.timestamp = push_sdl;
+        ev.wheel.windowID = wid;
+        ev.wheel.which = 1;
+        ev.wheel.x = (float)rc.c / 100.0f;
+        ev.wheel.y = rc.text.empty() ? -2.0f : (float)std::stod(rc.text);
+        ev.wheel.mouse_x = (float)rc.a;
+        ev.wheel.mouse_y = (float)rc.b;
+        ev.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+      } else if (rc.kind == "quit") {
+        ev.type = SDL_EVENT_QUIT;
+        ev.quit.timestamp = push_sdl;
+      } else {
+        continue;
+      }
+      if (ax_diag_enabled()) {
+        ax_diag_emit_at(push_mono, AX_DCAT_INPUT, AX_DK_REPLAY_PUSH,
+                        AX_DPH_INSTANT, ev_id, intended_ns, (uint64_t)ev.type,
+                        ((uint64_t)enc_x << 32) | (uint64_t)enc_y);
+      }
+      SDL_PushEvent(&ev);
+    }
+  }).detach();
+}
 bool os_main_thread() {
 #ifdef __APPLE__
   return pthread_main_np() != 0;
@@ -278,6 +724,153 @@ bool os_main_thread() {
   return SDL_IsMainThread();
 #endif
 }
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+struct MacProMotionLink {
+  void* dl = nullptr;
+  void* target = nullptr;
+};
+struct ShrineCAFrameRateRange {
+  float minimum;
+  float maximum;
+  float preferred;
+};
+static void shrine_on_display_link(void* self, void* cmd, void* link) {
+  (void)self;
+  (void)cmd;
+  (void)link;
+}
+static MacProMotionLink mac_attach_promotion_link(SDL_Window* win,
+                                                  void* metal_layer) {
+  MacProMotionLink out{};
+  if (!win)
+    return out;
+  using GetClassFn = void* (*)(const char*);
+  using RegSelFn = void* (*)(const char*);
+  using AllocClassFn = void* (*)(void*, const char*, size_t);
+  using AddMethodFn = bool (*)(void*, void*, void*, const char*);
+  using RegClassFn = void (*)(void*);
+  auto fn_getClass =
+      reinterpret_cast<GetClassFn>(dlsym(RTLD_DEFAULT, "objc_getClass"));
+  auto fn_sel =
+      reinterpret_cast<RegSelFn>(dlsym(RTLD_DEFAULT, "sel_registerName"));
+  void* raw_msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+  if (!fn_getClass || !fn_sel || !raw_msgSend)
+    return out;
+
+  auto msg_id0 = reinterpret_cast<void* (*)(void*, void*)>(raw_msgSend);
+  auto msg_bool1 =
+      reinterpret_cast<signed char (*)(void*, void*, void*)>(raw_msgSend);
+  auto msg_void0 = reinterpret_cast<void (*)(void*, void*)>(raw_msgSend);
+  auto msg_void_bool =
+      reinterpret_cast<void (*)(void*, void*, signed char)>(raw_msgSend);
+
+  /* Optional diagnostic override: SHRINE_METAL_DISPLAY_SYNC=0 disables
+   * CAMetalLayer displaySyncEnabled to isolate vsync blocking. Default leaves
+   * displaySyncEnabled untouched (YES). */
+  if (metal_layer) {
+    const char* ds_env = std::getenv("SHRINE_METAL_DISPLAY_SYNC");
+    if (ds_env && ds_env[0] == '0') {
+      void* sel_setDS = fn_sel("setDisplaySyncEnabled:");
+      void* sel_resp = fn_sel("respondsToSelector:");
+      if (msg_bool1(metal_layer, sel_resp, sel_setDS))
+        msg_void_bool(metal_layer, sel_setDS, 0);
+    }
+  }
+
+  /* Attach a macOS 14+ NSWindow CADisplayLink requesting 120 Hz ProMotion so
+   * WindowServer ramps adaptive refresh from its 60 Hz idle floor to 120 Hz. */
+  void* nswin = SDL_GetPointerProperty(SDL_GetWindowProperties(win),
+                                       SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                                       nullptr);
+  if (!nswin)
+    return out;
+
+  void* sel_resp = fn_sel("respondsToSelector:");
+  void* sel_dl = fn_sel("displayLinkWithTarget:selector:");
+  if (!msg_bool1(nswin, sel_resp, sel_dl))
+    return out;
+
+  static std::once_flag cls_once;
+  static void* target_cls = nullptr;
+  void* sel_tick = fn_sel("onDisplayLink:");
+  std::call_once(cls_once, [&] {
+    void* existing = fn_getClass("ShrineProMotionTarget");
+    if (existing) {
+      target_cls = existing;
+      return;
+    }
+    auto fn_allocCls = reinterpret_cast<AllocClassFn>(
+        dlsym(RTLD_DEFAULT, "objc_allocateClassPair"));
+    auto fn_addMeth =
+        reinterpret_cast<AddMethodFn>(dlsym(RTLD_DEFAULT, "class_addMethod"));
+    auto fn_regCls = reinterpret_cast<RegClassFn>(
+        dlsym(RTLD_DEFAULT, "objc_registerClassPair"));
+    void* ns_obj = fn_getClass("NSObject");
+    if (!fn_allocCls || !fn_addMeth || !fn_regCls || !ns_obj)
+      return;
+    void* cls = fn_allocCls(ns_obj, "ShrineProMotionTarget", 0);
+    if (!cls)
+      return;
+    fn_addMeth(cls, sel_tick, reinterpret_cast<void*>(&shrine_on_display_link),
+               "v@:@");
+    fn_regCls(cls);
+    target_cls = cls;
+  });
+  if (!target_cls)
+    return out;
+
+  void* target = msg_id0(msg_id0(target_cls, fn_sel("alloc")), fn_sel("init"));
+  if (!target)
+    return out;
+
+  auto msg_dl =
+      reinterpret_cast<void* (*)(void*, void*, void*, void*)>(raw_msgSend);
+  void* dl = msg_dl(nswin, sel_dl, target, sel_tick);
+  if (!dl) {
+    msg_void0(target, fn_sel("release"));
+    return out;
+  }
+  msg_id0(dl, fn_sel("retain"));
+
+  void* sel_setRange = fn_sel("setPreferredFrameRateRange:");
+  if (msg_bool1(dl, sel_resp, sel_setRange)) {
+    auto msg_range =
+        reinterpret_cast<void (*)(void*, void*, ShrineCAFrameRateRange)>(
+            raw_msgSend);
+    msg_range(dl, sel_setRange, ShrineCAFrameRateRange{80.0f, 120.0f, 120.0f});
+  }
+
+  void* runloop_cls = fn_getClass("NSRunLoop");
+  void** common_modes_sym =
+      reinterpret_cast<void**>(dlsym(RTLD_DEFAULT, "NSRunLoopCommonModes"));
+  if (runloop_cls && common_modes_sym && *common_modes_sym) {
+    void* main_rl = msg_id0(runloop_cls, fn_sel("mainRunLoop"));
+    auto msg_addRL =
+        reinterpret_cast<void (*)(void*, void*, void*, void*)>(raw_msgSend);
+    msg_addRL(dl, fn_sel("addToRunLoop:forMode:"), main_rl, *common_modes_sym);
+  }
+  out.dl = dl;
+  out.target = target;
+  return out;
+}
+static void mac_detach_promotion_link(MacProMotionLink link) {
+  if (!link.dl && !link.target)
+    return;
+  using RegSelFn = void* (*)(const char*);
+  auto fn_sel =
+      reinterpret_cast<RegSelFn>(dlsym(RTLD_DEFAULT, "sel_registerName"));
+  void* raw_msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+  if (!fn_sel || !raw_msgSend)
+    return;
+  auto msg_void0 = reinterpret_cast<void (*)(void*, void*)>(raw_msgSend);
+  if (link.dl) {
+    msg_void0(link.dl, fn_sel("invalidate"));
+    msg_void0(link.dl, fn_sel("release"));
+  }
+  if (link.target)
+    msg_void0(link.target, fn_sel("release"));
+}
+#endif
 bool render_thread() {
   {
     std::lock_guard<std::mutex> g(g_render_thread_mu);
@@ -311,6 +904,8 @@ template <class Fn> void run_on_os_main(Fn&& fn) {
     Fn* fn;
     std::exception_ptr ex;
   };
+  bool d_on = ax_diag_enabled();
+  uint64_t d_t0 = d_on ? ax_diag_now_ns() : 0;
   Trampoline tr{&fn, nullptr};
   bool ok = SDL_RunOnMainThread(
       [](void* ud) {
@@ -322,6 +917,11 @@ template <class Fn> void run_on_os_main(Fn&& fn) {
         }
       },
       &tr, true);
+  if (d_on) {
+    uint64_t d_t1 = ax_diag_now_ns();
+    ax_diag_emit_at(d_t1, AX_DCAT_INPUT, AX_DK_RUN_ON_MAIN, AX_DPH_COMPLETE,
+                    d_t1 - d_t0, 0, 0, 0);
+  }
   if (!ok)
     throw Error(SDL_GetError());
   if (tr.ex)
@@ -342,7 +942,7 @@ P make(const char* kind, void* ptr, std::function<void()> d = {}) {
   if (deferred_resources)
     deferred_resources->push_back(p);
   else
-    resources.push_back(p);
+    register_resource(p);
   return p;
 }
 P plain(const char* kind) {
@@ -728,13 +1328,13 @@ bool device_busy(const P& p) {
 bool recorded(const P& p) {
   if (busy(p))
     return true;
-  for (auto& w : resources)
+  for (auto& [raw, w] : active_recording_cmds)
     if (auto q = w.lock())
-      if (q->kind == "Commands" && q->state < 3 && uses(q, p))
+      if (q->state < 3 && uses(q, p))
         return true;
   return false;
 }
-void close_resource(const P& p) {
+void close_resource(const P& p, bool stale_gen = false) {
   if (p->closed)
     return;
   if (p->kind == "Window") {
@@ -771,10 +1371,13 @@ void close_resource(const P& p) {
                             entry.windows.end());
     }
 #endif
-    for (auto& w : resources)
+    std::vector<P> devs_to_close;
+    for (auto& [raw, w] : resources)
       if (auto d = w.lock())
         if (d->kind == "Device" && uses(d, p))
-          close_resource(d);
+          devs_to_close.push_back(std::move(d));
+    for (auto& d : devs_to_close)
+      close_resource(d);
   }
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
   if (p->kind == "InputHost") {
@@ -794,24 +1397,51 @@ void close_resource(const P& p) {
 #endif
   p->closed = true;
   weak_dirty = true;
+  if (p->kind == "Timeline" && !g_unsubmitted_waits.empty()) {
+    bool cleared = false;
+    g_unsubmitted_waits.erase(
+        std::remove_if(g_unsubmitted_waits.begin(), g_unsubmitted_waits.end(),
+                       [&](const PendingUnsubmittedWait& u) {
+                         auto sp = u.timeline.lock();
+                         if (!sp || sp == p) {
+                           if (sp == p)
+                             cleared = true;
+                           return true;
+                         }
+                         return false;
+                       }),
+        g_unsubmitted_waits.end());
+    if (cleared) {
+      auto cb = g_wake_cb.load(std::memory_order_acquire);
+      if (cb)
+        cb();
+    }
+  }
   if (p->kind == "CommandPool") {
     ++p->generation;
-    for (auto& weak : resources)
+    auto cmds = std::move(p->pool_cmds);
+    p->pool_cmds.clear();
+    for (auto& weak : cmds)
       if (auto child = weak.lock())
-        if (child->kind == "Commands" && child->parent.lock() == p)
-          close_resource(child);
+        close_resource(child, stale_gen);
   }
   if (p->kind == "Commands") {
+    unregister_recording(p.get());
     clear_cmd_ready(p);
     ++p->generation;
-    for (auto& weak : resources)
+    auto views = std::move(p->cmd_views);
+    p->cmd_views.clear();
+    for (auto& weak : views)
       if (auto child = weak.lock())
-        if (child->kind == "FrameView" && child->parent.lock() == p)
-          close_resource(child);
+        close_resource(child, stale_gen);
   }
-  for (auto& weak : wrappers)
+  auto ws = std::move(p->my_wrappers);
+  p->my_wrappers.clear();
+  for (auto& weak : ws)
     if (auto h = weak.lock())
       if (h->p == p) {
+        if (stale_gen)
+          h->stale = true;
         garbage.push_back(p);
         h->p.reset();
       }
@@ -952,6 +1582,7 @@ Flight prepare_submit(Ctx& c, const P& dev, const nogfx_submit_desc& d,
   f.timeline->value = d.completion.value;
   for (auto& cmd : f.commands) {
     depend(cmd, f.timeline);
+    unregister_recording(cmd.get());
     if (cmd->ready) {
       ++cmd->generation;
       clear_cmd_ready(cmd);
@@ -1028,6 +1659,23 @@ void sdl_init() {
       require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
   });
 }
+static bool si_has_ready_events(const P& h) {
+  auto* host = (si_host*)h->ptr;
+  if (!host)
+    return false;
+  /* Never disturb an already checked-out non-empty InputPoll batch. */
+  if (h->ready && h->size != 0)
+    return true;
+  si_batch b = si_poll(host);
+  bool has = b.count != 0;
+  if (has) {
+    /* Release the checkout with count=0 so h->batch_out returns to false and
+     * subsequent si_sdl_feed() events merge into the next InputPoll() batch
+     * in strict order without stalling behind a prematurely frozen batch. */
+    si_consume(host, 0);
+  }
+  return has;
+}
 void input_pump() {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   /* UIKit pushes touch/scroll/text events directly into si_host::queue and
@@ -1046,8 +1694,8 @@ void input_pump() {
     if (auto p = w.lock())
       if (!p->closed && !p->manual) {
         managed = true;
-        si_batch b = si_poll((si_host*)p->ptr);
-        (void)b;
+        std::lock_guard<std::mutex> hg(p->op_mu);
+        (void)si_has_ready_events(p);
       }
   if (managed) {
     SDL_Event quit;
@@ -1077,7 +1725,7 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     size_t heaps = 0;
     // The pinned Metal backend has a 64-entry BufferAddressMap. Closed heaps
     // retained by ranges or submissions still occupy a slot until destroyed.
-    for (auto& weak : resources)
+    for (auto& [raw, weak] : resources)
       if (auto p = weak.lock())
         if (p->kind == "GpuHeap" && device(p) == target)
           ++heaps;
@@ -1172,22 +1820,30 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     require(ms <= 60000, "input wait limit");
     auto now = SDL_GetTicksNS();
     uint64_t& deadline = h->wait_deadlines[c.session];
-    if (!deadline)
+    bool first_wait = (deadline == 0);
+    if (first_wait) {
       deadline = now + uint64_t(ms) * 1000000;
+      if (ax_diag_enabled())
+        ax_diag_emit(AX_DCAT_INPUT, AX_DK_INPUT_WAIT_B, AX_DPH_BEGIN, ms, 0, 0, 0);
+    }
     bool events = false;
     {
       std::lock_guard<std::mutex> hg(h->op_mu);
-      events = si_poll((si_host*)h->ptr).count != 0;
+      events = si_has_ready_events(h);
     }
     c.pending = !events && now < deadline;
-    if (!c.pending)
+    if (!c.pending) {
       h->wait_deadlines.erase(c.session);
+      if (ax_diag_enabled())
+        ax_diag_emit(AX_DCAT_INPUT, AX_DK_INPUT_WAIT_E, AX_DPH_END,
+                     events ? 1u : 0u, first_wait ? 0u : 1u, ms, 0);
+    }
     return num(events);
   }
   if (op == "GfxResourceStats") {
     c.args(d, 0, 0);
     uint64_t objects = 0, bytes = 0, pending = 0;
-    for (auto& weak : resources)
+    for (auto& [raw, weak] : resources)
       if (auto p = weak.lock())
         if (p->session == c.session) {
           ++objects;
@@ -1289,12 +1945,19 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     // All validation and fallible bookkeeping allocations precede mutation.
     heap->deps.reserve(heap->deps.size() + refs.size());
     auto dest = heap->gpu.range.cpu + p->offset + off;
+    uint64_t u_t0 = ax_diag_enabled() ? ax_diag_now_ns() : 0;
     if (n)
       memcpy(dest, c.buffer_bytes, n);
     for (auto& patch : patches)
       memcpy(dest + patch.offset, &patch.address, sizeof(void*));
     for (auto& q : refs)
       depend(heap, q);
+    if (u_t0) {
+      uint64_t u_t1 = ax_diag_now_ns();
+      ax_diag_emit_at(u_t1, AX_DCAT_GPU, AX_DK_GFX_UPLOAD, AX_DPH_COMPLETE,
+                      u_t1 - u_t0, (uint64_t)n, (uint64_t)patches.size(),
+                      reloc ? 2u : 1u);
+    }
   } else if (op == "GfxUploadBufferBatch") {
     record(d, 1, 0);
     require(c.buffer_upload && c.h.size() == 2, "buffer batch handles");
@@ -1322,9 +1985,18 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       spans.push_back({dst_off, src_off, len});
     }
     auto dest = heap->gpu.range.cpu + p->offset;
+    uint64_t ub_t0 = ax_diag_enabled() ? ax_diag_now_ns() : 0;
+    size_t ub_bytes = 0;
     for (const auto& s : spans) {
-      if (s.len)
+      if (s.len) {
         memcpy(dest + s.dst_off, c.buffer_bytes + s.src_off, s.len);
+        ub_bytes += s.len;
+      }
+    }
+    if (ub_t0) {
+      uint64_t ub_t1 = ax_diag_now_ns();
+      ax_diag_emit_at(ub_t1, AX_DCAT_GPU, AX_DK_GFX_UPLOAD, AX_DPH_COMPLETE,
+                      ub_t1 - ub_t0, (uint64_t)ub_bytes, (uint64_t)spans.size(), 3u);
     }
   } else if (op == "GfxUpload" || op == "GfxUploadRelocated" ||
              op == "GfxReadback") {
@@ -1371,9 +2043,15 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       for (auto& patch : patches)
         memcpy(b.data() + patch.offset, &patch.address, sizeof(void*));
     }
-    if (read)
+    if (read) {
+      uint64_t rb_t0 = ax_diag_enabled() ? ax_diag_now_ns() : 0;
       c.result = bar(dest, size_t(n));
-    else {
+      if (rb_t0) {
+        uint64_t rb_t1 = ax_diag_now_ns();
+        ax_diag_emit_at(rb_t1, AX_DCAT_GPU, AX_DK_GFX_READBACK, AX_DPH_COMPLETE,
+                        rb_t1 - rb_t0, n, 0, 0);
+      }
+    } else {
       heap->deps.reserve(heap->deps.size() + refs.size());
       if (n)
         memcpy(dest, b.data(), size_t(n));
@@ -1410,6 +2088,9 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     bool metal = false;
     SDL_MetalView view = nullptr;
     void* layer = nullptr;
+#if !TARGET_OS_IPHONE
+    MacProMotionLink pm_link{};
+#endif
 #endif
     run_on_os_main([&] {
 #ifdef __APPLE__
@@ -1437,6 +2118,9 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
           x = nullptr;
           throw Error("SDL_Metal_GetLayer returned null");
         }
+#if !TARGET_OS_IPHONE
+        pm_link = mac_attach_promotion_link(x, layer);
+#endif
       }
 #endif
     });
@@ -1444,12 +2128,22 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
                   [x] { run_on_os_main([x] { SDL_DestroyWindow(x); }); });
 #ifdef __APPLE__
     if (metal) {
+#if !TARGET_OS_IPHONE
+      p->destroy = [pm_link, view, x] {
+        run_on_os_main([pm_link, view, x] {
+          mac_detach_promotion_link(pm_link);
+          SDL_Metal_DestroyView(view);
+          SDL_DestroyWindow(x);
+        });
+      };
+#else
       p->destroy = [view, x] {
         run_on_os_main([view, x] {
           SDL_Metal_DestroyView(view);
           SDL_DestroyWindow(x);
         });
       };
+#endif
       auto q = make("MetalLayer", layer);
       depend(p, q);
     }
@@ -1516,6 +2210,7 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     }
 #endif
     c.result = num(s);
+    maybe_start_replay_thread(SDL_GetWindowID((SDL_Window*)w->ptr));
   } else if (op == "InputSdlDetach") {
     c.args(d, 1, 1);
     auto h = c.handle(0, "InputHost");
@@ -1592,6 +2287,7 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       s = si_sdl_surface((si_host*)h->ptr, (SDL_Window*)w->ptr);
     }
     c.result = num(s);
+    maybe_start_replay_thread(SDL_GetWindowID((SDL_Window*)w->ptr));
   } else if (op == "InputSdlFeed") {
     c.args(d, 0, 2);
     auto h = c.handle(0, "InputHost"), e = c.handle(1, "SdlEvent");
@@ -1638,18 +2334,26 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     auto h = c.handle(0, "InputHost");
     std::vector<V> events;
     size_t bcount = 0;
+    uint64_t newest_seq = 0, newest_ts = 0;
     {
       std::lock_guard<std::mutex> hg(h->op_mu);
       auto b = si_poll((si_host*)h->ptr);
       require(b.count <= 1000000, "input batch limit");
       bcount = b.count;
       events.reserve(b.count);
-      for (size_t i = 0; i < b.count; i++)
+      for (size_t i = 0; i < b.count; i++) {
+        newest_seq = b.events[i].seq;
+        newest_ts = b.events[i].time_ns;
         events.push_back(input_event(b.events[i]));
+      }
     }
     h->size = bcount;
     ++h->serial;
     h->ready = true;
+    if (ax_diag_enabled() && bcount > 0) {
+      ax_diag_emit(AX_DCAT_INPUT, AX_DK_INPUT_POLL, AX_DPH_INSTANT,
+                   h->serial, (uint64_t)bcount, newest_seq, newest_ts);
+    }
     c.result = row({num(h->serial), rows(std::move(events))});
   } else if (op == "InputConsume") {
     c.args(d, 2, 1);
@@ -1762,6 +2466,7 @@ static bool is_stateless_local_op(const char* name) {
          !strcmp(name, "FontStrokePath") || !strcmp(name, "InputNoRange") ||
          !strcmp(name, "GfxGetBackend") ||
          !strcmp(name, "GfxGetTextureFormatInfo") ||
+         !strcmp(name, "DiagMark") || !strcmp(name, "DiagConfig") ||
          !strncmp(name, "GfxDefault", 10);
 }
 static bool is_unlocked_font_op(const char* name) {
@@ -1881,10 +2586,10 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
           if (!local_made.empty() || !c.out.empty()) {
             std::lock_guard<std::recursive_mutex> g(mutex);
             for (auto& made : local_made)
-              resources.push_back(made);
+              register_resource(made);
             for (auto& out : c.out) {
-              auto h = std::make_shared<H>(H{out});
-              wrappers.push_back(h);
+              auto h = std::make_shared<H>(H{out, false});
+              out->my_wrappers.push_back(h);
               reply->handles.push_back(new ng_handle{h});
             }
           }
@@ -1933,8 +2638,10 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
         c.h.push_back({});
         continue;
       }
-      require(handles[i] && handles[i]->h && handles[i]->h->p,
-              "closed resource");
+      require(handles[i] && handles[i]->h, "closed resource");
+      if (!handles[i]->h->p)
+        throw Error(handles[i]->h->stale ? "stale resource generation"
+                                         : "closed resource");
       c.h.push_back(handles[i]->h->p);
     }
     const uint8_t* p = data;
@@ -1953,8 +2660,8 @@ static ng_reply* call_impl(const char* name, ng_handle* const* handles,
     if (!c.pending) {
       encode(result, reply->bytes);
       for (auto& out : c.out) {
-        auto h = std::make_shared<H>(H{out});
-        wrappers.push_back(h);
+        auto h = std::make_shared<H>(H{out, false});
+        out->my_wrappers.push_back(h);
         reply->handles.push_back(new ng_handle{h});
       }
     }
@@ -2018,7 +2725,7 @@ extern "C" size_t ng_handle_charge(const ng_handle* h) {
              : 0;
 }
 extern "C" void ng_poll(void) {
-  std::lock_guard lock(mutex);
+  std::unique_lock<std::recursive_mutex> lock(mutex);
   if (!render_thread())
     return;
   retire();
@@ -2027,12 +2734,27 @@ extern "C" void ng_poll(void) {
       for (auto& f : flights)
         if (f.device->session == session)
           nogfx_wait_idle((nogfx_device*)f.device->ptr);
+      /* Wait for any armed GPU timeline wake threads on this session's
+       * timelines to unwind now that all submitted GPU work has completed. */
+      std::vector<std::shared_ptr<TimelineWaiter>> session_waiters;
+      for (auto& [raw, weak] : resources)
+        if (auto p = weak.lock())
+          if (p->session == session && p->tl_waiter)
+            session_waiters.push_back(p->tl_waiter);
+      if (!session_waiters.empty()) {
+        lock.unlock();
+        for (auto& w : session_waiters) {
+          std::unique_lock<std::mutex> lk(w->mu);
+          w->cv.wait(lk, [&] { return !w->in_wait && w->wait_val == 0; });
+        }
+        lock.lock();
+      }
       retire();
       std::vector<P> to_close;
-      for (auto& weak : wrappers)
-        if (auto h = weak.lock())
-          if (h->p && h->p->session == session)
-            to_close.push_back(h->p);
+      for (auto& [raw, weak] : resources)
+        if (auto p = weak.lock())
+          if (p->session == session && !p->closed)
+            to_close.push_back(std::move(p));
       for (auto& p : to_close)
         close_resource(p);
       for (auto& weak : hosts)
@@ -2052,12 +2774,6 @@ extern "C" void ng_poll(void) {
   if (weak_dirty || ++poll_compact_ticks >= 256) {
     weak_dirty = false;
     poll_compact_ticks = 0;
-    resources.erase(std::remove_if(resources.begin(), resources.end(),
-                                   [](auto& w) { return w.expired(); }),
-                    resources.end());
-    wrappers.erase(std::remove_if(wrappers.begin(), wrappers.end(),
-                                  [](auto& w) { return w.expired(); }),
-                   wrappers.end());
     hosts.erase(std::remove_if(hosts.begin(), hosts.end(),
                                [](auto& w) { return w.expired(); }),
                 hosts.end());
@@ -2065,9 +2781,13 @@ extern "C" void ng_poll(void) {
   input_pump();
 }
 extern "C" void ng_shutdown(uintptr_t session) {
-  std::lock_guard lock(mutex);
-  closing_sessions.push_back(session);
-  if (render_thread())
+  bool run_poll = false;
+  {
+    std::lock_guard lock(mutex);
+    closing_sessions.push_back(session);
+    run_poll = render_thread();
+  }
+  if (run_poll)
     ng_poll();
 }
 extern "C" void ng_set_render_thread(void) {
@@ -2146,6 +2866,9 @@ extern "C" void ng_os_main_prepare(void) {
     g_os_main_active.store(true, std::memory_order_release);
   }
   SDL_SetEventFilter(os_main_event_filter, nullptr);
+  if (ax_diag_enabled())
+    ax_diag_emit(AX_DCAT_META, AX_DK_CLOCK_SYNC, AX_DPH_INSTANT,
+                 ax_diag_now_ns(), SDL_GetTicksNS(), 0, 0);
 #endif
 }
 extern "C" void ng_os_main_run(void) {
@@ -2161,6 +2884,27 @@ extern "C" void ng_os_main_run(void) {
     do {
       if (wake_ev != 0 && ev.type == wake_ev)
         continue;
+      if (ax_diag_enabled() &&
+          (ev.type == SDL_EVENT_MOUSE_MOTION ||
+           ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+           ev.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+           ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP ||
+           ev.type == SDL_EVENT_TEXT_INPUT ||
+           ev.type == SDL_EVENT_MOUSE_WHEEL)) {
+        uint32_t ex = 0, ey = 0;
+        if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+          ex = (uint32_t)(int32_t)std::lround(ev.motion.x);
+          ey = (uint32_t)(int32_t)std::lround(ev.motion.y);
+        } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                   ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+          ex = (uint32_t)(int32_t)std::lround(ev.button.x);
+          ey = (uint32_t)(int32_t)std::lround(ev.button.y);
+        }
+        ax_diag_emit(AX_DCAT_INPUT, AX_DK_OS_SDL_RX, AX_DPH_INSTANT,
+                     (uint64_t)ev.type, ev.common.timestamp,
+                     (uint64_t)ev.window.windowID,
+                     ((uint64_t)ex << 32) | (uint64_t)ey);
+      }
       if (ev.type == SDL_EVENT_QUIT) {
         std::vector<std::pair<P, std::vector<P>>> snap;
         {

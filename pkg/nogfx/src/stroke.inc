@@ -9,6 +9,33 @@ V stroke_path(Ctx& c, const V& d) {
   require(width > 0 && width <= 32767 && miter >= 1 && miter <= 10000 &&
               join <= 2 && cap <= 2,
           "invalid stroke style");
+  struct ThreadStrokePool {
+    FT_Library library = nullptr;
+    FT_Stroker stroker = nullptr;
+    bool ensure() {
+      if (!library) {
+        if (FT_Init_FreeType(&library) != 0) {
+          library = nullptr;
+          return false;
+        }
+      }
+      if (!stroker) {
+        if (FT_Stroker_New(library, &stroker) != 0) {
+          stroker = nullptr;
+          return false;
+        }
+      }
+      return true;
+    }
+    ~ThreadStrokePool() {
+      if (stroker)
+        FT_Stroker_Done(stroker);
+      if (library)
+        FT_Done_FreeType(library);
+    }
+  };
+  static thread_local ThreadStrokePool tl_pool;
+  require(tl_pool.ensure(), "FreeType stroke failure");
   struct Stroke {
     FT_Library library = nullptr;
     FT_Stroker stroker = nullptr;
@@ -17,16 +44,13 @@ V stroke_path(Ctx& c, const V& d) {
       if (outline.points)
         FT_Outline_Done(library, &outline);
       if (stroker)
-        FT_Stroker_Done(stroker);
-      if (library)
-        FT_Done_FreeType(library);
+        FT_Stroker_Rewind(stroker);
     }
-  } state;
+  } state{tl_pool.library, tl_pool.stroker, {}};
   auto check = [](FT_Error error) {
     require(error == 0, "FreeType stroke failure");
   };
-  check(FT_Init_FreeType(&state.library));
-  check(FT_Stroker_New(state.library, &state.stroker));
+  FT_Stroker_Rewind(state.stroker);
   constexpr double units = 64.;
   FT_Stroker_LineJoin joins[] = {FT_STROKER_LINEJOIN_MITER_FIXED,
                                  FT_STROKER_LINEJOIN_ROUND,

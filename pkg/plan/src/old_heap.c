@@ -1,4 +1,5 @@
 #include "old_heap.h"
+#include "axsys/diag.h"
 
 #ifdef ENKI_WASM
 #include "axsys/assume.h"
@@ -830,7 +831,8 @@ static void old_prune_update_targets(struct pl_old_heap* old, pl_heap* h) {
 static void old_start_pause1(pl_heap* h) {
   struct pl_old_heap* old = h->old;
   int trace = old_trace_level();
-  uint64_t t0 = trace ? old_mono_ns() : 0;
+  bool diag = ax_diag_enabled();
+  uint64_t t0 = (trace || diag) ? old_mono_ns() : 0;
 
   pthread_mutex_lock(&old->mu);
   for (old_span* sp = old->spans; sp; sp = sp->next)
@@ -846,17 +848,126 @@ static void old_start_pause1(pl_heap* h) {
     h->roots[i].fn(old_root_visit, old, h->roots[i].ctx);
 
   pthread_mutex_lock(&old->mu);
-  old->cycle_p1_ns = trace ? (old_mono_ns() - t0) : 0;
+  uint64_t p1_end = (trace || diag) ? old_mono_ns() : 0;
+  old->cycle_p1_ns = (trace || diag) ? (p1_end - t0) : 0;
+  if (diag) {
+    ax_diag_emit_at(p1_end, AX_DCAT_GC, AX_DK_OLD_P1, AX_DPH_COMPLETE,
+                    old->cycle_p1_ns, (uint64_t)old->allocated_bytes,
+                    (uint64_t)old->live_bytes, 0);
+  }
   __atomic_store_n(&old->mark_ready, false, __ATOMIC_RELEASE);
   __atomic_store_n(&old->marking, true, __ATOMIC_RELEASE);
   pthread_cond_signal(&old->cv);
   pthread_mutex_unlock(&old->mu);
 }
 
+typedef struct diag_seen_ent {
+  uintptr_t key;
+  uint8_t value;
+} diag_seen_ent;
+
+static void diag_measure_sub(struct pl_old_heap* old, pl_val root,
+                             uint64_t* out_b, uint64_t* out_pins,
+                             uint64_t* out_thke, uint64_t* out_nat) {
+  *out_b = *out_pins = *out_thke = *out_nat = 0;
+  if (pl_is_nat63(root) || root == 0)
+    return;
+  diag_seen_ent* seen = NULL;
+  pl_val* q = NULL;
+  ax_arrpush(q, root);
+  while (ax_arrlen(q) > 0) {
+    pl_val v = ax_arrpop(q);
+    if (pl_is_nat63(v) || v == 0)
+      continue;
+    uintptr_t a = pl_addr(v);
+    old_span* sp = NULL;
+    uint32_t idx = 0;
+    if (!old_find_slot(old, a, &sp, &idx))
+      continue;
+    if (ax_hmgeti(seen, a) >= 0)
+      continue;
+    ax_hmput(seen, a, 1);
+    *out_b += sp->stride;
+    pl_cell* p = (pl_cell*)old_slot_ptr(old, sp, idx);
+    pl_cell hdr = p[0];
+    pl_kind kd = pl_hdr_kind(hdr);
+    uint32_t cells = pl_hdr_cells(hdr);
+    if (kd == PL_K_PIN) (*out_pins)++;
+    else if (kd == PL_K_THKE || kd == PL_K_THUNK) (*out_thke)++;
+    else if (kd == PL_K_NAT) *out_nat += sp->stride;
+    uint32_t first = 0, count = 0;
+    switch (kd) {
+    case PL_K_NAT: case PL_K_WORMHOLE: case PL_K_PAD: break;
+    case PL_K_APP: case PL_K_ENV: first = 1; count = cells - 1; break;
+    case PL_K_LAW: first = 2; count = 2; break;
+    case PL_K_THUNK: first = 1; count = 2; break;
+    case PL_K_THKE: first = 2; count = cells - 2; break;
+    case PL_K_IND: case PL_K_BH: first = 1; count = 1; break;
+    case PL_K_PIN: {
+      pl_val tgt = pl_pin_proxy_target(p);
+      pl_val edge = tgt ? tgt : (pl_val)p[5];
+      if (edge && !pl_is_nat63(edge)) ax_arrpush(q, edge);
+      break;
+    }
+    default: break;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+      pl_val edge = (pl_val)p[first + i];
+      if (edge && !pl_is_nat63(edge))
+        ax_arrpush(q, edge);
+    }
+  }
+  ax_hmfree(seen);
+  ax_arrfree(q);
+}
+
+static void diag_drill(struct pl_old_heap* old, pl_val v, int depth, const char* label) {
+  uint64_t b = 0, pins = 0, thk = 0, natb = 0;
+  diag_measure_sub(old, v, &b, &pins, &thk, &natb);
+  if (b < 4000000)
+    return;
+  old_span* sp = NULL;
+  uint32_t idx = 0;
+  unsigned kd = 99;
+  uint32_t arity = 0;
+  unsigned flg = 0;
+  if (!pl_is_nat63(v) && old_find_slot(old, pl_addr(v), &sp, &idx)) {
+    pl_cell* p = (pl_cell*)old_slot_ptr(old, sp, idx);
+    kd = (unsigned)pl_hdr_kind(p[0]);
+    flg = (unsigned)pl_hdr_flags(p[0]);
+    arity = kd == PL_K_APP ? pl_app_n(p) : pl_hdr_cells(p[0]);
+  }
+  for (int i = 0; i < depth; i++) fputs("  ", stderr);
+  fprintf(stderr, "%s: %.1fMB (nat=%.1fM pins=%llu thk=%llu) kind=%u ar=%u flg=0x%x\n",
+          label, (double)b / 1e6, (double)natb / 1e6,
+          (unsigned long long)pins, (unsigned long long)thk, kd, arity, flg);
+  if (depth >= 4 || pl_is_nat63(v) || !old_find_slot(old, pl_addr(v), &sp, &idx))
+    return;
+  pl_cell* p = (pl_cell*)old_slot_ptr(old, sp, idx);
+  uint32_t cells = pl_hdr_cells(p[0]);
+  uint32_t first = 0, count = 0;
+  if (kd == PL_K_APP || kd == PL_K_ENV) { first = 1; count = cells - 1; }
+  else if (kd == PL_K_THKE) { first = 2; count = cells - 2; }
+  else if (kd == PL_K_THUNK) { first = 1; count = 2; }
+  else if (kd == PL_K_IND) { first = 1; count = 1; }
+  else if (kd == PL_K_PIN) {
+    pl_val tgt = pl_pin_proxy_target(p);
+    diag_drill(old, tgt ? tgt : (pl_val)p[5], depth + 1, "pin_body");
+    return;
+  }
+  uint32_t lim = count > 64 ? 64 : count;
+  for (uint32_t i = 0; i < lim; i++) {
+    char sub[32];
+    snprintf(sub, sizeof(sub), "f[%u]", i);
+    diag_drill(old, (pl_val)p[first + i], depth + 1, sub);
+  }
+}
+
 static void old_finish_pause2(pl_heap* h) {
   struct pl_old_heap* old = h->old;
   int trace = old_trace_level();
-  uint64_t t0 = trace ? old_mono_ns() : 0;
+  bool diag = ax_diag_enabled();
+  uint64_t t0 = (trace || diag) ? old_mono_ns() : 0;
 
   /* Worker is parked (mark_ready == true); actor drains satb_buf exclusively.
    */
@@ -882,6 +993,94 @@ static void old_finish_pause2(pl_heap* h) {
   }
   old->collections++;
   size_t live = old->mark_live + old->mark_alloc_live;
+  if (getenv("SHRINE_DIAG_OLD_HIST") != NULL) {
+    uint64_t k_cnt[16] = {0}, k_bytes[16] = {0};
+    uint64_t app_norm = 0, app_unnorm = 0, nat_big_cnt = 0, nat_big_bytes = 0;
+    uint64_t pin_proxy = 0, pin_norm = 0;
+    uint64_t app_n_hist[64] = {0};
+    uint64_t app_n_bytes[64] = {0};
+    for (old_span* sp = old->spans; sp; sp = sp->next) {
+      for (uint32_t w = 0; w < sp->mark_words; w++) {
+        uint64_t bits = sp->mark_bits[w];
+        while (bits) {
+          unsigned bit = (unsigned)__builtin_ctzll(bits);
+          bits &= bits - 1;
+          uint32_t idx = (w << 6) + bit;
+          pl_cell* p = (pl_cell*)old_slot_ptr(old, sp, idx);
+          pl_cell hdr = p[0];
+          unsigned kd = (unsigned)pl_hdr_kind(hdr);
+          if (kd < 16) {
+            k_cnt[kd]++;
+            k_bytes[kd] += sp->stride;
+          }
+          if (kd == PL_K_APP) {
+            if (pl_hdr_flags(hdr) & PL_F_NORMAL) app_norm++; else app_unnorm++;
+            uint32_t an = pl_app_n(p);
+            uint32_t ab = an < 63 ? an : 63;
+            app_n_hist[ab]++;
+            app_n_bytes[ab] += sp->stride;
+          } else if (kd == PL_K_NAT && sp->stride >= 4096) {
+            nat_big_cnt++;
+            nat_big_bytes += sp->stride;
+          } else if (kd == PL_K_PIN) {
+            if (pl_pin_is_proxy(p)) pin_proxy++;
+            if (pl_hdr_flags(hdr) & PL_F_NORMAL) pin_norm++;
+          }
+        }
+      }
+    }
+    fprintf(stderr,
+            "[OLD-HIST #%llu] live=%.1fMB (mark=%.1f + alloc_live=%.1f) alloc=%.1fMB spans=%.1fMB\n"
+            "  NAT=%llu(%.1fMB, big>=4K:%llu/%.1fMB) APP=%llu(%.1fMB norm=%llu unnorm=%llu) "
+            "THKE=%llu(%.1fMB) THK=%llu(%.1fMB) IND=%llu(%.1fMB) PIN=%llu(%.1fMB prx=%llu norm=%llu) "
+            "LAW=%llu(%.1fMB) ENV=%llu(%.1fMB) WH=%llu(%.1fMB)\n",
+            (unsigned long long)old->collections,
+            (double)live / 1e6, (double)old->mark_live / 1e6, (double)old->mark_alloc_live / 1e6,
+            (double)old->allocated_bytes / 1e6, (double)old->span_bytes / 1e6,
+            (unsigned long long)k_cnt[PL_K_NAT], (double)k_bytes[PL_K_NAT] / 1e6,
+            (unsigned long long)nat_big_cnt, (double)nat_big_bytes / 1e6,
+            (unsigned long long)k_cnt[PL_K_APP], (double)k_bytes[PL_K_APP] / 1e6,
+            (unsigned long long)app_norm, (unsigned long long)app_unnorm,
+            (unsigned long long)k_cnt[PL_K_THKE], (double)k_bytes[PL_K_THKE] / 1e6,
+            (unsigned long long)k_cnt[PL_K_THUNK], (double)k_bytes[PL_K_THUNK] / 1e6,
+            (unsigned long long)k_cnt[PL_K_IND], (double)k_bytes[PL_K_IND] / 1e6,
+            (unsigned long long)k_cnt[PL_K_PIN], (double)k_bytes[PL_K_PIN] / 1e6,
+            (unsigned long long)pin_proxy, (unsigned long long)pin_norm,
+            (unsigned long long)k_cnt[PL_K_LAW], (double)k_bytes[PL_K_LAW] / 1e6,
+            (unsigned long long)k_cnt[PL_K_ENV], (double)k_bytes[PL_K_ENV] / 1e6,
+            (unsigned long long)k_cnt[PL_K_WORMHOLE], (double)k_bytes[PL_K_WORMHOLE] / 1e6);
+    fprintf(stderr, "  APP top arities (n:cnt/MB):");
+    for (int b = 0; b < 64; b++) {
+      if (app_n_bytes[b] >= 1000000)
+        fprintf(stderr, " %d:%llu/%.1fM", b, (unsigned long long)app_n_hist[b], (double)app_n_bytes[b] / 1e6);
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+  }
+  const char* rt_env = getenv("SHRINE_DIAG_ROOT_TRACE");
+  if (rt_env != NULL && old->collections == (uint64_t)strtoull(rt_env, NULL, 10)) {
+    fprintf(stderr, "=== [ROOT-TRACE #%llu] live=%.1fMB ===\n",
+            (unsigned long long)old->collections, (double)live / 1e6);
+    for (pl_thread* th = h->threads; th; th = th->gc2_next) {
+      fprintf(stderr, "Thread vsp=%zu fsp=%zu usp=%zu\n", th->vsp, th->fsp, th->usp);
+      for (size_t i = 0; i < th->vsp; i++) {
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "vstack[%zu]", i);
+        diag_drill(old, th->vstack[i], 1, lbl);
+      }
+      for (size_t i = 0; i < th->fsp; i++) {
+        char lbl[48];
+        if (th->fstack[i].kind != PL_F_UPD) {
+          snprintf(lbl, sizeof(lbl), "fstack[%zu].a(k=%u)", i, (unsigned)th->fstack[i].kind);
+          diag_drill(old, th->fstack[i].a, 1, lbl);
+        }
+        snprintf(lbl, sizeof(lbl), "fstack[%zu].b(k=%u)", i, (unsigned)th->fstack[i].kind);
+        diag_drill(old, th->fstack[i].b, 1, lbl);
+      }
+    }
+    fprintf(stderr, "=== [ROOT-TRACE END] ===\n");
+    fflush(stderr);
+  }
   __atomic_store_n(&old->live_bytes, live, __ATOMIC_RELEASE);
   size_t alloc_before = old->allocated_bytes;
   old->allocated_since = 0;
@@ -893,17 +1092,25 @@ static void old_finish_pause2(pl_heap* h) {
   pthread_cond_signal(&old->cv);
   pthread_mutex_unlock(&old->mu);
 
-  if (trace) {
-    uint64_t p2_ns = old_mono_ns() - t0;
-    fprintf(stderr,
-            "[GC-old] stw=%.2fms (p1=%.2fms p2=%.2fms) conc_mark=%.2fms "
-            "live=%.2fMB alloc=%.2fMB budget=%.2fMB spans=%zu satb=%td\n",
-            (double)(old->cycle_p1_ns + p2_ns) / 1e6,
-            (double)old->cycle_p1_ns / 1e6, (double)p2_ns / 1e6,
-            (double)old->cycle_conc_ns / 1e6, (double)live / (1024.0 * 1024.0),
-            (double)alloc_before / (1024.0 * 1024.0),
-            (double)old->budget / (1024.0 * 1024.0), n, satb_n);
-    fflush(stderr);
+  if (trace || diag) {
+    uint64_t p2_end = old_mono_ns();
+    uint64_t p2_ns = p2_end - t0;
+    if (diag) {
+      ax_diag_emit_at(p2_end, AX_DCAT_GC, AX_DK_OLD_P2, AX_DPH_COMPLETE,
+                      p2_ns, old->cycle_conc_ns, (uint64_t)live,
+                      (uint64_t)satb_n);
+    }
+    if (trace) {
+      fprintf(stderr,
+              "[GC-old] stw=%.2fms (p1=%.2fms p2=%.2fms) conc_mark=%.2fms "
+              "live=%.2fMB alloc=%.2fMB budget=%.2fMB spans=%zu satb=%td\n",
+              (double)(old->cycle_p1_ns + p2_ns) / 1e6,
+              (double)old->cycle_p1_ns / 1e6, (double)p2_ns / 1e6,
+              (double)old->cycle_conc_ns / 1e6, (double)live / (1024.0 * 1024.0),
+              (double)alloc_before / (1024.0 * 1024.0),
+              (double)old->budget / (1024.0 * 1024.0), n, satb_n);
+      fflush(stderr);
+    }
   }
 }
 
