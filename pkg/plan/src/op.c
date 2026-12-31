@@ -822,9 +822,8 @@ static pl_val op_gc_collect(pl_thread* t, size_t ab) {
   uint64_t live_bytes = (uint64_t)pl_gc_live_cells(t->heap) * sizeof(pl_cell);
   if (diag) {
     uint64_t t1 = ax_diag_now_ns();
-    ax_diag_emit_at(t1, AX_DCAT_GC, AX_DK_GC1_MANUAL, AX_DPH_COMPLETE,
-                    t1 - t0, min_bytes, 1,
-                    (uint64_t)(used_cells * sizeof(pl_cell)));
+    ax_diag_emit_at(t1, AX_DCAT_GC, AX_DK_GC1_MANUAL, AX_DPH_COMPLETE, t1 - t0,
+                    min_bytes, 1, (uint64_t)(used_cells * sizeof(pl_cell)));
   }
   pl_gc_reserve(t, PL_NAT_CELLS(1));
   return pl_mk_nat_u64(t, live_bytes ? live_bytes : 1u);
@@ -924,14 +923,13 @@ static void pl_eq_publish(pl_store* store, pl_val proxy, pl_val target) {
   pl_store_save_unlock(store);
 }
 
-static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0, pl_thread* prof_t) {
+static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0,
+                       pl_thread* prof_t) {
   bool prof = prof_t != NULL && ax_unlikely(pl_law_prof_active());
   uint64_t t0 = 0, a_b0 = 0;
   uint64_t pairs = 0, ptr_hits = 0, pin_hits = 0, app_n = 0, nat_c = 0;
   if (prof) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    t0 = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    t0 = ax_diag_now_ns();
     a_b0 = pl_heap_cum_alloc_bytes(prof_t->heap);
   }
   pl_eq_stack s;
@@ -1023,9 +1021,7 @@ static bool pl_eq_deep(pl_store* store, pl_val a0, pl_val b0, pl_thread* prof_t)
   if (s.items != s.inline_buf)
     free(s.items);
   if (prof) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t t1 = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    uint64_t t1 = ax_diag_now_ns();
     uint64_t a_b1 = pl_heap_cum_alloc_bytes(prof_t->heap);
     pl_law_prof_on_equal(prof_t, t1 >= t0 ? t1 - t0 : 0, pairs, ptr_hits,
                          pin_hits, app_n, nat_c, eq,

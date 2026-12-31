@@ -125,7 +125,8 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
     pl_cell* dp = pl_as(PL_TAG_APP, d);
     if (pl_resolve(handles) != 0 || dp == NULL || pl_app_head(dp) != 0 ||
         pl_app_n(dp) < 3) {
-      *result = failure(t, "DiagMark expects empty handles and [cat,kind,ph,...]");
+      *result =
+          failure(t, "DiagMark expects empty handles and [cat,kind,ph,...]");
       return true;
     }
     if (ax_diag_enabled() || ax_unlikely(pl_law_prof_enabled)) {
@@ -163,8 +164,7 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
         h ? (uint64_t)((size_t)(h->free - h->from) * sizeof(pl_cell)) : 0;
     uint64_t old_alloc =
         (h && h->old) ? (uint64_t)pl_old_allocated_bytes(h->old) : 0;
-    uint64_t old_live =
-        (h && h->old) ? (uint64_t)pl_old_live_bytes(h->old) : 0;
+    uint64_t old_live = (h && h->old) ? (uint64_t)pl_old_live_bytes(h->old) : 0;
     uint64_t gc2_live = 0, gc2_alloc = 0;
     pl_store* st = h ? pl_heap_store(h) : NULL;
     if (st != NULL) {
@@ -342,9 +342,9 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
     uint64_t lp_t1 = ax_diag_now_ns();
     uint64_t lp_a1 = pl_heap_cum_alloc_bytes(t->heap);
     uint64_t lp_p1 = pl_heap_cum_promo_bytes(t->heap);
-    pl_law_prof_on_native_op(t, "nogfx", name, lp_t1 >= lp_t0 ? lp_t1 - lp_t0 : 0,
-                             lp_a1 >= lp_a0 ? lp_a1 - lp_a0 : 0,
-                             lp_p1 >= lp_p0 ? lp_p1 - lp_p0 : 0);
+    pl_law_prof_on_native_op(
+        t, "nogfx", name, lp_t1 >= lp_t0 ? lp_t1 - lp_t0 : 0,
+        lp_a1 >= lp_a0 ? lp_a1 - lp_a0 : 0, lp_p1 >= lp_p0 ? lp_p1 - lp_p0 : 0);
   }
   if (ax_unlikely(pl_law_prof_enabled) && strcmp(name, "GfxAcquire") == 0)
     pl_law_prof_on_gfx_acquire_done(t);

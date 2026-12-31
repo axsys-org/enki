@@ -553,8 +553,9 @@ static void lane_b_wait_timeline_poll(test_rt* rt, pl_val sem, uint64_t val) {
   pl_vpush(t, nr(t, 1, sem));
   pl_vpush(t, nr(t, 1, (pl_val)val));
   pl_val response = 0;
-  for (size_t tries = 0; !pl_nogfx_service(t, "GfxWaitTimeline", t->vstack[base],
-                                           t->vstack[base + 1], &response);
+  for (size_t tries = 0;
+       !pl_nogfx_service(t, "GfxWaitTimeline", t->vstack[base],
+                         t->vstack[base + 1], &response);
        tries++) {
     ASSERT(tries < 10000);
     usleep(500);
@@ -594,11 +595,11 @@ TEST(nogfx, lane_b_pool_reset_stress_no_gc) {
   size_t saved_old_cmd = 0;
   size_t loop_base = t->vsp;
 
-  /* No GC calls anywhere in this loop: transient Commands must retire on reset. */
+  /* No GC calls anywhere in this loop: transient Commands must retire on reset.
+   */
   for (uint64_t i = 1; i <= N; i++) {
     t->vsp = loop_base;
-    size_t cmd =
-        call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool)), 0);
+    size_t cmd = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool)), 0);
     if (i == 1) {
       /* Retain one stale handle across the entire run. */
       pl_val c0 = handle(&rt, cmd);
@@ -607,11 +608,12 @@ TEST(nogfx, lane_b_pool_reset_stress_no_gc) {
       saved_old_cmd = loop_base;
       loop_base = t->vsp;
       cmd = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool)), 0);
-      ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, t->vstack[saved_old_cmd]), 0));
+      ok(&rt,
+         call(&rt, "GfxEndCommands", nr(t, 1, t->vstack[saved_old_cmd]), 0));
     }
-    ok(&rt, call(&rt, "GfxCopyMemory",
-                 nr(t, 3, handle(&rt, cmd), handle(&rt, src), handle(&rt, dst)),
-                 0));
+    ok(&rt,
+       call(&rt, "GfxCopyMemory",
+            nr(t, 3, handle(&rt, cmd), handle(&rt, src), handle(&rt, dst)), 0));
     ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, cmd)), 0));
     ok(&rt, lane_b_submit_cmd(&rt, handle(&rt, dev), handle(&rt, cmd),
                               handle(&rt, sem), i));
@@ -623,13 +625,15 @@ TEST(nogfx, lane_b_pool_reset_stress_no_gc) {
     pl_nogfx_poll();
   }
 
-  /* Verify retained pre-reset command handle still produces a stale-generation error. */
+  /* Verify retained pre-reset command handle still produces a stale-generation
+   * error. */
   t->vsp = loop_base;
-  size_t stale = call(&rt, "GfxEndCommands",
-                      nr(t, 1, t->vstack[saved_old_cmd]), 0);
+  size_t stale =
+      call(&rt, "GfxEndCommands", nr(t, 1, t->vstack[saved_old_cmd]), 0);
   ASSERT_EQ(field(t->vstack[stale], 0), 1);
 
-  /* Check late-quarter p95 < 0.5 ms (500,000 ns) even with 2,000 uncollected cycles. */
+  /* Check late-quarter p95 < 0.5 ms (500,000 ns) even with 2,000 uncollected
+   * cycles. */
   uint64_t late[500];
   memcpy(late, reset_ns + 1500, sizeof(late));
   qsort(late, 500, sizeof(uint64_t), lane_b_cmp_u64);
@@ -637,7 +641,8 @@ TEST(nogfx, lane_b_pool_reset_stress_no_gc) {
   uint64_t late_p95 = late[475];
   uint64_t late_max = late[499];
   fprintf(stderr,
-          "[lane_b_pool_reset_stress_no_gc] N=%d late_p50=%.3fms late_p95=%.3fms late_max=%.3fms\n",
+          "[lane_b_pool_reset_stress_no_gc] N=%d late_p50=%.3fms "
+          "late_p95=%.3fms late_max=%.3fms\n",
           N, (double)late_p50 / 1e6, (double)late_p95 / 1e6,
           (double)late_max / 1e6);
   ASSERT(late_p95 < 500000ULL);
@@ -671,7 +676,8 @@ TEST(nogfx, lane_b_pool_reset_multi_device_inflight_and_unrelated) {
   /* Unrelated live resources: GpuHeap, TextureHeap, Texture, RenderView. */
   size_t heap1 = call(&rt, "GfxCreateGpuHeap", nr(t, 1, handle(&rt, dev1)),
                       nr(t, 2, (pl_val)4096, (pl_val)0));
-  size_t cpu1 = call(&rt, "GfxGpuHeapCpuRange", nr(t, 1, handle(&rt, heap1)), 0);
+  size_t cpu1 =
+      call(&rt, "GfxGpuHeapCpuRange", nr(t, 1, handle(&rt, heap1)), 0);
   size_t tex_desc = call(&rt, "GfxDefaultTextureDesc", 0, 0);
   ok(&rt, tex_desc);
   size_t sa = call(&rt, "GfxGetTextureSizeAlign", nr(t, 1, handle(&rt, dev1)),
@@ -699,7 +705,8 @@ TEST(nogfx, lane_b_pool_reset_multi_device_inflight_and_unrelated) {
   size_t c1b = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool1b)), 0);
   size_t c2 = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool2)), 0);
 
-  /* Failed submit of un-ended c1a must fail cleanly and leave pool1a resettable. */
+  /* Failed submit of un-ended c1a must fail cleanly and leave pool1a
+   * resettable. */
   size_t bad_sub = lane_b_submit_cmd(&rt, handle(&rt, dev1), handle(&rt, c1a),
                                      handle(&rt, sem1), 1);
   ASSERT_EQ(field(t->vstack[bad_sub], 0), 1);
@@ -742,17 +749,24 @@ TEST(nogfx, lane_b_pool_reset_multi_device_inflight_and_unrelated) {
 
   /* Out-of-order release & delayed finalization: create 2 commands on pool1a,
    * reset pool1a without running GC, then create another and submit. */
-  size_t c_early = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool1a)), 0);
+  size_t c_early =
+      call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool1a)), 0);
   ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, c_early)), 0));
-  size_t c_late = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool1a)), 0);
+  size_t c_late =
+      call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool1a)), 0);
   ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, c_late)), 0));
   ok(&rt, call(&rt, "GfxResetCommandPool", nr(t, 1, handle(&rt, pool1a)), 0));
   ASSERT_EQ(field(t->vstack[call(&rt, "GfxEndCommands",
-                                 nr(t, 1, handle(&rt, c_early)), 0)], 0), 1);
+                                 nr(t, 1, handle(&rt, c_early)), 0)],
+                  0),
+            1);
   ASSERT_EQ(field(t->vstack[call(&rt, "GfxEndCommands",
-                                 nr(t, 1, handle(&rt, c_late)), 0)], 0), 1);
+                                 nr(t, 1, handle(&rt, c_late)), 0)],
+                  0),
+            1);
 
-  size_t c_after = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool1a)), 0);
+  size_t c_after =
+      call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool1a)), 0);
   ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, c_after)), 0));
   ok(&rt, lane_b_submit_cmd(&rt, handle(&rt, dev1), handle(&rt, c_after),
                             handle(&rt, sem1), 3));
@@ -818,10 +832,12 @@ TEST(nogfx, lane_b_gpu_wake_before_during_after_and_unsubmitted) {
   size_t sem = call(&rt, "GfxCreateTimelineSemaphore",
                     nr(t, 1, handle(&rt, dev)), nr(t, 1, (pl_val)0));
 
-  /* 1. Completion BEFORE wait: submit, wait 15ms so GPU finishes, verify immediate ready. */
+  /* 1. Completion BEFORE wait: submit, wait 15ms so GPU finishes, verify
+   * immediate ready. */
   size_t c1 = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool)), 0);
-  ok(&rt, call(&rt, "GfxCopyMemory",
-               nr(t, 3, handle(&rt, c1), handle(&rt, src), handle(&rt, dst)), 0));
+  ok(&rt,
+     call(&rt, "GfxCopyMemory",
+          nr(t, 3, handle(&rt, c1), handle(&rt, src), handle(&rt, dst)), 0));
   ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, c1)), 0));
   ok(&rt, lane_b_submit_cmd(&rt, handle(&rt, dev), handle(&rt, c1),
                             handle(&rt, sem), 1));
@@ -839,12 +855,13 @@ TEST(nogfx, lane_b_gpu_wake_before_during_after_and_unsubmitted) {
   t->vsp = b;
   ok(&rt, call(&rt, "GfxResetCommandPool", nr(t, 1, handle(&rt, pool)), 0));
 
-  /* 2. Completion DURING wait: submit heavy copies and wait purely via event-driven wake! */
+  /* 2. Completion DURING wait: submit heavy copies and wait purely via
+   * event-driven wake! */
   size_t c2 = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool)), 0);
   for (int k = 0; k < 64; k++) {
-    ok(&rt, call(&rt, "GfxCopyMemory",
-                 nr(t, 3, handle(&rt, c2), handle(&rt, src), handle(&rt, dst)),
-                 0));
+    ok(&rt,
+       call(&rt, "GfxCopyMemory",
+            nr(t, 3, handle(&rt, c2), handle(&rt, src), handle(&rt, dst)), 0));
   }
   ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, c2)), 0));
   uint64_t prev_w = atomic_load(&g_lb_wake_count);
@@ -868,7 +885,8 @@ TEST(nogfx, lane_b_gpu_wake_before_during_after_and_unsubmitted) {
   t->vsp = b;
   ok(&rt, call(&rt, "GfxResetCommandPool", nr(t, 1, handle(&rt, pool)), 0));
 
-  /* 3. Unsubmitted wait (target=3) armed BEFORE submit, then promoted on submit! */
+  /* 3. Unsubmitted wait (target=3) armed BEFORE submit, then promoted on
+   * submit! */
   b = t->vsp;
   pl_vpush(t, nr(t, 1, handle(&rt, sem)));
   pl_vpush(t, nr(t, 1, (pl_val)3));
@@ -877,9 +895,9 @@ TEST(nogfx, lane_b_gpu_wake_before_during_after_and_unsubmitted) {
   prev_w = atomic_load(&g_lb_wake_count);
   size_t c3 = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool)), 0);
   for (int k = 0; k < 32; k++) {
-    ok(&rt, call(&rt, "GfxCopyMemory",
-                 nr(t, 3, handle(&rt, c3), handle(&rt, src), handle(&rt, dst)),
-                 0));
+    ok(&rt,
+       call(&rt, "GfxCopyMemory",
+            nr(t, 3, handle(&rt, c3), handle(&rt, src), handle(&rt, dst)), 0));
   }
   ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, c3)), 0));
   ok(&rt, lane_b_submit_cmd(&rt, handle(&rt, dev), handle(&rt, c3),
@@ -895,9 +913,9 @@ TEST(nogfx, lane_b_gpu_wake_before_during_after_and_unsubmitted) {
   /* 4. GfxWaitIdle wakes via callback when device is busy. */
   size_t c4 = call(&rt, "GfxBeginCommands", nr(t, 1, handle(&rt, pool)), 0);
   for (int k = 0; k < 64; k++) {
-    ok(&rt, call(&rt, "GfxCopyMemory",
-                 nr(t, 3, handle(&rt, c4), handle(&rt, src), handle(&rt, dst)),
-                 0));
+    ok(&rt,
+       call(&rt, "GfxCopyMemory",
+            nr(t, 3, handle(&rt, c4), handle(&rt, src), handle(&rt, dst)), 0));
   }
   ok(&rt, call(&rt, "GfxEndCommands", nr(t, 1, handle(&rt, c4)), 0));
   prev_w = atomic_load(&g_lb_wake_count);
@@ -969,6 +987,10 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
   size_t win_c = call(&rt, "InputOpenWindow", 0,
                       nr(t, 4, t->vstack[title], (pl_val)320, (pl_val)240,
                          (pl_val)SDL_WINDOW_HIDDEN));
+  if (field(t->vstack[win_c], 0) != 0) {
+    cleanup(&rt);
+    SKIP_TEST("headless host without SDL video driver");
+  }
   pl_val win = handle(&rt, win_c);
   size_t surf_c = call(&rt, "InputSdlAttach", nr(t, 2, host, win), 0);
   ok(&rt, surf_c);
@@ -980,16 +1002,19 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
   SDL_WindowID wid = SDL_GetWindowID(wins[win_count - 1]);
   SDL_free(wins);
 
-  /* Drain any initial SDL window creation events and si_sdl_attach surface events. */
+  /* Drain any initial SDL window creation events and si_sdl_attach surface
+   * events. */
   {
     SDL_Event dummy;
-    while (SDL_PollEvent(&dummy)) {}
+    while (SDL_PollEvent(&dummy)) {
+    }
     size_t p0 = call(&rt, "InputPoll", nr(t, 1, host), 0);
     ok(&rt, p0);
     pl_val b0 = field(out(&rt, p0), 0);
     pl_val evs0 = field(out(&rt, p0), 1);
     size_t n0 = evs0 == 0 ? 0 : pl_app_n(pl_ptr(evs0));
-    ok(&rt, call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, b0, (pl_val)n0)));
+    ok(&rt,
+       call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, b0, (pl_val)n0)));
   }
 
   /* 1. Feed down + move_1. */
@@ -1013,7 +1038,8 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
   e_m1.motion.timestamp = 2000000;
   lane_b_feed_sdl(&rt, host, &e_m1);
 
-  /* 2. Call InputWait: must return ready AND must NOT freeze si_host::batch_out! */
+  /* 2. Call InputWait: must return ready AND must NOT freeze
+   * si_host::batch_out! */
   pl_val wres = 0;
   size_t wb = t->vsp;
   pl_vpush(t, nr(t, 1, host));
@@ -1053,14 +1079,17 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
   e_esc.key.timestamp = 5000000;
   lane_b_feed_sdl(&rt, host, &e_esc);
 
-  /* 4. Single InputPoll MUST return ALL events including up and Escape (count >= 4,
-   *    counting move coalescing or 5 uncoalesced)! */
+  /* 4. Single InputPoll MUST return ALL events including up and Escape (count
+   * >= 4, counting move coalescing or 5 uncoalesced)! */
   size_t poll1 = call(&rt, "InputPoll", nr(t, 1, host), 0);
   ok(&rt, poll1);
   pl_val batch1 = field(out(&rt, poll1), 0);
   pl_val evs1 = field(out(&rt, poll1), 1);
   size_t n1 = pl_app_n(pl_ptr(evs1));
-  fprintf(stderr, "[lane_b_input_wait] single InputPoll after InputWait+stall returned %zu events\n", n1);
+  fprintf(stderr,
+          "[lane_b_input_wait] single InputPoll after InputWait+stall returned "
+          "%zu events\n",
+          n1);
   /* Without Fix 3A, InputWait froze batch_out=true at [down, move_1] (n1 == 2),
    * trapping move_2, up, and Escape! With Fix 3A, all 5 arrive in one batch. */
   ASSERT(n1 >= 4);
@@ -1072,13 +1101,14 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
   }
   pl_val last_ev = field(evs1, n1 - 1);
   pl_val prev_ev = field(evs1, n1 - 2);
-  ASSERT_EQ(field(last_ev, 4), 2); /* SI_EV_KEY */
-  ASSERT_EQ(field(prev_ev, 4), 1); /* SI_EV_POINTER */
+  ASSERT_EQ(field(last_ev, 4), 2);           /* SI_EV_KEY */
+  ASSERT_EQ(field(prev_ev, 4), 1);           /* SI_EV_POINTER */
   ASSERT_EQ(field(field(prev_ev, 5), 3), 5); /* SI_UP */
 
   /* 5. Partial consume of 2 events -> InputWait must stay immediately ready and
    *    preserve remaining events in strict order. */
-  ok(&rt, call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, batch1, (pl_val)2)));
+  ok(&rt,
+     call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, batch1, (pl_val)2)));
   wb = t->vsp;
   pl_vpush(t, nr(t, 1, host));
   pl_vpush(t, nr(t, 1, (pl_val)50));
@@ -1095,9 +1125,11 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
   ASSERT_EQ(n2, n1 - 2);
   ASSERT_EQ(field(field(evs2, n2 - 1), 4), 2);
   ASSERT_EQ(field(field(field(evs2, n2 - 2), 5), 3), 5);
-  ok(&rt, call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, batch2, (pl_val)n2)));
+  ok(&rt,
+     call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, batch2, (pl_val)n2)));
 
-  /* 6. Empty InputPoll (unconsumed, size=0) + new event -> InputWait must still wake! */
+  /* 6. Empty InputPoll (unconsumed, size=0) + new event -> InputWait must still
+   * wake! */
   size_t poll_empty = call(&rt, "InputPoll", nr(t, 1, host), 0);
   ok(&rt, poll_empty);
   ASSERT_EQ(field(out(&rt, poll_empty), 1), 0);
@@ -1124,7 +1156,8 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
   pl_val batch3 = field(out(&rt, poll3), 0);
   pl_val evs3 = field(out(&rt, poll3), 1);
   ASSERT_EQ(pl_app_n(pl_ptr(evs3)), 1);
-  ok(&rt, call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, batch3, (pl_val)1)));
+  ok(&rt,
+     call(&rt, "InputConsume", nr(t, 1, host), nr(t, 2, batch3, (pl_val)1)));
 
   cleanup(&rt);
 }

@@ -1045,7 +1045,8 @@ x_jit: {
   fr->k = xpc;
   pl_op_t op = pl_batch_ops(fr->code)[xpc++];
   if (ax_unlikely(pl_law_prof_active()))
-    pl_law_prof_on_jit_run(t, fr->code, false, (uint32_t)fr->code->ops[xpc - 1]);
+    pl_law_prof_on_jit_run(t, fr->code, false,
+                           (uint32_t)fr->code->ops[xpc - 1]);
   goto* op_tbl[op];
 }
 #endif
@@ -2003,10 +2004,13 @@ judge: {
       fr->k = pl_strict_entry(t, scode, hbase + 1, argc);
       fr->argbase = (uint32_t)t->vsp;
       if (ax_unlikely(pl_law_prof_active())) {
-        bool is_jit_entry =
-            pl_jit_ops(scode)[fr->k] == OP_JIT;
-        pl_law_prof_enter_law(t, t->vstack[hbase], scode, (uint32_t)(t->fsp - 1),
-                              is_jit_entry, 1);
+#if defined(PL_SLJIT) || defined(PL_AOT)
+        bool is_jit_entry = pl_jit_ops(scode)[fr->k] == OP_JIT;
+#else
+        bool is_jit_entry = false;
+#endif
+        pl_law_prof_enter_law(t, t->vstack[hbase], scode,
+                              (uint32_t)(t->fsp - 1), is_jit_entry, 1);
       }
       goto exec;
     }
@@ -2029,8 +2033,11 @@ judge: {
       fr->k = lb->target;
       fr->argbase = (uint32_t)(hbase + 1);
       if (ax_unlikely(pl_law_prof_active())) {
-        bool is_jit_entry =
-            pl_jit_ops(lb->code)[lb->target] == OP_JIT;
+#if defined(PL_SLJIT) || defined(PL_AOT)
+        bool is_jit_entry = pl_jit_ops(lb->code)[lb->target] == OP_JIT;
+#else
+        bool is_jit_entry = false;
+#endif
         pl_law_prof_enter_law(t, t->vstack[hbase], lb->code,
                               (uint32_t)(t->fsp - 1), is_jit_entry, 2);
       }

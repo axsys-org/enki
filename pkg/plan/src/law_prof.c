@@ -257,8 +257,8 @@ static uint32_t lp_find_or_insert_law(pl_val head, const pl_code* code) {
   char name[96];
   uint32_t arity = 0;
   bool pinned = false, hashed = false;
-  size_t nlen = lp_extract_law_name(head, name, sizeof(name), &arity, &pinned,
-                                    &hashed);
+  size_t nlen =
+      lp_extract_law_name(head, name, sizeof(name), &arity, &pinned, &hashed);
   uint64_t h = lp_fnv1a(name, nlen) ^ ((uint64_t)arity * UINT64_C(0x9e3779b9)) ^
                (pinned ? 0x100 : 0);
   uint32_t mask = LP_LAW_CAP - 1;
@@ -829,9 +829,9 @@ void pl_law_prof_finish(void) {
   fprintf(f, "    \"enter_law_ok\": %llu,\n",
           (unsigned long long)lp_g.enter_law_ok);
   static const char* const fail_names[PL_ELAW_FAIL_COUNT] = {
-      "misc_guard",     "unpinned",        "no_code",
+      "misc_guard",     "unpinned",         "no_code",
       "arity_mismatch", "max_var_gt_arity", "no_jit_struct",
-      "not_compiled",   "strict_non_whnf", "entry_not_jit"};
+      "not_compiled",   "strict_non_whnf",  "entry_not_jit"};
   fprintf(f, "    \"enter_law_fail\": {");
   for (int i = 0; i < PL_ELAW_FAIL_COUNT; i++) {
     fprintf(f, "%s\"%s\": %llu", i ? ", " : "", fail_names[i],
@@ -867,14 +867,15 @@ void pl_law_prof_finish(void) {
           (unsigned long long)lp_g.eq_alloc_b);
   fprintf(f, "  },\n");
 
-  static const char* const rej_names[] = {"eligible", "disabled", "nops_gt_8192",
-                                          "no_region_ge_3", "compile_failed"};
+  static const char* const rej_names[] = {"eligible", "disabled",
+                                          "nops_gt_8192", "no_region_ge_3",
+                                          "compile_failed"};
   fprintf(f, "  \"laws\": [\n");
   size_t emit_laws = nlaws < 200 ? nlaws : 200;
   for (size_t i = 0; i < emit_laws; i++) {
     const lp_law_entry* e = laws[i];
-    const char* rej = e->jit_reject_reason < 5 ? rej_names[e->jit_reject_reason]
-                                               : "unknown";
+    const char* rej =
+        e->jit_reject_reason < 5 ? rej_names[e->jit_reject_reason] : "unknown";
     fprintf(f, "    {\"name\": ");
     lp_json_esc(f, e->name);
     fprintf(

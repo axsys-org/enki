@@ -284,7 +284,8 @@ if (op == "FontShape") {
   auto input = get<sf_shape_request>(c, at(d, 0));
   sf_result* owner = nullptr;
   const sf_run* out = nullptr;
-  uint64_t fs_t0 = (ax_diag_enabled() && ax_diag_level() >= 2) ? ax_diag_now_ns() : 0;
+  uint64_t fs_t0 =
+      (ax_diag_enabled() && ax_diag_level() >= 2) ? ax_diag_now_ns() : 0;
   sfcheck(sf_shape((sf_font*)p->ptr, &input, &owner, &out));
   if (fs_t0) {
     uint64_t fs_t1 = ax_diag_now_ns();
@@ -605,8 +606,8 @@ if (op == "GfxWaitTimeline") {
       }
     } else if (wstart) {
       uint64_t wend = ax_diag_now_ns();
-      ax_diag_emit_at(wend, AX_DCAT_GPU, AX_DK_GFX_WAIT_TL_E, AX_DPH_END,
-                      want, comp, wend - wstart, 0);
+      ax_diag_emit_at(wend, AX_DCAT_GPU, AX_DK_GFX_WAIT_TL_E, AX_DPH_END, want,
+                      comp, wend - wstart, 0);
       p->wait_deadlines.erase(c.session);
     }
   }

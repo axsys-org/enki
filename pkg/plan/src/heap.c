@@ -964,22 +964,23 @@ static void pl_minor_collect(pl_thread* t, pl_heap* h, size_t need_cells,
   if (trace || diag) {
     uint64_t t1 = pl_gc_mono_ns();
     if (diag) {
-      ax_diag_emit_at(t1, AX_DCAT_GC, AX_DK_GC1_MINOR, AX_DPH_COMPLETE,
-                      t1 - t0, (uint64_t)(before_used * sizeof(pl_cell)),
+      ax_diag_emit_at(t1, AX_DCAT_GC, AX_DK_GC1_MINOR, AX_DPH_COMPLETE, t1 - t0,
+                      (uint64_t)(before_used * sizeof(pl_cell)),
                       (uint64_t)(mc.promoted_cells * sizeof(pl_cell)),
                       (uint64_t)pl_old_allocated_bytes(old));
     }
     if (trace) {
       double ms = (double)(t1 - t0) / 1e6;
       if (ms >= 0.5 || trace >= 2) {
-        fprintf(stderr,
-                "[GC-minor] dt=%.2fms promo=%.2fMB used=%.2fMB old_alloc=%.2fMB "
-                "old_live=%.2fMB\n",
-                ms,
-                (double)(mc.promoted_cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
-                (double)(before_used * sizeof(pl_cell)) / (1024.0 * 1024.0),
-                (double)pl_old_allocated_bytes(old) / (1024.0 * 1024.0),
-                (double)pl_old_live_bytes(old) / (1024.0 * 1024.0));
+        fprintf(
+            stderr,
+            "[GC-minor] dt=%.2fms promo=%.2fMB used=%.2fMB old_alloc=%.2fMB "
+            "old_live=%.2fMB\n",
+            ms,
+            (double)(mc.promoted_cells * sizeof(pl_cell)) / (1024.0 * 1024.0),
+            (double)(before_used * sizeof(pl_cell)) / (1024.0 * 1024.0),
+            (double)pl_old_allocated_bytes(old) / (1024.0 * 1024.0),
+            (double)pl_old_live_bytes(old) / (1024.0 * 1024.0));
       }
     }
   }
@@ -1011,7 +1012,7 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h, size_t need_cells) {
   /* Copying a large live set for less than one live-set of new allocation
    * causes long, frequent pauses. Grow at ceil(cells/2), with slack so the
    * next collection cannot immediately grow again for the same survivors. */
-  if (h->live_cells + need_cells > h->cells / 2 ||
+  if (h->live_cells >= h->cells - h->cells / 2 ||
       need_cells > (size_t)(h->limit - h->free)) {
     pl_gc_grow(t, h, need_cells);
     resized = 1;

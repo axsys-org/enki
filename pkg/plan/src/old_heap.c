@@ -892,24 +892,49 @@ static void diag_measure_sub(struct pl_old_heap* old, pl_val root,
     pl_cell hdr = p[0];
     pl_kind kd = pl_hdr_kind(hdr);
     uint32_t cells = pl_hdr_cells(hdr);
-    if (kd == PL_K_PIN) (*out_pins)++;
-    else if (kd == PL_K_THKE || kd == PL_K_THUNK) (*out_thke)++;
-    else if (kd == PL_K_NAT) *out_nat += sp->stride;
+    if (kd == PL_K_PIN)
+      (*out_pins)++;
+    else if (kd == PL_K_THKE || kd == PL_K_THUNK)
+      (*out_thke)++;
+    else if (kd == PL_K_NAT)
+      *out_nat += sp->stride;
     uint32_t first = 0, count = 0;
     switch (kd) {
-    case PL_K_NAT: case PL_K_WORMHOLE: case PL_K_PAD: break;
-    case PL_K_APP: case PL_K_ENV: first = 1; count = cells - 1; break;
-    case PL_K_LAW: first = 2; count = 2; break;
-    case PL_K_THUNK: first = 1; count = 2; break;
-    case PL_K_THKE: first = 2; count = cells - 2; break;
-    case PL_K_IND: case PL_K_BH: first = 1; count = 1; break;
+    case PL_K_NAT:
+    case PL_K_WORMHOLE:
+    case PL_K_PAD:
+      break;
+    case PL_K_APP:
+    case PL_K_ENV:
+      first = 1;
+      count = cells - 1;
+      break;
+    case PL_K_LAW:
+      first = 2;
+      count = 2;
+      break;
+    case PL_K_THUNK:
+      first = 1;
+      count = 2;
+      break;
+    case PL_K_THKE:
+      first = 2;
+      count = cells - 2;
+      break;
+    case PL_K_IND:
+    case PL_K_BH:
+      first = 1;
+      count = 1;
+      break;
     case PL_K_PIN: {
       pl_val tgt = pl_pin_proxy_target(p);
       pl_val edge = tgt ? tgt : (pl_val)p[5];
-      if (edge && !pl_is_nat63(edge)) ax_arrpush(q, edge);
+      if (edge && !pl_is_nat63(edge))
+        ax_arrpush(q, edge);
       break;
     }
-    default: break;
+    default:
+      break;
     }
     for (uint32_t i = 0; i < count; i++) {
       pl_val edge = (pl_val)p[first + i];
@@ -921,7 +946,8 @@ static void diag_measure_sub(struct pl_old_heap* old, pl_val root,
   ax_arrfree(q);
 }
 
-static void diag_drill(struct pl_old_heap* old, pl_val v, int depth, const char* label) {
+static void diag_drill(struct pl_old_heap* old, pl_val v, int depth,
+                       const char* label) {
   uint64_t b = 0, pins = 0, thk = 0, natb = 0;
   diag_measure_sub(old, v, &b, &pins, &thk, &natb);
   if (b < 4000000)
@@ -937,20 +963,31 @@ static void diag_drill(struct pl_old_heap* old, pl_val v, int depth, const char*
     flg = (unsigned)pl_hdr_flags(p[0]);
     arity = kd == PL_K_APP ? pl_app_n(p) : pl_hdr_cells(p[0]);
   }
-  for (int i = 0; i < depth; i++) fputs("  ", stderr);
-  fprintf(stderr, "%s: %.1fMB (nat=%.1fM pins=%llu thk=%llu) kind=%u ar=%u flg=0x%x\n",
-          label, (double)b / 1e6, (double)natb / 1e6,
-          (unsigned long long)pins, (unsigned long long)thk, kd, arity, flg);
-  if (depth >= 4 || pl_is_nat63(v) || !old_find_slot(old, pl_addr(v), &sp, &idx))
+  for (int i = 0; i < depth; i++)
+    fputs("  ", stderr);
+  fprintf(stderr,
+          "%s: %.1fMB (nat=%.1fM pins=%llu thk=%llu) kind=%u ar=%u flg=0x%x\n",
+          label, (double)b / 1e6, (double)natb / 1e6, (unsigned long long)pins,
+          (unsigned long long)thk, kd, arity, flg);
+  if (depth >= 4 || pl_is_nat63(v) ||
+      !old_find_slot(old, pl_addr(v), &sp, &idx))
     return;
   pl_cell* p = (pl_cell*)old_slot_ptr(old, sp, idx);
   uint32_t cells = pl_hdr_cells(p[0]);
   uint32_t first = 0, count = 0;
-  if (kd == PL_K_APP || kd == PL_K_ENV) { first = 1; count = cells - 1; }
-  else if (kd == PL_K_THKE) { first = 2; count = cells - 2; }
-  else if (kd == PL_K_THUNK) { first = 1; count = 2; }
-  else if (kd == PL_K_IND) { first = 1; count = 1; }
-  else if (kd == PL_K_PIN) {
+  if (kd == PL_K_APP || kd == PL_K_ENV) {
+    first = 1;
+    count = cells - 1;
+  } else if (kd == PL_K_THKE) {
+    first = 2;
+    count = cells - 2;
+  } else if (kd == PL_K_THUNK) {
+    first = 1;
+    count = 2;
+  } else if (kd == PL_K_IND) {
+    first = 1;
+    count = 1;
+  } else if (kd == PL_K_PIN) {
     pl_val tgt = pl_pin_proxy_target(p);
     diag_drill(old, tgt ? tgt : (pl_val)p[5], depth + 1, "pin_body");
     return;
@@ -1014,7 +1051,10 @@ static void old_finish_pause2(pl_heap* h) {
             k_bytes[kd] += sp->stride;
           }
           if (kd == PL_K_APP) {
-            if (pl_hdr_flags(hdr) & PL_F_NORMAL) app_norm++; else app_unnorm++;
+            if (pl_hdr_flags(hdr) & PL_F_NORMAL)
+              app_norm++;
+            else
+              app_unnorm++;
             uint32_t an = pl_app_n(p);
             uint32_t ab = an < 63 ? an : 63;
             app_n_hist[ab]++;
@@ -1023,46 +1063,57 @@ static void old_finish_pause2(pl_heap* h) {
             nat_big_cnt++;
             nat_big_bytes += sp->stride;
           } else if (kd == PL_K_PIN) {
-            if (pl_pin_is_proxy(p)) pin_proxy++;
-            if (pl_hdr_flags(hdr) & PL_F_NORMAL) pin_norm++;
+            if (pl_pin_is_proxy(p))
+              pin_proxy++;
+            if (pl_hdr_flags(hdr) & PL_F_NORMAL)
+              pin_norm++;
           }
         }
       }
     }
-    fprintf(stderr,
-            "[OLD-HIST #%llu] live=%.1fMB (mark=%.1f + alloc_live=%.1f) alloc=%.1fMB spans=%.1fMB\n"
-            "  NAT=%llu(%.1fMB, big>=4K:%llu/%.1fMB) APP=%llu(%.1fMB norm=%llu unnorm=%llu) "
-            "THKE=%llu(%.1fMB) THK=%llu(%.1fMB) IND=%llu(%.1fMB) PIN=%llu(%.1fMB prx=%llu norm=%llu) "
-            "LAW=%llu(%.1fMB) ENV=%llu(%.1fMB) WH=%llu(%.1fMB)\n",
-            (unsigned long long)old->collections,
-            (double)live / 1e6, (double)old->mark_live / 1e6, (double)old->mark_alloc_live / 1e6,
-            (double)old->allocated_bytes / 1e6, (double)old->span_bytes / 1e6,
-            (unsigned long long)k_cnt[PL_K_NAT], (double)k_bytes[PL_K_NAT] / 1e6,
-            (unsigned long long)nat_big_cnt, (double)nat_big_bytes / 1e6,
-            (unsigned long long)k_cnt[PL_K_APP], (double)k_bytes[PL_K_APP] / 1e6,
-            (unsigned long long)app_norm, (unsigned long long)app_unnorm,
-            (unsigned long long)k_cnt[PL_K_THKE], (double)k_bytes[PL_K_THKE] / 1e6,
-            (unsigned long long)k_cnt[PL_K_THUNK], (double)k_bytes[PL_K_THUNK] / 1e6,
-            (unsigned long long)k_cnt[PL_K_IND], (double)k_bytes[PL_K_IND] / 1e6,
-            (unsigned long long)k_cnt[PL_K_PIN], (double)k_bytes[PL_K_PIN] / 1e6,
-            (unsigned long long)pin_proxy, (unsigned long long)pin_norm,
-            (unsigned long long)k_cnt[PL_K_LAW], (double)k_bytes[PL_K_LAW] / 1e6,
-            (unsigned long long)k_cnt[PL_K_ENV], (double)k_bytes[PL_K_ENV] / 1e6,
-            (unsigned long long)k_cnt[PL_K_WORMHOLE], (double)k_bytes[PL_K_WORMHOLE] / 1e6);
+    fprintf(
+        stderr,
+        "[OLD-HIST #%llu] live=%.1fMB (mark=%.1f + alloc_live=%.1f) "
+        "alloc=%.1fMB spans=%.1fMB\n"
+        "  NAT=%llu(%.1fMB, big>=4K:%llu/%.1fMB) APP=%llu(%.1fMB norm=%llu "
+        "unnorm=%llu) "
+        "THKE=%llu(%.1fMB) THK=%llu(%.1fMB) IND=%llu(%.1fMB) PIN=%llu(%.1fMB "
+        "prx=%llu norm=%llu) "
+        "LAW=%llu(%.1fMB) ENV=%llu(%.1fMB) WH=%llu(%.1fMB)\n",
+        (unsigned long long)old->collections, (double)live / 1e6,
+        (double)old->mark_live / 1e6, (double)old->mark_alloc_live / 1e6,
+        (double)old->allocated_bytes / 1e6, (double)old->span_bytes / 1e6,
+        (unsigned long long)k_cnt[PL_K_NAT], (double)k_bytes[PL_K_NAT] / 1e6,
+        (unsigned long long)nat_big_cnt, (double)nat_big_bytes / 1e6,
+        (unsigned long long)k_cnt[PL_K_APP], (double)k_bytes[PL_K_APP] / 1e6,
+        (unsigned long long)app_norm, (unsigned long long)app_unnorm,
+        (unsigned long long)k_cnt[PL_K_THKE], (double)k_bytes[PL_K_THKE] / 1e6,
+        (unsigned long long)k_cnt[PL_K_THUNK],
+        (double)k_bytes[PL_K_THUNK] / 1e6, (unsigned long long)k_cnt[PL_K_IND],
+        (double)k_bytes[PL_K_IND] / 1e6, (unsigned long long)k_cnt[PL_K_PIN],
+        (double)k_bytes[PL_K_PIN] / 1e6, (unsigned long long)pin_proxy,
+        (unsigned long long)pin_norm, (unsigned long long)k_cnt[PL_K_LAW],
+        (double)k_bytes[PL_K_LAW] / 1e6, (unsigned long long)k_cnt[PL_K_ENV],
+        (double)k_bytes[PL_K_ENV] / 1e6,
+        (unsigned long long)k_cnt[PL_K_WORMHOLE],
+        (double)k_bytes[PL_K_WORMHOLE] / 1e6);
     fprintf(stderr, "  APP top arities (n:cnt/MB):");
     for (int b = 0; b < 64; b++) {
       if (app_n_bytes[b] >= 1000000)
-        fprintf(stderr, " %d:%llu/%.1fM", b, (unsigned long long)app_n_hist[b], (double)app_n_bytes[b] / 1e6);
+        fprintf(stderr, " %d:%llu/%.1fM", b, (unsigned long long)app_n_hist[b],
+                (double)app_n_bytes[b] / 1e6);
     }
     fprintf(stderr, "\n");
     fflush(stderr);
   }
   const char* rt_env = getenv("SHRINE_DIAG_ROOT_TRACE");
-  if (rt_env != NULL && old->collections == (uint64_t)strtoull(rt_env, NULL, 10)) {
+  if (rt_env != NULL &&
+      old->collections == (uint64_t)strtoull(rt_env, NULL, 10)) {
     fprintf(stderr, "=== [ROOT-TRACE #%llu] live=%.1fMB ===\n",
             (unsigned long long)old->collections, (double)live / 1e6);
     for (pl_thread* th = h->threads; th; th = th->gc2_next) {
-      fprintf(stderr, "Thread vsp=%zu fsp=%zu usp=%zu\n", th->vsp, th->fsp, th->usp);
+      fprintf(stderr, "Thread vsp=%zu fsp=%zu usp=%zu\n", th->vsp, th->fsp,
+              th->usp);
       for (size_t i = 0; i < th->vsp; i++) {
         char lbl[32];
         snprintf(lbl, sizeof(lbl), "vstack[%zu]", i);
@@ -1071,10 +1122,12 @@ static void old_finish_pause2(pl_heap* h) {
       for (size_t i = 0; i < th->fsp; i++) {
         char lbl[48];
         if (th->fstack[i].kind != PL_F_UPD) {
-          snprintf(lbl, sizeof(lbl), "fstack[%zu].a(k=%u)", i, (unsigned)th->fstack[i].kind);
+          snprintf(lbl, sizeof(lbl), "fstack[%zu].a(k=%u)", i,
+                   (unsigned)th->fstack[i].kind);
           diag_drill(old, th->fstack[i].a, 1, lbl);
         }
-        snprintf(lbl, sizeof(lbl), "fstack[%zu].b(k=%u)", i, (unsigned)th->fstack[i].kind);
+        snprintf(lbl, sizeof(lbl), "fstack[%zu].b(k=%u)", i,
+                 (unsigned)th->fstack[i].kind);
         diag_drill(old, th->fstack[i].b, 1, lbl);
       }
     }
@@ -1096,9 +1149,8 @@ static void old_finish_pause2(pl_heap* h) {
     uint64_t p2_end = old_mono_ns();
     uint64_t p2_ns = p2_end - t0;
     if (diag) {
-      ax_diag_emit_at(p2_end, AX_DCAT_GC, AX_DK_OLD_P2, AX_DPH_COMPLETE,
-                      p2_ns, old->cycle_conc_ns, (uint64_t)live,
-                      (uint64_t)satb_n);
+      ax_diag_emit_at(p2_end, AX_DCAT_GC, AX_DK_OLD_P2, AX_DPH_COMPLETE, p2_ns,
+                      old->cycle_conc_ns, (uint64_t)live, (uint64_t)satb_n);
     }
     if (trace) {
       fprintf(stderr,
@@ -1106,7 +1158,8 @@ static void old_finish_pause2(pl_heap* h) {
               "live=%.2fMB alloc=%.2fMB budget=%.2fMB spans=%zu satb=%td\n",
               (double)(old->cycle_p1_ns + p2_ns) / 1e6,
               (double)old->cycle_p1_ns / 1e6, (double)p2_ns / 1e6,
-              (double)old->cycle_conc_ns / 1e6, (double)live / (1024.0 * 1024.0),
+              (double)old->cycle_conc_ns / 1e6,
+              (double)live / (1024.0 * 1024.0),
               (double)alloc_before / (1024.0 * 1024.0),
               (double)old->budget / (1024.0 * 1024.0), n, satb_n);
       fflush(stderr);

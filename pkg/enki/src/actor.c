@@ -978,8 +978,8 @@ static void er_controller_wait(er_mt_executor* ex) {
   if (diag) {
     uint64_t t1 = ax_diag_now_ns();
     ax_diag_emit_at(t1, AX_DCAT_SCHED, AX_DK_CTRL_WAIT, AX_DPH_COMPLETE,
-                    t1 - t0, (uint64_t)pend,
-                    ex->gfx_wake_gen != wg0 ? 1u : 0u, 0);
+                    t1 - t0, (uint64_t)pend, ex->gfx_wake_gen != wg0 ? 1u : 0u,
+                    0);
   }
 }
 #endif

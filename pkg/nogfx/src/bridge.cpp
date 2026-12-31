@@ -364,7 +364,8 @@ void arm_timeline_wake(const P& tl, uint64_t want) {
     return;
   }
   /* Never block a worker thread on an unsubmitted timeline value; record it
-   * and arm the blocking wait as soon as GfxSubmit advances tl->value >= want. */
+   * and arm the blocking wait as soon as GfxSubmit advances tl->value >= want.
+   */
   if (want > tl->value) {
     for (auto& u : g_unsubmitted_waits) {
       if (u.timeline.lock() == tl && u.want == want)
@@ -507,7 +508,8 @@ void gpu_obs_enqueue(const P& tl, uint64_t serial, uint64_t submit_ns) {
         GpuObsItem item;
         {
           std::unique_lock<std::mutex> lk(g_gpu_obs_mu);
-          g_gpu_obs_cv.wait(lk, [] { return g_gpu_obs_stop || !g_gpu_obs_q.empty(); });
+          g_gpu_obs_cv.wait(
+              lk, [] { return g_gpu_obs_stop || !g_gpu_obs_q.empty(); });
           if (g_gpu_obs_stop && g_gpu_obs_q.empty())
             break;
           item = g_gpu_obs_q.front();
@@ -518,8 +520,8 @@ void gpu_obs_enqueue(const P& tl, uint64_t serial, uint64_t submit_ns) {
               (nogfx_timeline_semaphore*)item.timeline->ptr);
           if (done >= item.serial) {
             uint64_t now = ax_diag_now_ns();
-            ax_diag_emit_at(now, AX_DCAT_GPU, AX_DK_GFX_GPU_DONE, AX_DPH_INSTANT,
-                            item.serial,
+            ax_diag_emit_at(now, AX_DCAT_GPU, AX_DK_GFX_GPU_DONE,
+                            AX_DPH_INSTANT, item.serial,
                             now >= item.submit_ns ? (now - item.submit_ns) : 0,
                             item.submit_ns, 0);
             break;
@@ -625,7 +627,8 @@ static void maybe_start_replay_thread(uint32_t win_id) {
           break;
         uint64_t rem = intended_ns - now;
         if (rem > 500000ULL) {
-          std::this_thread::sleep_for(std::chrono::nanoseconds(rem - 350000ULL));
+          std::this_thread::sleep_for(
+              std::chrono::nanoseconds(rem - 350000ULL));
         } else {
           std::this_thread::yield();
         }
@@ -779,9 +782,9 @@ static MacProMotionLink mac_attach_promotion_link(SDL_Window* win,
 
   /* Attach a macOS 14+ NSWindow CADisplayLink requesting 120 Hz ProMotion so
    * WindowServer ramps adaptive refresh from its 60 Hz idle floor to 120 Hz. */
-  void* nswin = SDL_GetPointerProperty(SDL_GetWindowProperties(win),
-                                       SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
-                                       nullptr);
+  void* nswin =
+      SDL_GetPointerProperty(SDL_GetWindowProperties(win),
+                             SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
   if (!nswin)
     return out;
 
@@ -1824,7 +1827,8 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     if (first_wait) {
       deadline = now + uint64_t(ms) * 1000000;
       if (ax_diag_enabled())
-        ax_diag_emit(AX_DCAT_INPUT, AX_DK_INPUT_WAIT_B, AX_DPH_BEGIN, ms, 0, 0, 0);
+        ax_diag_emit(AX_DCAT_INPUT, AX_DK_INPUT_WAIT_B, AX_DPH_BEGIN, ms, 0, 0,
+                     0);
     }
     bool events = false;
     {
@@ -1996,7 +2000,8 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     if (ub_t0) {
       uint64_t ub_t1 = ax_diag_now_ns();
       ax_diag_emit_at(ub_t1, AX_DCAT_GPU, AX_DK_GFX_UPLOAD, AX_DPH_COMPLETE,
-                      ub_t1 - ub_t0, (uint64_t)ub_bytes, (uint64_t)spans.size(), 3u);
+                      ub_t1 - ub_t0, (uint64_t)ub_bytes, (uint64_t)spans.size(),
+                      3u);
     }
   } else if (op == "GfxUpload" || op == "GfxUploadRelocated" ||
              op == "GfxReadback") {
@@ -2351,8 +2356,8 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
     ++h->serial;
     h->ready = true;
     if (ax_diag_enabled() && bcount > 0) {
-      ax_diag_emit(AX_DCAT_INPUT, AX_DK_INPUT_POLL, AX_DPH_INSTANT,
-                   h->serial, (uint64_t)bcount, newest_seq, newest_ts);
+      ax_diag_emit(AX_DCAT_INPUT, AX_DK_INPUT_POLL, AX_DPH_INSTANT, h->serial,
+                   (uint64_t)bcount, newest_seq, newest_ts);
     }
     c.result = row({num(h->serial), rows(std::move(events))});
   } else if (op == "InputConsume") {

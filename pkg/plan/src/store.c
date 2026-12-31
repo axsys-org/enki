@@ -738,7 +738,7 @@ bool pl_store_backend_put(pl_store* s, const uint8_t hash[32], const uint8_t* b,
                           size_t n) {
   PL_STORE_PROFILE("store.backend.put");
   pl_store_save_lock(s);
-  bool ok = s->be.put(s->be.ctx, hash, b, n);
+  bool ok = s->be.put != NULL && s->be.put(s->be.ctx, hash, b, n);
   pl_store_save_unlock(s);
   return ok;
 }
@@ -755,7 +755,7 @@ bool pl_store_backend_get(pl_store* s, const uint8_t hash[32], uint8_t** out_b,
 bool pl_store_put_root(pl_store* s, const uint8_t hash[32]) {
   PL_STORE_PROFILE("store.root.put");
   pl_store_save_lock(s);
-  bool ok = s->be.put_root(s->be.ctx, hash);
+  bool ok = s->be.put_root != NULL && s->be.put_root(s->be.ctx, hash);
   pl_store_save_unlock(s);
   if (ok)
     pl_store_cache_checkpoint();

@@ -505,9 +505,8 @@ static bool save_prepare_bundle(save_ctx* c, pl_val root) {
     if (!save_prepare_table(c, item))
       return false;
     const uint8_t* known = pl_pin_hash(item->source);
-    bool present =
-        known != NULL && c->store->be.has != NULL &&
-        c->store->be.has(c->store->be.ctx, known);
+    bool present = known != NULL && c->store->be.has != NULL &&
+                   c->store->be.has(c->store->be.ctx, known);
     if (known != NULL)
       memcpy(item->hash.b, known, sizeof(item->hash.b));
     if (known == NULL || !present) {

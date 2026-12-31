@@ -253,7 +253,8 @@ static bool bar_size(pl_val v, size_t* n) {
   return true;
 }
 static void copy_bar(uint8_t* dst, pl_val v, size_t off, size_t n) {
-  /* Copy the natural's payload directly; fast 64-bit limb path when aligned at off == 0. */
+  /* Copy the natural's payload directly; fast 64-bit limb path when aligned at
+   * off == 0. */
   if (off == 0 && n >= 8) {
     size_t limbs = n / 8;
     for (size_t i = 0; i < limbs; i++) {

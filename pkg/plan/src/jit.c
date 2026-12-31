@@ -114,8 +114,8 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
   }
   if (pc >= code->nops || code->jit->entries[pc] == 0) {
     if (ax_unlikely(pl_law_prof_enabled))
-      pl_law_prof_on_enter_law_fail(
-          mask != 0 ? PL_ELAW_FAIL_STRICT_NON_WHNF : PL_ELAW_FAIL_ENTRY_NOT_JIT);
+      pl_law_prof_on_enter_law_fail(mask != 0 ? PL_ELAW_FAIL_STRICT_NON_WHNF
+                                              : PL_ELAW_FAIL_ENTRY_NOT_JIT);
     return 0;
   }
   sljit_uw entry = code->jit->entries[pc];
