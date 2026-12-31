@@ -114,6 +114,7 @@ struct er_actor {
   er_http_xfer* http;        /* non-NULL iff wait_kind == ER_WAIT_HTTP */
   er_async_wait* async_wait; /* non-NULL iff wait_kind == ER_WAIT_ASYNC */
   er_resource* scope_head;   /* actor-owned resources, closed on exit */
+  bool gfx_pending;          /* rooted request remains in t->blocked_on */
   bool effectful;            /* has initiated a descriptor-marked host effect */
   er_mt_worker* owner;       /* dedicated MT worker after the first effect */
   bool reaped;               /* halted: thread, heap, mailbox and self freed */
@@ -175,6 +176,7 @@ struct er_scheduler {
   size_t http_inflight_n;
   er_http_xfer* http_done_head; /* completion FIFO, DONE-read order */
   er_http_xfer* http_done_tail;
+  size_t gfx_pending_n; /* UI-owner requests, including timeline waits */
   size_t http_parked_n; /* actors awaiting a fetch (incl. replay) */
   bool http_pumping;    /* MT executors: single CURLM owner */
 
@@ -217,11 +219,14 @@ struct er_mt_executor {
 #endif
   er_mt_worker* worker_head;
   size_t general_workers;
-  size_t ready_bound;  /* runnable actors on private worker queues */
-  size_t busy_workers; /* outside sys->mu in an actor slice or CURLM pump */
-  bool entered;        /* a run/drive API call is in progress */
-  bool running;        /* workers may execute this generation */
+  size_t ready_bound;      /* runnable actors on private worker queues */
+  size_t busy_workers;     /* outside sys->mu in an actor slice or CURLM pump */
+  bool entered;            /* a run/drive API call is in progress */
+  bool running;            /* workers may execute this generation */
+  bool persistent_workers; /* keep spawned workers running between drive() calls
+                            */
   bool shutdown;
+  uint64_t gfx_wake_gen; /* bumped by er_gfx_wake under sys->mu */
   er_run_reason reason;
 };
 

@@ -2974,14 +2974,40 @@ static void er_lws_timer_sul_cb(lws_sorted_usec_list_t* sul) {
   }
 }
 
+/* Libwebsockets 4.5.x refcounts LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT across
+ * lws_create_context / lws_context_destroy and calls OPENSSL_cleanup() when
+ * the count drops to 0.  In OpenSSL 3, OPENSSL_cleanup() is irreversible for
+ * the rest of the process, breaking any subsequent lws_create_context() or
+ * TLS use in the same process.  Hold a process-wide sentinel context (cleaned
+ * up at process exit) so the refcount stays >= 1 while schedulers come and go,
+ * and serialize context creation/destruction around LWS's non-atomic refcount.
+ */
+static pthread_mutex_t er_lws_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct lws_context* er_lws_ssl_sentinel;
+
+static void er_lws_ssl_atexit(void) {
+  pthread_mutex_lock(&er_lws_ctx_mu);
+  struct lws_context* s = er_lws_ssl_sentinel;
+  er_lws_ssl_sentinel = NULL;
+  if (s != NULL)
+    lws_context_destroy(s);
+  pthread_mutex_unlock(&er_lws_ctx_mu);
+}
+
+static void er_lws_ssl_pin_locked(void) {
+  if (er_lws_ssl_sentinel != NULL)
+    return;
+  struct lws_context_creation_info sinfo;
+  memset(&sinfo, 0, sizeof(sinfo));
+  sinfo.options =
+      LWS_SERVER_OPTION_EXPLICIT_VHOSTS | LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+  er_lws_ssl_sentinel = lws_create_context(&sinfo);
+  if (er_lws_ssl_sentinel != NULL)
+    (void)atexit(er_lws_ssl_atexit);
+}
+
 static void* er_lws_owner_thread(void* arg) {
   er_lws_hub* hub = arg;
-  if (getenv("ENKI_LWS_DEBUG") != NULL)
-    lws_set_log_level(LLL_ERR | LLL_WARN | LLL_NOTICE | LLL_INFO | LLL_DEBUG |
-                          LLL_PARSER | LLL_HEADER,
-                      NULL);
-  else
-    lws_set_log_level(0, NULL);
 
   struct lws_context_creation_info cinfo;
   memset(&cinfo, 0, sizeof(cinfo));
@@ -2991,7 +3017,16 @@ static void* er_lws_owner_thread(void* arg) {
   cinfo.max_http_header_pool2 = 64;
   cinfo.user = hub;
 
+  pthread_mutex_lock(&er_lws_ctx_mu);
+  if (getenv("ENKI_LWS_DEBUG") != NULL)
+    lws_set_log_level(LLL_ERR | LLL_WARN | LLL_NOTICE | LLL_INFO | LLL_DEBUG |
+                          LLL_PARSER | LLL_HEADER,
+                      NULL);
+  else
+    lws_set_log_level(0, NULL);
+  er_lws_ssl_pin_locked();
   struct lws_context* ctx = lws_create_context(&cinfo);
+  pthread_mutex_unlock(&er_lws_ctx_mu);
 
   pthread_mutex_lock(&hub->mu);
   hub->ctx = ctx;
@@ -3037,7 +3072,9 @@ static void* er_lws_owner_thread(void* arg) {
   pthread_mutex_lock(&hub->mu);
   hub->ctx = NULL;
   pthread_mutex_unlock(&hub->mu);
+  pthread_mutex_lock(&er_lws_ctx_mu);
   lws_context_destroy(ctx);
+  pthread_mutex_unlock(&er_lws_ctx_mu);
   return NULL;
 }
 

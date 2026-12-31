@@ -117,6 +117,11 @@ er_run_reason er_scheduler_run(er_scheduler* sys);
 
 typedef struct er_mt_config {
   uint32_t workers; /* shared-pool width; 0 = default (hardware or 2) */
+  /* Keep spawned workers running in the background between
+   * er_mt_executor_drive calls (e.g. for live networked actors) instead of
+   * pausing and draining busy workers on every drive() exit.  Paused and
+   * drained automatically in er_mt_executor_free. */
+  bool persistent_workers;
 } er_mt_config;
 
 /*
@@ -351,5 +356,9 @@ void er_scheduler_replay(er_scheduler* sys, const er_log* log);
 /* Replay cursor (events consumed so far); equals er_log_events when a
  * replayed run consumed the whole recording. */
 size_t er_scheduler_log_cursor(const er_scheduler* sys);
+
+/* Thread-safe wakeup for an executor parked in er_controller_wait on a
+ * pending graphics/input request (e.g. UIKit touch/scroll/CADisplayLink). */
+void er_gfx_wake(void);
 
 #endif

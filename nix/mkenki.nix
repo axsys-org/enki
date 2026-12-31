@@ -4,6 +4,7 @@
   src,
   sljit,
   mesaBridge,
+  graphicsInputs,
   gnumake,
   curl,
   gmp,
@@ -15,6 +16,7 @@
   libwebsockets,
   python3,
   criterion,
+  pkg-config,
   compiler,
   cc,
   extraNativeBuildInputs ? [],
@@ -28,6 +30,10 @@
 stdenv.mkDerivation {
   inherit pname src;
   version = "0.1.0";
+  NOGFX =
+    if graphicsInputs == []
+    then "0"
+    else "1";
   # Inherited by overridden install/coverage phases and recursive Make calls.
   MESA_LIB = "${mesaBridge}/lib/libenki_mesa.a";
 
@@ -35,20 +41,23 @@ stdenv.mkDerivation {
     [
       gnumake
       python3
+      pkg-config
     ]
     ++ extraNativeBuildInputs;
 
-  buildInputs = [
-    curl
-    gmp
-    lmdb
-    openssl
-    libsodium
-    libblake3
-    secp256k1
-    libwebsockets
-    criterion
-  ];
+  buildInputs =
+    [
+      curl
+      gmp
+      lmdb
+      openssl
+      libsodium
+      libblake3
+      secp256k1
+      libwebsockets
+      criterion
+    ]
+    ++ graphicsInputs;
 
   dontConfigure = true;
   strictDeps = true;

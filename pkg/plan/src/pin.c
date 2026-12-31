@@ -7,6 +7,7 @@
 #include "axsys/assume.h"
 #include "axsys/sha256.h"
 #include "axsys/ds.h"
+#include "gc2_internal.h"
 #include "internal.h"
 #include "plan/build.h"
 #include "plan/canon.h"
@@ -254,7 +255,10 @@ static bool save_discover_pin(save_ctx* c, pl_val input, uint32_t depth) {
 
   pl_val* direct = NULL;
   pin_idx_entry* seen = NULL;
-  bool ok = save_collect_direct(c, pl_pin_body(p), &direct, &seen, 0);
+  /* Read the proxy's immutable body slot p[5] directly so discovery and
+   * lock-free hashing inspect the exact same graph even if another thread
+   * publishes p[6] concurrently. */
+  bool ok = save_collect_direct(c, (pl_val)p[5], &direct, &seen, 0);
   ax_hmfree(seen);
   if (!ok) {
     ax_arrfree(direct);
@@ -497,6 +501,53 @@ failed:
   return false;
 }
 
+static bool save_prepare_bundle(save_ctx* c, pl_val root) {
+  for (ptrdiff_t i = 0; i < ax_arrlen(c->items); i++) {
+    save_item* item = &c->items[i];
+    if (!save_prepare_table(c, item))
+      return false;
+    const uint8_t* known = pl_pin_hash(item->source);
+    bool present = known != NULL && c->store->be.has != NULL &&
+                   c->store->be.has(c->store->be.ctx, known);
+    if (known != NULL)
+      memcpy(item->hash.b, known, sizeof(item->hash.b));
+    if (known == NULL || !present) {
+      uint8_t* bytes = NULL;
+      size_t len = 0;
+      uint8_t calculated[32];
+      bool encoded = pl_silo_encode_buffer(
+          pl_pin_body(pl_ptr(item->source)), item->table,
+          (size_t)ax_arrlen(item->table), save_pin_hash, c, &bytes, &len,
+          calculated, c->err, c->err_cap);
+      if (!encoded) {
+        ax_arrfree(bytes);
+        return false;
+      }
+      if (known != NULL && memcmp(known, calculated, 32) != 0) {
+        ax_arrfree(bytes);
+        return save_error(c, "runtime PIN hash does not match its Silo stream");
+      }
+      if (known == NULL)
+        memcpy(item->hash.b, calculated, sizeof(item->hash.b));
+      item->hash_ready = true;
+      bool stored =
+          c->store->be.put(c->store->be.ctx, item->hash.b, bytes, len);
+      ax_arrfree(bytes);
+      if (!stored)
+        return save_error(c, "Bundle overlay PIN write failed");
+    } else {
+      item->hash_ready = true;
+    }
+  }
+  const uint8_t* root_hash = save_pin_hash(c, root);
+  if (root_hash == NULL)
+    return save_error(c, "Bundle root PIN hash was not prepared");
+  if (!c->no_root && c->store->be.put_root != NULL &&
+      !c->store->be.put_root(c->store->be.ctx, root_hash))
+    return save_error(c, "Bundle root publication failed");
+  return true;
+}
+
 static bool save_prepare_silo(save_ctx* c, pl_val root) {
   if (!pl_store_silo_batch_begin(c->store, &c->batch, c->err, c->err_cap))
     return false;
@@ -603,26 +654,71 @@ static void save_build_canonical(save_ctx* c) {
   }
 }
 
-static bool save_prepare_native(save_ctx* c, pl_val root) {
+/* Lock-free native preparation: discover the proxy closure and compute every
+ * Silo content hash without acquiring save_mu or copying bodies.  Only reads
+ * immutable normal-form nodes, immutable proxy p[5] slots, immutable store
+ * address bounds, and atomic-acquire proxy target publications. */
+static bool save_hash_native_unlocked(save_ctx* c, pl_val root) {
+  if (!save_discover_pin(c, root, 0))
+    return false;
   for (ptrdiff_t i = 0; i < ax_arrlen(c->items); i++) {
     save_item* item = &c->items[i];
     if (!save_prepare_table(c, item))
       return false;
-    copy_entry* copies = NULL;
-    pl_val body =
-        save_copy_promoted(c, &copies, pl_pin_body(pl_ptr(item->source)), true);
-    ax_hmfree(copies);
+    pl_val body = (pl_val)pl_ptr(item->source)[5];
+    if (!pl_silo_hash_resolved(body, item->table,
+                               (size_t)ax_arrlen(item->table), save_pin_hash, c,
+                               item->hash.b, c->err, c->err_cap))
+      return false;
+    item->hash_ready = true;
+  }
+  return true;
+}
+
+static bool save_stage_native_locked(save_ctx* c, pl_val root) {
+  pl_store* s = c->store;
+  for (ptrdiff_t i = 0; i < ax_arrlen(c->items); i++) {
+    save_item* item = &c->items[i];
+    ptrdiff_t local_at = ax_hmgeti(c->canonical, item->hash);
+    if (local_at >= 0) {
+      item->canonical = c->canonical[local_at].value;
+      continue;
+    }
+    bool needs_copy = false;
+    for (ptrdiff_t j = 0; j < ax_arrlen(item->direct); j++) {
+      pl_val dep = item->direct[j];
+      if (pl_pin_hash(dep) == NULL) {
+        needs_copy = true;
+        break;
+      }
+      uintptr_t resolved =
+          (uintptr_t)pl_pin_resolved(pl_ptr(dep)) & PL_ADDR_MASK;
+      if (resolved < s->native_lo || resolved >= s->native_hi) {
+        needs_copy = true;
+        break;
+      }
+    }
+    if (needs_copy) {
+      pl_val existing = 0;
+      if (pl_native_load(s, item->hash.b, &existing, NULL, 0)) {
+        item->canonical = existing;
+        ax_hmput(c->canonical, item->hash, item->canonical);
+        continue;
+      }
+    }
     pl_val* subpins = NULL;
     for (ptrdiff_t j = 0; j < ax_arrlen(item->table); j++)
       ax_arrpush(subpins, save_canonical_pin(c, item->table[j]));
-    bool ok = pl_silo_hash(body, subpins, (size_t)ax_arrlen(subpins),
-                           item->hash.b, c->err, c->err_cap);
-    if (ok) {
-      item->hash_ready = true;
-      ok = pl_native_stage(c->store, item->hash.b, body, subpins,
-                           (uint32_t)ax_arrlen(subpins), &item->canonical,
-                           c->err, c->err_cap);
+    pl_val raw_body = (pl_val)pl_ptr(item->source)[5];
+    pl_val body = raw_body;
+    if (needs_copy) {
+      copy_entry* copies = NULL;
+      body = save_copy_promoted(c, &copies, raw_body, true);
+      ax_hmfree(copies);
     }
+    bool ok = pl_native_stage(s, item->hash.b, body, subpins,
+                              (uint32_t)ax_arrlen(subpins), &item->canonical,
+                              c->err, c->err_cap);
     ax_arrfree(subpins);
     if (!ok)
       return false;
@@ -631,16 +727,19 @@ static bool save_prepare_native(save_ctx* c, pl_val root) {
   const uint8_t* hash = save_pin_hash(c, root);
   if (hash == NULL)
     return save_error(c, "native root hash was not prepared");
-  return c->no_root ? pl_native_seal(c->store, c->err, c->err_cap)
-                    : pl_native_checkpoint(c->store, hash, c->err, c->err_cap);
+  return c->no_root ? pl_native_seal(s, c->err, c->err_cap)
+                    : pl_native_checkpoint(s, hash, c->err, c->err_cap);
 }
 
 static void save_publish_targets(save_ctx* c) {
   for (ptrdiff_t i = 0; i < ax_arrlen(c->items); i++) {
     save_item* item = &c->items[i];
     pl_cell* p = pl_ptr(item->source);
-    if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0)
+    if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0) {
+      if (pl_store_owns(c->store, item->source))
+        pl_gc2_satb_keep(c->store, (pl_val)p[5]);
       pl_pin_set_target(p, item->canonical);
+    }
   }
 }
 
@@ -708,7 +807,8 @@ static bool save_canonical_root(save_ctx* c, pl_val input, bool* handled) {
 static bool pl_store_save_pin_or_root(pl_store* s, pl_val pin,
                                       uint8_t out_hash[32], char* err,
                                       size_t err_cap, bool no_root) {
-  if (s != NULL && s->format == PL_STORE_FORMAT_BUNDLE_V1) {
+  if (s != NULL && s->format == PL_STORE_FORMAT_BUNDLE_V1 &&
+      s->be.put == NULL) {
     if (err != NULL && err_cap != 0)
       (void)snprintf(err, err_cap, "bundle store is read-only");
     return false;
@@ -719,6 +819,48 @@ static bool pl_store_save_pin_or_root(pl_store* s, pl_val pin,
     return false;
   }
   save_ctx c = {.store = s, .err = err, .err_cap = err_cap, .no_root = no_root};
+  if (s->format == PL_STORE_FORMAT_NATIVE_V1) {
+    /* Fast check: if pin is not already canonical, run discovery + Silo
+     * hashing lock-free before acquiring save_mu for native arena staging. */
+    pl_val eff = save_effective_pin(pin);
+    pl_cell* ep = pl_as(PL_TAG_PIN, eff);
+    bool already_canonical = ep != NULL && !pl_pin_is_proxy(ep) &&
+                             pl_store_owns(s, eff) && pl_pin_hash(eff) != NULL;
+    if (!already_canonical) {
+      if (!save_hash_native_unlocked(&c, pin)) {
+        save_ctx_free(&c);
+        return false;
+      }
+    }
+    pl_store_save_lock(s);
+    bool handled = false;
+    bool ok = save_canonical_root(&c, pin, &handled);
+    if (handled) {
+      if (ok && out_hash != NULL)
+        memcpy(out_hash, pl_pin_hash(save_effective_pin(pin)), 32);
+      pl_store_save_unlock(s);
+      save_ctx_free(&c);
+      return ok;
+    }
+    if (ok && ax_arrlen(c.items) == 0)
+      ok = save_hash_native_unlocked(&c, pin);
+    if (ok)
+      ok = save_stage_native_locked(&c, pin);
+    if (ok) {
+      pl_store_lock(s);
+      for (ptrdiff_t i = 0; i < ax_arrlen(c.items); i++)
+        pl_store_register_canonical(s, c.items[i].canonical);
+      save_publish_targets(&c);
+      const uint8_t* root_hash = save_pin_hash(&c, pin);
+      ax_assume(root_hash != NULL, "successful Save lost its root hash");
+      if (out_hash != NULL)
+        memcpy(out_hash, root_hash, 32);
+      pl_store_unlock(s);
+    }
+    pl_store_save_unlock(s);
+    save_ctx_free(&c);
+    return ok;
+  }
   pl_store_save_lock(s);
   bool handled = false;
   bool ok = save_canonical_root(&c, pin, &handled);
@@ -730,10 +872,10 @@ static bool pl_store_save_pin_or_root(pl_store* s, pl_val pin,
   }
   ok = save_discover_pin(&c, pin, 0);
   if (ok) {
-    if (s->format == PL_STORE_FORMAT_NATIVE_V1)
-      ok = save_prepare_native(&c, pin);
-    else if (s->format == PL_STORE_FORMAT_SILO_V1)
+    if (s->format == PL_STORE_FORMAT_SILO_V1)
       ok = save_prepare_silo(&c, pin);
+    else if (s->format == PL_STORE_FORMAT_BUNDLE_V1)
+      ok = save_prepare_bundle(&c, pin);
     else
       ok = save_prepare_legacy(&c, pin);
   }
@@ -743,12 +885,7 @@ static bool pl_store_save_pin_or_root(pl_store* s, pl_val pin,
      * source proxy has its canonical target.  Newly canonical laws get their
      * code on first entry (pl_store_code_demand), not here. */
     pl_store_lock(s);
-    if (s->format == PL_STORE_FORMAT_NATIVE_V1) {
-      for (ptrdiff_t i = 0; i < ax_arrlen(c.items); i++)
-        pl_store_register_canonical(s, c.items[i].canonical);
-    } else {
-      save_build_canonical(&c);
-    }
+    save_build_canonical(&c);
     save_publish_targets(&c);
     const uint8_t* root_hash = save_pin_hash(&c, pin);
     ax_assume(root_hash != NULL, "successful Save lost its root hash");
@@ -989,6 +1126,10 @@ bool pl_store_load_silo_stream(pl_thread* t, pl_store* s, const uint8_t* bytes,
       goto done;
     pl_store_register_canonical(s, *out);
   } else {
+    if (s->format == PL_STORE_FORMAT_BUNDLE_V1 && s->be.put != NULL &&
+        (s->be.has == NULL || !s->be.has(s->be.ctx, actual))) {
+      (void)s->be.put(s->be.ctx, actual, bytes, len);
+    }
     *out = pl_store_try_mk_pin(s, actual, body, (uint32_t)scan.used_count,
                                subpins);
     if (*out == 0) {
