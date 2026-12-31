@@ -385,7 +385,7 @@ static void old_trace_drain(struct pl_old_heap* old) {
     uint32_t first = 0, count = 0;
     switch (pl_hdr_kind(hdr)) {
     case PL_K_NAT:
-    case PL_K_WORMHOLE:
+    case PL_K_HANDLE:
     case PL_K_PAD:
       break;
     case PL_K_APP:
@@ -901,7 +901,7 @@ static void diag_measure_sub(struct pl_old_heap* old, pl_val root,
     uint32_t first = 0, count = 0;
     switch (kd) {
     case PL_K_NAT:
-    case PL_K_WORMHOLE:
+    case PL_K_HANDLE:
     case PL_K_PAD:
       break;
     case PL_K_APP:
@@ -1094,9 +1094,8 @@ static void old_finish_pause2(pl_heap* h) {
         (double)k_bytes[PL_K_PIN] / 1e6, (unsigned long long)pin_proxy,
         (unsigned long long)pin_norm, (unsigned long long)k_cnt[PL_K_LAW],
         (double)k_bytes[PL_K_LAW] / 1e6, (unsigned long long)k_cnt[PL_K_ENV],
-        (double)k_bytes[PL_K_ENV] / 1e6,
-        (unsigned long long)k_cnt[PL_K_WORMHOLE],
-        (double)k_bytes[PL_K_WORMHOLE] / 1e6);
+        (double)k_bytes[PL_K_ENV] / 1e6, (unsigned long long)k_cnt[PL_K_HANDLE],
+        (double)k_bytes[PL_K_HANDLE] / 1e6);
     fprintf(stderr, "  APP top arities (n:cnt/MB):");
     for (int b = 0; b < 64; b++) {
       if (app_n_bytes[b] >= 1000000)
@@ -1240,7 +1239,7 @@ void pl_old_gc2_scan_store_refs(struct pl_old_heap* old, pl_store* s,
         uint32_t first = 0, count = 0;
         switch (pl_hdr_kind(hdr)) {
         case PL_K_NAT:
-        case PL_K_WORMHOLE:
+        case PL_K_HANDLE:
         case PL_K_PAD:
           break;
         case PL_K_APP:

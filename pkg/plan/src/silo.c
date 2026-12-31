@@ -469,6 +469,8 @@ static bool encode_node(silo_enc* e, pl_val v, uint32_t depth) {
       return silo_error(e->err, e->err_cap, "cannot encode empty APP");
     return encode_app_range(e, pl_app_head(p), pl_app_args(p), n, depth);
   }
+  case PL_TAG_HANDLE:
+    return silo_error(e->err, e->err_cap, "cannot serialize opaque handle");
   default:
     return silo_error(e->err, e->err_cap,
                       "cannot encode non-normal PLAN tag 0x%llx",

@@ -24,7 +24,7 @@ static void pl_wormhole_box_drop(void* ctx) {
 }
 
 static pl_wormhole_box* pl_wormhole_box_get(pl_val v) {
-  void* data = pl_wormhole_data(v, &pl_wormhole_token_type);
+  void* data = pl_handle_data(v, &pl_wormhole_token_type);
   if (data == NULL)
     return NULL;
   pl_wormhole_box* box = NULL;

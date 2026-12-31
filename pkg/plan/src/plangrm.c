@@ -72,7 +72,7 @@ static void pg_free(pg_context* c) {
 }
 
 static pl_val pg_value(pg_context* c, pl_val v) {
-  if (pl_tag(v) >= PL_TAG_ENV)
+  if (pl_tag(v) == PL_TAG_HANDLE || pl_tag(v) >= PL_TAG_ENV)
     pg_fail(c, PL_PLANGRM_INVALID);
   return v;
 }

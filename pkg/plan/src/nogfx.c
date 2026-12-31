@@ -16,8 +16,8 @@
 #define NOGFX_LIMIT ((size_t)16 << 20)
 static const char nogfx_type;
 bool pl_is_nogfx_handle(pl_val v) {
-  return pl_wormhole_data(v, &nogfx_type) != NULL &&
-         pl_wormhole_size(v) == sizeof(void*);
+  return pl_handle_data(v, &nogfx_type) != NULL &&
+         pl_handle_size(v) == sizeof(void*);
 }
 typedef struct {
   uint8_t* data;
@@ -255,7 +255,7 @@ bool pl_nogfx_service(pl_thread* t, const char* name, pl_val handles,
       *result = failure(t, "expected Nogfx wormhole");
       return true;
     }
-    const void* held = pl_wormhole_data(v, &nogfx_type);
+    const void* held = pl_handle_data(v, &nogfx_type);
     if (held == NULL) {
       *result = failure(t, "expected Nogfx wormhole");
       return true;

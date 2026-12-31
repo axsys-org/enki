@@ -306,8 +306,8 @@ TEST(bytebuffer, descriptors_and_evaluator_calls) {
     ASSERT(ix >= 0);                                                           \
     ASSERT(pl_ops[ix].host_effect);                                            \
     ASSERT_FALSE(pl_ops[ix].coord);                                            \
-    ASSERT_EQ(pl_ops[ix].caps_mask, 1);                                        \
-    ASSERT_EQ(pl_ops[ix].deep_mask, 2);                                        \
+    ASSERT_EQ(pl_ops[ix].strict_mask, 0);                                      \
+    ASSERT_EQ(pl_ops[ix].deep_mask, 3);                                        \
   }
 #include "plan/bytebuffer_ops.def"
 #undef BB_OP
@@ -321,7 +321,7 @@ TEST(bytebuffer, descriptors_and_evaluator_calls) {
     }
     ASSERT_EQ(status, PL_RUN_DONE);
     ASSERT_EQ(field(pl_thread_result(t), 0), 0);
-    ASSERT(pl_is_wormhole(field(field(pl_thread_result(t), 2), 0)));
+    ASSERT(pl_is_handle(field(field(pl_thread_result(t), 2), 0)));
   }
   test_rt_free(&rt);
 }

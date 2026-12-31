@@ -157,7 +157,7 @@
         in
           import ./nix/mkenki.nix {
             inherit lib src sljit mesaBridge graphicsInputs;
-            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 secp256k1 python3 criterion pkg-config;
+            inherit (pkgs) gnumake curl gmp lmdb openssl libsodium libblake3 secp256k1 libwebsockets python3 criterion pkg-config;
             inherit (selected) stdenv compiler cc;
           };
 
@@ -432,6 +432,7 @@
               pkgs.libsodium
               pkgs.libblake3
               pkgs.secp256k1
+              pkgs.libwebsockets
               pkgs.criterion
             ]
             ++ graphicsInputs
@@ -561,6 +562,7 @@
               pkgs.libsodium
               pkgs.libblake3
               pkgs.secp256k1
+              pkgs.libwebsockets
               pkgs.criterion
               pkgs.lcov
               pkgs.python3

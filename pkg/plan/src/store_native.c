@@ -748,6 +748,9 @@ bool pl_native_stage(pl_store* s, const uint8_t hash[32], pl_val body,
         ax_arrpush(todo, p[i]);
       break;
     }
+    case PL_TAG_HANDLE:
+      nerror(err, cap, "cannot serialize opaque handle");
+      goto done;
     default:
       nerror(err, cap, "native body is not normal");
       goto done;

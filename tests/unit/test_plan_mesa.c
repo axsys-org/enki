@@ -77,7 +77,7 @@ TEST(mesa, syscall_host_arguments_and_persistence_boundary) {
   pl_val call = pl_mk_thke(t, PL_BAN_SLOW, 2, &t->vstack[6]);
   t->vsp = 6;
   pl_vpush(t, call);
-  pl_thread_start_host(t, t->vstack[6]);
+  pl_thread_start(t, t->vstack[6]);
   pl_run_status s;
   while ((s = pl_thread_run(t, 2)) == PL_RUN_YIELDED) {
     pl_gc_collect_now(t);
@@ -88,11 +88,15 @@ TEST(mesa, syscall_host_arguments_and_persistence_boundary) {
   ASSERT_EQ(field(pl_thread_result(t), 0), 0);
   /* core_config is [wire_limits, bloq, ...]; the bloq of a page is 13. */
   ASSERT_EQ(field(field(pl_thread_result(t), 1), 1), 13);
+  /* Handles are NF, so normalizing succeeds, while persistence rejects them. */
   pl_thread_start_nf(t, t->vstack[config]);
   while ((s = pl_thread_run(t, 2)) == PL_RUN_YIELDED) {
   }
-  ASSERT_EQ(s, PL_RUN_EXN);
-  ASSERT_STR_EQ(t->exn_msg, "<<wormhole>>");
+  ASSERT_EQ(s, PL_RUN_DONE);
+  pl_val pin = pl_pin(t, t->vstack[config]);
+  char err[192] = {0};
+  uint8_t hash[32];
+  ASSERT_FALSE(pl_store_save_pin(rt.store, pin, hash, err, sizeof(err)));
   t->rplan_no_resources = true;
   size_t denied = invoke(&rt, "MesaConfigFields", t->vstack[3], 0);
   ASSERT_EQ(field(t->vstack[denied], 0), 1);
@@ -106,8 +110,8 @@ TEST(mesa, all_registered_operations_are_lookupable) {
         pl_nat_from_bytes(rt.t, (const uint8_t*)name, sizeof(name) - 1);       \
     int i = pl_op_lookup(83, n, 2);                                            \
     ASSERT_GTE(i, 0, "%s", name);                                              \
-    ASSERT_EQ(pl_ops[i].caps_mask, 1);                                         \
-    ASSERT_EQ(pl_ops[i].deep_mask, 2);                                         \
+    ASSERT_EQ(pl_ops[i].strict_mask, 0);                                       \
+    ASSERT_EQ(pl_ops[i].deep_mask, 3);                                         \
   }
 #include "../../pkg/mesa/include/ops.def"
 #undef MESA_OP
@@ -133,7 +137,7 @@ static size_t vm_call(test_rt* rt, const char* op, size_t n, const size_t* refs,
   pl_val call = pl_mk_thke_known(t, (uint32_t)idx, 2, args);
   pl_vpush(t, call);
   t->rplan_f = true;
-  pl_thread_start_host(t, call);
+  pl_thread_start(t, call);
   pl_run_status status;
   while ((status = pl_thread_run(t, 2)) == PL_RUN_YIELDED) {
     pl_gc_collect_now(t);

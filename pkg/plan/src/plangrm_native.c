@@ -186,7 +186,7 @@ static nv n_force(nc* c, nv v) {
 static nv n_plan(nc* c, pl_val v) {
   if (pl_is_nat63(v))
     return NI(v);
-  if (pl_tag(v) >= PL_TAG_ENV)
+  if (pl_tag(v) == PL_TAG_HANDLE || pl_tag(v) >= PL_TAG_ENV)
     n_fail(c, PL_PLANGRM_INVALID);
   np* p = n_alloc(c, sizeof(*p));
   p->h.kind = N_PLAN;

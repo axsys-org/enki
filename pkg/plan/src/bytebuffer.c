@@ -122,9 +122,9 @@ bool pl_buffer_set_limits(pl_thread* t, size_t per_buffer, size_t per_session) {
 }
 static buffer* unwrap(pl_val v) {
   v = pl_resolve(v);
-  void* p = pl_wormhole_data(v, &buffer_type);
+  void* p = pl_handle_data(v, &buffer_type);
   buffer* b = NULL;
-  if (p && pl_wormhole_size(v) == sizeof(b))
+  if (p && pl_handle_size(v) == sizeof(b))
     memcpy(&b, p, sizeof(b));
   return b;
 }

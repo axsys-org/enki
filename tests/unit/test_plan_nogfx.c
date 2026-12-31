@@ -104,8 +104,8 @@ TEST(nogfx, catalog_lookup_preserves_mesa) {
     int ix = pl_op_lookup(83, n, 2);                                           \
     ASSERT(ix >= 0);                                                           \
     ASSERT_EQ(pl_ops[ix].coord, coordination);                                 \
-    ASSERT_EQ(pl_ops[ix].caps_mask, 1);                                        \
-    ASSERT_EQ(pl_ops[ix].deep_mask, 2);                                        \
+    ASSERT_EQ(pl_ops[ix].strict_mask, 0);                                      \
+    ASSERT_EQ(pl_ops[ix].deep_mask, 3);                                        \
     size_t r = call(&rt, name, 0, 42);                                         \
     ASSERT_EQ(field(t->vstack[r], 0), 1);                                      \
     t->vsp = 0;                                                                \
@@ -192,7 +192,7 @@ TEST(nogfx, executor_services_known_and_interpreted_input) {
       pl_vpush(t, nr(t, 1, (pl_val)0));
       pl_vpush(t,
                make_call(&rt, "InputSdlCreate", 0, t->vstack[0], known != 0));
-      pl_thread_start_host(t, t->vstack[1]);
+      pl_thread_start(t, t->vstack[1]);
       er_drive_status result =
           mt ? er_mt_executor_drive(ex, actor) : er_scheduler_drive(sys, actor);
       ASSERT_EQ(result, ER_DRIVE_DONE, "%s", t->exn_msg);

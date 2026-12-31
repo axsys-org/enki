@@ -11,8 +11,8 @@
 #define MESA_LIMIT ((size_t)16 << 20)
 static const char mesa_type;
 bool pl_is_mesa_handle(pl_val v) {
-  return pl_wormhole_data(v, &mesa_type) != NULL &&
-         pl_wormhole_size(v) == sizeof(void*);
+  return pl_handle_data(v, &mesa_type) != NULL &&
+         pl_handle_size(v) == sizeof(void*);
 }
 typedef struct {
   uint8_t* data;
@@ -168,10 +168,10 @@ pl_val pl_mesa_call(pl_thread* t, const char* name, pl_val handles,
   for (size_t i = 0; i < n; i++) {
     pl_val v = pl_resolve(pl_app_args(p)[i]);
     if (!pl_is_mesa_handle(v))
-      return failure(t, "expected Mesa wormhole");
-    const void* held = pl_wormhole_data(v, &mesa_type);
+      return failure(t, "expected Mesa handle");
+    const void* held = pl_handle_data(v, &mesa_type);
     if (held == NULL)
-      return failure(t, "expected Mesa wormhole");
+      return failure(t, "expected Mesa handle");
     memcpy(&native[i], held, sizeof(native[i]));
   }
   mesa_bytes bytes = {0};

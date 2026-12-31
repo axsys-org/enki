@@ -146,9 +146,8 @@ TEST(jplan, direct_handles_allow_forced_source_and_bypass_interceptor) {
   pl_vpush(t, jplan_thunk(t, 7));
 
   pl_thread_set_effect_interceptor(t, reject_interceptor, &state);
-  pl_thread_start_host(t,
-                       jplan_eval_thunk(t, t->vstack[base], t->vstack[base + 2],
-                                        t->vstack[base + 3]));
+  pl_thread_start(t, jplan_eval_thunk(t, t->vstack[base], t->vstack[base + 2],
+                                      t->vstack[base + 3]));
   pl_run_status status = jplan_run(t);
   ASSERT_EQ(status, PL_RUN_DONE, "status=%d error=%s", (int)status,
             t->exn_msg == NULL ? "<none>" : t->exn_msg);
@@ -169,7 +168,7 @@ TEST(jplan, empty_row_and_terminal_host_result_work) {
   pl_thread* t = rt.t;
   size_t base = t->vsp;
   pl_vpush(t, pl_wormhole_adopt(t, 31));
-  pl_thread_start_host(t, jplan_eval_thunk(t, t->vstack[base], 0, 1));
+  pl_thread_start(t, jplan_eval_thunk(t, t->vstack[base], 0, 1));
   ASSERT_EQ(jplan_run(t), PL_RUN_DONE);
   ASSERT_EQ(state.effects, 1);
   ASSERT_EQ(state.object_counts[0], 0);
@@ -184,7 +183,7 @@ TEST(jplan, lazy_environment_is_rejected_at_host_boundary) {
   size_t base = t->vsp;
   pl_vpush(t, pl_wormhole_adopt(t, 31));
   pl_vpush(t, jplan_thunk(t, t->vstack[base]));
-  pl_thread_start_host(t, jplan_eval_thunk(t, t->vstack[base + 1], 0, 1));
+  pl_thread_start(t, jplan_eval_thunk(t, t->vstack[base + 1], 0, 1));
   ASSERT_EQ(jplan_run(t), PL_RUN_EXN);
   ASSERT_STR_EQ(t->exn_msg, "JPLAN Eval expected an environment wormhole");
   test_rt_free(&rt);
@@ -199,8 +198,8 @@ TEST(jplan, lazy_row_entry_is_rejected_at_host_boundary) {
   pl_vpush(t, jplan_thunk(t, t->vstack[base + 1]));
   pl_val object_args[1] = {t->vstack[base + 2]};
   pl_vpush(t, test_app(t, 0, 1, object_args));
-  pl_thread_start_host(
-      t, jplan_eval_thunk(t, t->vstack[base], t->vstack[base + 3], 1));
+  pl_thread_start(t,
+                  jplan_eval_thunk(t, t->vstack[base], t->vstack[base + 3], 1));
   ASSERT_EQ(jplan_run(t), PL_RUN_EXN);
   ASSERT_STR_EQ(t->exn_msg, "JPLAN Eval object row contains a non-wormhole");
   test_rt_free(&rt);
@@ -211,19 +210,19 @@ TEST(jplan, malformed_row_and_closed_handle_are_rejected) {
   pl_thread* t = rt.t;
   size_t base = t->vsp;
   pl_vpush(t, pl_wormhole_adopt(t, 51));
-  pl_thread_start_host(t, jplan_eval_thunk(t, t->vstack[base], 9, 1));
+  pl_thread_start(t, jplan_eval_thunk(t, t->vstack[base], 9, 1));
   ASSERT_EQ(jplan_run(t), PL_RUN_EXN);
   ASSERT_STR_EQ(t->exn_msg, "JPLAN Eval expected an object row");
 
   t->exn_msg = NULL;
   pl_wormhole_close(t->vstack[base]);
-  pl_thread_start_host(t, jplan_eval_thunk(t, t->vstack[base], 0, 1));
+  pl_thread_start(t, jplan_eval_thunk(t, t->vstack[base], 0, 1));
   ASSERT_EQ(jplan_run(t), PL_RUN_EXN);
   ASSERT_STR_EQ(t->exn_msg, "JPLAN Eval received a closed wormhole");
   test_rt_free(&rt);
 }
 
-TEST(jplan, ordinary_strict_continuations_still_force_results) {
+TEST(jplan, ordinary_strict_continuations_coerce_handles_and_reject_save) {
   test_rt rt = test_rt_new();
   pl_thread* t = rt.t;
   size_t base = t->vsp;
@@ -231,15 +230,15 @@ TEST(jplan, ordinary_strict_continuations_still_force_results) {
   pl_vpush(t, jplan_eval_thunk(t, t->vstack[base], 0, 1));
   pl_val add_args[2] = {t->vstack[base + 1], 1};
 
-  pl_catch c;
-  pl_catch_init(t, &c);
-  if (setjmp(c.jb) == 0) {
-    (void)test_op66(t, ax_s3('A', 'd', 'd'), 2, add_args);
-    FAIL_TEST("expected the JPLAN result to retain wormhole semantics");
-  }
-  pl_catch_unwind(t, &c);
-  ASSERT_STR_EQ(t->exn_msg, "<<wormhole>>");
+  /* Opaque handles are WHNF and coerce to 0 in nat arithmetic. */
+  ASSERT_EQ(test_op66(t, ax_s3('A', 'd', 'd'), 2, add_args), 1);
   ASSERT_EQ(state.effects, 1);
+
+  /* Persisting a JPLAN handle fails closed. */
+  pl_val pin = pl_pin(t, t->vstack[base]);
+  char err[192] = {0};
+  uint8_t hash[32];
+  ASSERT_FALSE(pl_store_save_pin(rt.store, pin, hash, err, sizeof(err)));
   t->vsp = base + 1;
   test_rt_free(&rt);
 }

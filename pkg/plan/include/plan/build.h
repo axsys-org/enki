@@ -2,7 +2,7 @@
 #define PL_BUILD_H
 
 /*
- * Value construction. Except for wormholes, constructors are bump-only (I2):
+ * Value construction. Except for handles, constructors are bump-only (I2):
  * the caller MUST have reserved headroom with pl_gc_reserve, using the
  * PL_*_CELLS size macros from plan/value.h, before calling.
  */
@@ -20,9 +20,9 @@
  * with pl_store_mutator_enter/leave (see plan/store.h).
  * type is a stable host-owned identity, never dereferenced by PLAN.
  * Payload has cell alignment; no finalizer or external-buffer ownership. */
-size_t pl_wormhole_cells(size_t n);
-pl_val pl_mk_wormhole(pl_thread* t, const void* type, const void* bytes,
-                      size_t n);
+size_t pl_handle_cells(size_t n);
+pl_val pl_mk_handle(pl_thread* t, const void* type, const void* bytes,
+                    size_t n);
 
 /* Resource variant: owns context after successful construction. The finalizer
  * receives context once after collection, rollback, or store teardown. It may
@@ -109,6 +109,7 @@ static inline ax_always_inline uint64_t pl_arity(pl_val v) {
     return 0;
   switch (pl_tag(v)) {
   case PL_TAG_NAT:
+  case PL_TAG_HANDLE:
     return 0;
   case PL_TAG_LAW:
     return pl_law_arity(pl_ptr(v));

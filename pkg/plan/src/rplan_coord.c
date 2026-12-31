@@ -2,6 +2,8 @@
 
 #include "internal.h"
 
+#include "axsys/clock.h"
+#include "axsys/util.h"
 #include "plan/build.h"
 #include "plan/nat.h"
 
@@ -66,6 +68,30 @@ pl_val pl_op83_fetch(pl_thread* t, size_t ab) {
 pl_val pl_op83_sleep(pl_thread* t, size_t ab) {
   rp_want_nat(t, ARG(0));
   return rp_request(t, ab, 1);
+}
+
+pl_val pl_op83_mono_now(pl_thread* t, size_t ab) {
+  AX_UNUSED(ab);
+  t->effect_epoch++;
+  pl_gc_reserve(t, PL_NAT_CELLS(1));
+  return pl_mk_nat_u64(t, ax_monotonic_ns());
+}
+
+pl_val pl_op83_sleep_ms(pl_thread* t, size_t ab) {
+  rp_want_nat(t, ARG(0));
+  return rp_request(t, ab, 1);
+}
+
+pl_val pl_op83_async1(pl_thread* t, size_t ab) {
+  return rp_request(t, ab, 1);
+}
+
+pl_val pl_op83_async2(pl_thread* t, size_t ab) {
+  return rp_request(t, ab, 2);
+}
+
+pl_val pl_op83_async3(pl_thread* t, size_t ab) {
+  return rp_request(t, ab, 3);
 }
 
 #endif

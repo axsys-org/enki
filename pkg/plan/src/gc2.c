@@ -867,7 +867,7 @@ static void trace_obj_fields(gc2_trace* tr, pl_cell* p, bool shared) {
   uint32_t first = 0, count = 0;
   switch (pl_hdr_kind(p[0])) {
   case PL_K_NAT:
-  case PL_K_WORMHOLE: /* host type and payload bytes are opaque */
+  case PL_K_HANDLE: /* host type and payload bytes are opaque */
   case PL_K_PAD:
     break;
   case PL_K_APP:
@@ -984,7 +984,7 @@ static void trace_drain_shared(gc2_trace* tr) {
     uint32_t first = 0, count = 0;
     switch (pl_hdr_kind(p[0])) {
     case PL_K_NAT:
-    case PL_K_WORMHOLE:
+    case PL_K_HANDLE: /* host type and payload bytes are opaque */
       break;
     case PL_K_APP:
     case PL_K_ENV:

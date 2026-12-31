@@ -13,6 +13,7 @@
   libsodium,
   libblake3,
   secp256k1,
+  libwebsockets,
   python3,
   criterion,
   pkg-config,
@@ -53,6 +54,7 @@ stdenv.mkDerivation {
       libsodium
       libblake3
       secp256k1
+      libwebsockets
       criterion
     ]
     ++ graphicsInputs;
