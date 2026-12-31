@@ -3,6 +3,7 @@
 #ifdef PL_SLJIT
 #include <sljitLir.h>
 #include "internal.h"
+#include "plan/law_prof.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,24 +46,46 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
       (caller->kind != PL_F_EXEC && caller->kind != PL_F_EXECV) ||
       t->vsp < caller->argbase || count > t->vsp - caller->argbase ||
       t->vsp > UINT32_MAX || (!tail && t->fsp == t->fcap) ||
-      pl_enter_hook_active())
+      pl_enter_hook_active()) {
+    if (ax_unlikely(pl_law_prof_enabled))
+      pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_MISC);
     return 0;
+  }
   size_t group = t->vsp - count;
   size_t dest = !tail                        ? group
                 : caller->kind == PL_F_EXECV ? (size_t)caller->b
                                              : caller->argbase;
   if (dest > group ||
-      (tail && t->fsp > 1 && t->fstack[t->fsp - 2].kind == PL_F_PROF))
+      (tail && t->fsp > 1 && t->fstack[t->fsp - 2].kind == PL_F_PROF)) {
+    if (ax_unlikely(pl_law_prof_enabled))
+      pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_MISC);
     return 0;
+  }
   pl_cell* pin = pl_as(PL_TAG_PIN, t->vstack[group]);
-  if (pin == NULL)
+  if (pin == NULL) {
+    if (ax_unlikely(pl_law_prof_enabled))
+      pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_UNPINNED);
     return 0;
+  }
   pl_code* code = pl_pin_code(pin);
   unsigned arity = (unsigned)count - 1;
   if (code == NULL || code->arity != arity || code->max_var > arity ||
       code->jit == NULL ||
-      atomic_load_explicit(&code->jit->fn, memory_order_acquire) == NULL)
+      atomic_load_explicit(&code->jit->fn, memory_order_acquire) == NULL) {
+    if (ax_unlikely(pl_law_prof_enabled)) {
+      if (code == NULL)
+        pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_NO_CODE);
+      else if (code->arity != arity)
+        pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_ARITY);
+      else if (code->max_var > arity)
+        pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_MAX_VAR);
+      else if (code->jit == NULL)
+        pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_NO_JIT);
+      else
+        pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_NOT_COMPILED);
+    }
     return 0;
+  }
   uint32_t pc = 0;
   uint64_t mask = code->strict_mask, prefix = 0;
   pl_val values[32];
@@ -73,8 +96,11 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
       unsigned links = 0;
       while (pl_tag(v) == PL_TAG_DEFER &&
              pl_hdr_kind(pl_ptr(v)[0]) == PL_K_IND) {
-        if (links++ == 8)
+        if (links++ == 8) {
+          if (ax_unlikely(pl_law_prof_enabled))
+            pl_law_prof_on_enter_law_fail(PL_ELAW_FAIL_STRICT_NON_WHNF);
           return 0;
+        }
         v = pl_ptr(v)[1];
       }
       if (!pl_is_whnf(v))
@@ -86,14 +112,19 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
     if (mask == 0)
       pc = code->strict_entry;
   }
-  if (pc >= code->nops || code->jit->entries[pc] == 0)
+  if (pc >= code->nops || code->jit->entries[pc] == 0) {
+    if (ax_unlikely(pl_law_prof_enabled))
+      pl_law_prof_on_enter_law_fail(mask != 0 ? PL_ELAW_FAIL_STRICT_NON_WHNF
+                                              : PL_ELAW_FAIL_ENTRY_NOT_JIT);
     return 0;
+  }
   sljit_uw entry = code->jit->entries[pc];
   while (prefix) {
     unsigned i = (unsigned)__builtin_ctzll(prefix);
     t->vstack[group + 1 + i] = values[i];
     prefix &= prefix - 1;
   }
+  pl_val callee_head = t->vstack[group];
   pl_frame* callee;
   if (tail) {
     memmove(&t->vstack[dest], &t->vstack[group], count * sizeof(pl_val));
@@ -110,6 +141,8 @@ static sljit_uw SLJIT_FUNC enter_law(pl_thread* t, pl_frame* caller,
                        .b = (pl_val)dest,
                        .code = code};
   t->fuel--;
+  if (ax_unlikely(pl_law_prof_enabled))
+    pl_law_prof_on_enter_law_ok(t, callee_head, code, (uint32_t)(t->fsp - 1));
   return entry;
 #endif
 }
@@ -489,8 +522,16 @@ static bool supported(const pl_op_t* o) {
 
 void pl_jit_prepare(pl_code* c) {
   (void)pthread_once(&config_once, configure);
-  if (!enabled || c->jit != NULL || c->nops > 8192 || c->nops == 0)
+  if (!enabled) {
+    c->jit_reject_reason = PL_JIT_REJ_DISABLED;
     return;
+  }
+  if (c->jit != NULL || c->nops == 0)
+    return;
+  if (c->nops > 8192) {
+    c->jit_reject_reason = PL_JIT_REJ_TOO_LARGE;
+    return;
+  }
   /* Instrument runs of at least three supported instructions, or a complete
    * construction batch. Compilation also traverses shorter internal runs. */
   pl_op_t* overlay = malloc(c->nops * sizeof(*overlay));
@@ -526,6 +567,7 @@ void pl_jit_prepare(pl_code* c) {
                : pc + pl_bytecode_width(c->ops + pc);
   }
   if (!any) {
+    c->jit_reject_reason = PL_JIT_REJ_NO_REGION;
     free(overlay);
     free(j);
     return;
@@ -1698,6 +1740,8 @@ uint32_t pl_jit_run(pl_thread* t, pl_frame* fr, uint32_t pc) {
       if (!atomic_load_explicit(&j->attempted, memory_order_relaxed)) {
         uint64_t start = now_ns();
         bool ok = compile_code(fr->code);
+        if (!ok)
+          fr->code->jit_reject_reason = PL_JIT_REJ_COMPILE_FAIL;
         atomic_fetch_add(&compile_ns, now_ns() - start);
         atomic_fetch_add(ok ? &compiled : &failed, 1);
         atomic_store_explicit(&j->attempted, true, memory_order_release);

@@ -144,21 +144,6 @@ static bool bundle_has(void* ctx, const uint8_t hash[32]) {
   return b->entries != NULL && ax_hmgeti(b->entries, key) >= 0;
 }
 
-static bool bundle_put(void* ctx, const uint8_t hash[32], const uint8_t* bytes,
-                       size_t len) {
-  (void)ctx;
-  (void)hash;
-  (void)bytes;
-  (void)len;
-  return false;
-}
-
-static bool bundle_put_root(void* ctx, const uint8_t hash[32]) {
-  (void)ctx;
-  (void)hash;
-  return false;
-}
-
 static bool bundle_get_root(void* ctx, uint8_t hash[32]) {
   memcpy(hash, ((bundle_store*)ctx)->root, 32);
   return true;
@@ -207,10 +192,10 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
   memcpy(b->root, entry_hash, 32);
   pl_store* s = pl_store_new((pl_store_backend){.ctx = b,
                                                 .get = bundle_get,
-                                                .put = bundle_put,
+                                                .put = NULL,
                                                 .has = bundle_has,
                                                 .get_root = bundle_get_root,
-                                                .put_root = bundle_put_root,
+                                                .put_root = NULL,
                                                 .close = bundle_close});
   s->format = PL_STORE_FORMAT_BUNDLE_V1;
   pl_store* scratch = pl_store_new_mem();

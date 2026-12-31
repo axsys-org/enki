@@ -1,0 +1,5 @@
+NG_OP("GfxUploadBuffer", true)
+NG_OP("GfxUploadBufferRelocated", true)
+NG_OP("GfxUploadBufferBatch", true)
+NG_OP("DiagMark", false)
+NG_OP("DiagConfig", false)

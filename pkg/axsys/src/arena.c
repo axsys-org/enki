@@ -41,11 +41,18 @@ ax_arena* ax_arena_create_overcommit(size_t cap_s) {
 #else
   if (cap_s > SIZE_MAX - sizeof(ax_arena))
     return NULL;
-  size_t siz_s = sizeof(ax_arena) + cap_s;
-  void* mem = mmap(NULL, siz_s, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (mem == MAP_FAILED)
-    return NULL;
+  void* mem = MAP_FAILED;
+  size_t siz_s = 0;
+  for (;;) {
+    siz_s = sizeof(ax_arena) + cap_s;
+    mem = mmap(NULL, siz_s, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (mem != MAP_FAILED)
+      break;
+    if (cap_s <= ((size_t)16 << 20))
+      return NULL;
+    cap_s >>= 1;
+  }
   ax_arena* a = mem;
   a->off_o = sizeof(ax_arena);
   a->ptr = (unsigned char*)a;

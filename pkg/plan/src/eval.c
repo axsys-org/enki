@@ -10,12 +10,14 @@
 #include <pthread.h>
 #endif
 #include <string.h>
+#include <time.h>
 
 #include "axsys/assume.h"
 #include "axsys/allocator.h"
 #include "axsys/perf.h"
 #include "host_internal.h"
 #include "internal.h"
+#include "plan/law_prof.h"
 #include "jit.h"
 #include "plan/build.h"
 #include "plan/canon.h"
@@ -25,6 +27,50 @@
 static void pl_profile_pause_all(pl_thread* t);
 static void pl_profile_resume_all(pl_thread* t);
 static void pl_profile_drop_since_paused(pl_thread* t, uint64_t mark);
+
+/* Reuse fuel safepoints, including native JIT backward edges, to poll a
+ * monotonic deadline. No clock reads on the ordinary untimed fast path. */
+#define PL_TIMED_QUANTUM UINT64_C(8192)
+static uint64_t pl_timed_now(void) {
+  struct timespec ts;
+  ax_assume(clock_gettime(CLOCK_MONOTONIC, &ts) == 0, "monotonic clock");
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)ts.tv_nsec / 1000;
+}
+
+static void pl_timed_check(pl_thread* t) {
+  if (t->timed_top == 0)
+    return;
+  uint64_t now = pl_timed_now(), earliest = UINT64_MAX;
+  size_t expired = 0;
+  for (size_t i = t->timed_top; i; i = (size_t)t->fstack[i - 1].b) {
+    pl_frame* fr = &t->fstack[i - 1];
+    if (fr->a <= now && fr->a <= earliest) {
+      earliest = fr->a;
+      expired = i;
+    }
+  }
+  if (expired) {
+    t->timed_expired = expired;
+    pl_raise(t, ax_s7('t', 'i', 'm', 'e', 'o', 'u', 't'));
+  }
+}
+
+void pl_push_try_timed(pl_thread* t, uint64_t milliseconds, uint32_t argbase) {
+  uint64_t now = pl_timed_now();
+  uint64_t room = PL_NAT63_MAX - now;
+  uint64_t duration = milliseconds > room / 1000 ? room : milliseconds * 1000;
+  pl_frame* fr = pl_fpush(t);
+  fr->kind = PL_F_TRY_TIMED;
+  fr->argbase = argbase;
+  fr->profile_mark = t->profile_next_generation;
+  fr->a = now + duration;
+  fr->b = t->timed_top;
+  t->timed_top = t->fsp;
+  t->effect_epoch++; /* elapsed time must not be hidden by Memo */
+  if (t->fuel > PL_TIMED_QUANTUM)
+    t->fuel = PL_TIMED_QUANTUM;
+  pl_timed_check(t); /* zero never enters the supplied function */
+}
 
 /* pl_run dispatches with computed gotos (labels-as-values), a GNU
  * extension.  Clang suppresses the diagnostic with the targeted
@@ -74,7 +120,10 @@ static void pl_restore_thke(pl_val thke) {
   ax_assume((pl_hdr_flags(p[0]) & PL_F_HOLE) != 0,
             "unwound THKE is not blackholed");
   uint32_t flags = pl_hdr_flags(p[0]) & ~PL_F_HOLE;
-  p[0] = pl_hdr_make(PL_K_THKE, flags, pl_hdr_meta(p[0]), pl_hdr_cells(p[0]));
+  __atomic_store_n(
+      &p[0],
+      pl_hdr_make(PL_K_THKE, flags, pl_hdr_meta(p[0]), pl_hdr_cells(p[0])),
+      __ATOMIC_RELEASE);
 }
 
 /* Roll back the in-place blackholes owned by frames that an exception or
@@ -85,13 +134,26 @@ static void pl_unwind_frames(pl_thread* t, size_t base) {
   ax_assume(base <= t->fsp, "frame unwind below live stack");
   for (size_t i = t->fsp; i > base; i--) {
     pl_frame* fr = &t->fstack[i - 1];
+    if (fr->kind == PL_F_TRY_TIMED) {
+      t->timed_top = (size_t)fr->b;
+      continue;
+    }
     if (fr->kind == PL_F_UPDATE) {
       pl_cell* p = pl_ptr(fr->a);
       ax_assume(pl_hdr_kind(p[0]) == PL_K_BH,
                 "unwound legacy thunk is not blackholed");
-      p[0] = pl_hdr_make(PL_K_THUNK, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
-                         pl_hdr_cells(p[0]));
-      p[2] = fr->b;
+      if (ax_unlikely(pl_heap_is_old(t->heap, p))) {
+        pl_old_barrier_edge(t->heap, p, 0, fr->b);
+        __atomic_store_n(&p[2], fr->b, __ATOMIC_RELEASE);
+        __atomic_store_n(&p[0],
+                         pl_hdr_make(PL_K_THUNK, pl_hdr_flags(p[0]),
+                                     pl_hdr_meta(p[0]), pl_hdr_cells(p[0])),
+                         __ATOMIC_RELEASE);
+      } else {
+        p[0] = pl_hdr_make(PL_K_THUNK, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
+                           pl_hdr_cells(p[0]));
+        p[2] = fr->b;
+      }
       continue;
     }
     if (fr->kind != PL_F_UPD)
@@ -635,6 +697,7 @@ static void pl_exec_reify_env(pl_thread* t, pl_frame* fr) {
 }
 
 static bool pl_yield_now(pl_thread* t) {
+  pl_timed_check(t);
   if (t->suspendable && t->centry_depth == 0) {
     t->pending_yield = false;
     return true;
@@ -643,7 +706,7 @@ static bool pl_yield_now(pl_thread* t) {
     t->pending_yield = true;
     t->fuel = 1;
   } else {
-    t->fuel = UINT64_MAX;
+    t->fuel = t->timed_top ? PL_TIMED_QUANTUM : UINT64_MAX;
   }
   return false;
 }
@@ -758,23 +821,24 @@ static pl_run_status pl_run(pl_thread* t, pl_val v, size_t base,
       [OP_NOP] = &&x_nop,
       [OP_TAILBLK] = &&x_tailblk,
       [OP_BUILD] = &&x_build,
-#ifdef PL_SLJIT
+#if defined(PL_SLJIT) || defined(PL_AOT)
       [OP_JIT] = &&x_jit,
 #endif
   };
   static void* const ret_tbl[PL_F_KIND_COUNT] = {
-      [PL_F_UPDATE] = &&ret_update, [PL_F_APPLY] = &&ret_apply,
-      [PL_F_SEQ] = &&ret_seq,       [PL_F_KAL] = &&ret_kal,
-      [PL_F_KAPP] = &&ret_kapp,     [PL_F_OPENT] = &&ret_opent,
-      [PL_F_OPARG] = &&ret_oparg,   [PL_F_OPDEEP] = &&ret_opdeep,
-      [PL_F_NF] = &&ret_nf,         [PL_F_NFOBJ] = &&ret_nfobj,
-      [PL_F_EXEC] = &&ret_exec,     [PL_F_EXECV] = &&ret_exec,
-      [PL_F_UPD] = &&ret_upd,       [PL_F_TRY] = &&ret_try,
-      [PL_F_JUDGE] = &&ret_judge,   [PL_F_NIL] = &&ret_nil,
-      [PL_F_PROF] = &&ret_prof,     [PL_F_APPLYN] = &&ret_applyn,
-      [PL_F_MEMO] = &&ret_memo,     [PL_F_HOST] = &&ret_host,
-      [PL_F_STRICT] = &&ret_strict, [PL_F_OPHOST] = &&ret_ophost,
-      [PL_F_CAPS] = &&ret_caps,     [PL_F_CAPITEM] = &&ret_capitem,
+      [PL_F_UPDATE] = &&ret_update,   [PL_F_APPLY] = &&ret_apply,
+      [PL_F_SEQ] = &&ret_seq,         [PL_F_KAL] = &&ret_kal,
+      [PL_F_KAPP] = &&ret_kapp,       [PL_F_OPENT] = &&ret_opent,
+      [PL_F_OPARG] = &&ret_oparg,     [PL_F_OPDEEP] = &&ret_opdeep,
+      [PL_F_NF] = &&ret_nf,           [PL_F_NFOBJ] = &&ret_nfobj,
+      [PL_F_EXEC] = &&ret_exec,       [PL_F_EXECV] = &&ret_exec,
+      [PL_F_UPD] = &&ret_upd,         [PL_F_TRY] = &&ret_try,
+      [PL_F_TRY_TIMED] = &&ret_try,   [PL_F_JUDGE] = &&ret_judge,
+      [PL_F_NIL] = &&ret_nil,         [PL_F_PROF] = &&ret_prof,
+      [PL_F_APPLYN] = &&ret_applyn,   [PL_F_MEMO] = &&ret_memo,
+      [PL_F_HOST] = &&ret_host,       [PL_F_STRICT] = &&ret_strict,
+      [PL_F_OPHOST] = &&ret_ophost,   [PL_F_CAPS] = &&ret_caps,
+      [PL_F_CAPITEM] = &&ret_capitem,
   };
 
   if (entry == PL_RES_RAISE)
@@ -822,25 +886,41 @@ defer_thunk: {
   env = pl_thunk_env(p);
   expr = pl_thunk_expr(p);
   /* blackhole; the F_UPDATE frame writes the result back */
-  p[0] = pl_hdr_make(PL_K_BH, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
-                     pl_hdr_cells(p[0]));
-  p[2] = 0;
+  if (ax_unlikely(pl_heap_is_old(t->heap, p))) {
+    pl_old_barrier_edge(t->heap, p, expr, 0);
+    __atomic_store_n(&p[0],
+                     pl_hdr_make(PL_K_BH, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
+                                 pl_hdr_cells(p[0])),
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&p[2], (pl_cell)0, __ATOMIC_RELEASE);
+  } else {
+    p[0] = pl_hdr_make(PL_K_BH, pl_hdr_flags(p[0]), pl_hdr_meta(p[0]),
+                       pl_hdr_cells(p[0]));
+    p[2] = 0;
+  }
   fr = pl_fpush(t);
   fr->kind = PL_F_UPDATE;
   fr->a = v;
   fr->b = expr; /* retained so exceptional unwind can restore the thunk */
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_thunk(t, 2);
   goto eval_expr;
 }
 
 defer_thke: {
   pl_cell* p = pl_ptr(v);
-  if (pl_thke_bane(p) & PL_BAN_NOUPD)
+  if (pl_thke_bane(p) & PL_BAN_NOUPD) {
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_on_thunk(t, 1);
     goto eval_thke_v; /* Zero/Once entry count: no blackhole, no update
                          frame; re-entry re-evaluates */
+  }
   if ((pl_hdr_flags(p[0]) & PL_F_HOLE) != 0)
     pl_raise_msg(t, "<<loop>>");
-  p[0] = pl_hdr_set_flag(p[0], PL_F_HOLE);
+  __atomic_store_n(&p[0], pl_hdr_set_flag(p[0], PL_F_HOLE), __ATOMIC_RELEASE);
   pl_push_thke_update(t, base, v);
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_thunk(t, 0);
   goto eval_thke_v;
 }
 eval_thke_v: {
@@ -942,7 +1022,7 @@ exec: {
   batch_cells = 0;
   DISPATCH();
 
-#ifdef PL_SLJIT
+#if defined(PL_SLJIT) || defined(PL_AOT)
 x_jit: {
   /* Native exits materialize the exact pre-instruction state. Execute that
    * instruction once in the interpreter, even when its overlay says JIT. */
@@ -952,14 +1032,21 @@ x_jit: {
   fr = &t->fstack[t->fsp - 1];
   xops = pl_jit_ops(fr->code);
   if (xpc == PL_JIT_RETURN) {
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_on_jit_run(t, fr->code, true, 0);
     v = pl_vpop(t);
     t->vsp = fr->kind == PL_F_EXECV ? (size_t)fr->b : fr->argbase;
     t->fsp--;
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_sync_fsp(t);
     pl_profile_tail_pop(t);
     goto ret; /* native code already charged argument/result/entry fuel */
   }
   fr->k = xpc;
   pl_op_t op = pl_batch_ops(fr->code)[xpc++];
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_jit_run(t, fr->code, false,
+                           (uint32_t)fr->code->ops[xpc - 1]);
   goto* op_tbl[op];
 }
 #endif
@@ -1172,6 +1259,8 @@ x_ret:
    * model expects it */
   t->vsp = fr->kind == PL_F_EXECV ? (size_t)fr->b : fr->argbase;
   t->fsp--;
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_sync_fsp(t);
   if (t->fuel > 1 && pl_is_whnf(v)) {
     t->fuel--;
     goto ret;
@@ -1185,6 +1274,8 @@ x_ret_ready:
   assert(pl_is_whnf(v));
   t->vsp = fr->kind == PL_F_EXECV ? (size_t)fr->b : fr->argbase;
   t->fsp--;
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_sync_fsp(t);
   if (t->fuel > 1) {
     t->fuel--;
     goto ret;
@@ -1912,6 +2003,15 @@ judge: {
       fr->code = scode;
       fr->k = pl_strict_entry(t, scode, hbase + 1, argc);
       fr->argbase = (uint32_t)t->vsp;
+      if (ax_unlikely(pl_law_prof_active())) {
+#if defined(PL_SLJIT) || defined(PL_AOT)
+        bool is_jit_entry = pl_jit_ops(scode)[fr->k] == OP_JIT;
+#else
+        bool is_jit_entry = false;
+#endif
+        pl_law_prof_enter_law(t, t->vstack[hbase], scode,
+                              (uint32_t)(t->fsp - 1), is_jit_entry, 1);
+      }
       goto exec;
     }
     /* An unpinned law some compiled code implements as a local block:
@@ -1932,8 +2032,20 @@ judge: {
       fr->code = (pl_code*)lb->code;
       fr->k = lb->target;
       fr->argbase = (uint32_t)(hbase + 1);
+      if (ax_unlikely(pl_law_prof_active())) {
+#if defined(PL_SLJIT) || defined(PL_AOT)
+        bool is_jit_entry = pl_jit_ops(lb->code)[lb->target] == OP_JIT;
+#else
+        bool is_jit_entry = false;
+#endif
+        pl_law_prof_enter_law(t, t->vstack[hbase], lb->code,
+                              (uint32_t)(t->fsp - 1), is_jit_entry, 2);
+      }
       goto exec;
     }
+    if (ax_unlikely(pl_law_prof_active()))
+      pl_law_prof_enter_law(t, t->vstack[hbase], scode, (uint32_t)t->fsp, false,
+                            3);
   }
   pl_cell* lp = pl_lawp(t->vstack[hbase]);
   ax_assume(pl_law_arity(lp) == argc, "JUDGE: arity mismatch");
@@ -2015,8 +2127,15 @@ ret_caps: {
   goto eval;
 }
 
-ret_capitem:
-  pl_app_args(pl_ptr(fr->a))[fr->k++] = v;
+ret_capitem: {
+  pl_cell* cap_p = pl_ptr(fr->a);
+  uint32_t cap_idx = 2 + fr->k++;
+  if (ax_unlikely(pl_heap_is_old(t->heap, cap_p))) {
+    pl_old_barrier_edge(t->heap, cap_p, (pl_val)cap_p[cap_idx], v);
+    __atomic_store_n(&cap_p[cap_idx], v, __ATOMIC_RELEASE);
+  } else {
+    cap_p[cap_idx] = v;
+  }
   if (fr->k < pl_app_n(pl_ptr(fr->a))) {
     v = pl_app_args(pl_ptr(fr->a))[fr->k];
     goto eval;
@@ -2024,6 +2143,7 @@ ret_capitem:
   v = fr->a;
   t->fsp--;
   goto ret;
+}
 
 ret_opdeep: {
   t->vstack[fr->argbase + fr->k] = v; /* deeply normalized arg k */
@@ -2036,6 +2156,8 @@ ret_nf: {
     t->fsp--;
     goto ret;
   }
+  if (ax_unlikely(pl_law_prof_active()))
+    pl_law_prof_on_nf_visit(t);
   fr->kind = PL_F_NFOBJ;
   fr->a = v;
   fr->k = 0;
@@ -2045,7 +2167,7 @@ ret_nf: {
 }
 
 ret_nfobj: {
-  pl_nf_writeback(fr->a, fr->k, v);
+  pl_nf_writeback(t, fr->a, fr->k, v);
   fr->k++;
   if (fr->k < pl_nf_nfields(fr->a)) {
     pl_push_nf(t);
@@ -2053,8 +2175,11 @@ ret_nfobj: {
     goto eval;
   }
   pl_cell* p = pl_ptr(fr->a);
-  p[0] = pl_hdr_make(pl_hdr_kind(p[0]), pl_hdr_flags(p[0]) | PL_F_NORMAL,
-                     pl_hdr_meta(p[0]), pl_hdr_cells(p[0]));
+  __atomic_store_n(&p[0],
+                   pl_hdr_make(pl_hdr_kind(p[0]),
+                               pl_hdr_flags(p[0]) | PL_F_NORMAL,
+                               pl_hdr_meta(p[0]), pl_hdr_cells(p[0])),
+                   __ATOMIC_RELEASE);
   v = fr->a;
   t->fsp--;
   goto ret;
@@ -2067,6 +2192,10 @@ ret_exec:
 ret_try: {
   /* force (f x) succeeded under the barrier: the reference planTry's
    * Right, wrapped as (0 v).  The Left path lives in pl_run_caught. */
+  if (fr->kind == PL_F_TRY_TIMED) {
+    pl_timed_check(t);
+    t->timed_top = (size_t)fr->b;
+  }
   t->fsp--;
   pl_vpush(t, v);
   pl_gc_reserve(t, PL_APP_CELLS(1));
@@ -2375,6 +2504,8 @@ opdeep_next:
     while (fr->k < fr->argc && ((d->deep_mask >> fr->k) & 1u) == 0)
       fr->k++;
     if (fr->k < fr->argc) {
+      if (ax_unlikely(pl_law_prof_active()))
+        pl_law_prof_on_deep_force(t);
       /* read through the frame before push_nf may move the array */
       size_t slot = fr->argbase + fr->k;
       pl_push_nf(t);
@@ -2399,6 +2530,15 @@ op_body_ready: {
                         * not record (covers direct ops, the io hook,
                         * and coordination requests alike) */
   pl_val r;
+  bool lp_op = ax_unlikely(pl_law_prof_active());
+  uint64_t lp_t0 = 0, lp_a0 = 0, lp_p0 = 0;
+  if (lp_op) {
+    struct timespec lts;
+    clock_gettime(CLOCK_MONOTONIC, &lts);
+    lp_t0 = (uint64_t)lts.tv_sec * UINT64_C(1000000000) + (uint64_t)lts.tv_nsec;
+    lp_a0 = pl_heap_cum_alloc_bytes(t->heap);
+    lp_p0 = pl_heap_cum_promo_bytes(t->heap);
+  }
   if (ax_unlikely(d->host_effect && t->rplan_effect_f != NULL))
     t->rplan_effect_f(t);
   /* direct host effects route through per-thread / replay interceptors */
@@ -2412,6 +2552,18 @@ op_body_ready: {
       r = pl_host_effect_run(t, d->host_op, argbase);
   } else {
     r = d->body(t, argbase);
+  }
+  if (lp_op) {
+    struct timespec lts;
+    clock_gettime(CLOCK_MONOTONIC, &lts);
+    uint64_t lp_t1 =
+        (uint64_t)lts.tv_sec * UINT64_C(1000000000) + (uint64_t)lts.tv_nsec;
+    uint64_t lp_a1 = pl_heap_cum_alloc_bytes(t->heap);
+    uint64_t lp_p1 = pl_heap_cum_promo_bytes(t->heap);
+    pl_law_prof_on_primop(t, opi, d->opset, d->name, d->name_c, d->argc,
+                          lp_t1 >= lp_t0 ? lp_t1 - lp_t0 : 0,
+                          lp_a1 >= lp_a0 ? lp_a1 - lp_a0 : 0,
+                          lp_p1 >= lp_p0 ? lp_p1 - lp_p0 : 0);
   }
   t->centry_depth--;
   t->vsp = argbase - 1; /* drop args and the name slot */
@@ -2480,12 +2632,18 @@ static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
     t->centry_depth = c.centry;
     if (t->exn_msg == NULL) { /* runtime errors are not catchable */
       size_t i = t->fsp;
-      while (i > base && t->fstack[i - 1].kind != PL_F_TRY)
-        i--;
+      if (t->timed_expired) {
+        i = t->timed_expired > base ? t->timed_expired : base;
+      } else {
+        while (i > base && t->fstack[i - 1].kind != PL_F_TRY &&
+               t->fstack[i - 1].kind != PL_F_TRY_TIMED)
+          i--;
+      }
       if (i > base) {
         /* unwind to the barrier and deliver (1 exn) */
         uint64_t profile_mark = t->fstack[i - 1].profile_mark;
         uint32_t argbase = t->fstack[i - 1].argbase;
+        t->timed_expired = 0;
         pl_profile_pause_all(t);
         pl_unwind_frames(t, i - 1);
         t->vsp = argbase;
@@ -2499,6 +2657,8 @@ static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
         entry = PL_RES_RETURN;
         continue;
       }
+    } else {
+      t->timed_expired = 0;
     }
     /* uncaught within this entry: unwind it and propagate */
     pl_profile_pause_all(t);
@@ -2518,6 +2678,7 @@ static pl_run_status pl_run_caught(pl_thread* t, pl_val v0, size_t base,
 /* ── Suspendable execution ─────────────────────────────────────────────── */
 
 static void pl_thread_unwind_run(pl_thread* t) {
+  t->timed_expired = 0;
   pl_profile_pause_all(t);
   t->vsp = t->base_vsp;
   pl_unwind_frames(t, t->base_fsp);
@@ -2527,6 +2688,7 @@ static void pl_thread_unwind_run(pl_thread* t) {
 void pl_thread_start(pl_thread* t, pl_val v) {
   ax_assume(!t->suspendable && t->centry_depth == 0,
             "pl_thread_start: thread is running");
+  t->timed_expired = 0;
   t->base_vsp = t->vsp;
   t->base_fsp = t->fsp;
   t->resume_kind = PL_RES_EVAL;
@@ -2609,7 +2771,7 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
   /* the per-step check pre-decrements, so fuel 1 would yield before the
    * first step and the thread could never progress */
   ax_assume(fuel >= 2, "pl_thread_run: fuel quantum must be >= 2");
-  t->fuel = fuel;
+  t->fuel = t->timed_top && fuel > PL_TIMED_QUANTUM ? PL_TIMED_QUANTUM : fuel;
   t->pending_yield = false;
   t->suspendable = true;
   uint64_t previous_profile_lane = pl_profile_active_lane;
