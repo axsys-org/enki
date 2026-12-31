@@ -57,18 +57,21 @@ TEST(wormhole, variable_bytes_are_opaque_and_stable_in_gc2) {
     ASSERT_EQ(pl_gc_headroom(rt.t), headroom);
     pl_val before = rt.t->vstack[i];
     void* data = pl_handle_data(before, &worm_type);
+    ASSERT_NOT_NULL(data);
     ASSERT(pl_store_owns(rt.store, before));
     pl_gc_collect_now(rt.t);
     collect_shared(rt.store);
     pl_val v = rt.t->vstack[i];
     ASSERT_EQ(v, before);
-    ASSERT_EQ((uintptr_t)pl_handle_data(v, &worm_type), (uintptr_t)data);
+    const void* vdata = pl_handle_data(v, &worm_type);
+    ASSERT_NOT_NULL(vdata);
+    ASSERT_EQ((uintptr_t)vdata, (uintptr_t)data);
     ASSERT(pl_is_handle(v));
     ASSERT(pl_is_whnf(v));
     ASSERT_EQ(pl_kind_of(v), PL_K_HANDLE);
     ASSERT_EQ(pl_arity(v), 0);
     ASSERT_EQ(pl_handle_size(v), n);
-    ASSERT_MEM_EQ(pl_handle_data(v, &worm_type), bytes, n);
+    ASSERT_MEM_EQ(vdata, bytes, n);
     ASSERT_NULL(pl_handle_data(v, &other_type));
   }
   ASSERT_GT(pl_store_gc_stats(rt.store).allocated_bytes, 65537);
@@ -104,6 +107,7 @@ TEST(wormhole, host_root_outlives_allocating_heap) {
   pl_thread* t = pl_thread_new(heap);
   pl_val v = worm(t);
   void* data = pl_handle_data(v, &worm_type);
+  ASSERT_NOT_NULL(data);
   pl_store_gc_add_roots(rt.store, host_root, &v);
   pl_thread_free(t);
   pl_heap_free(heap);
