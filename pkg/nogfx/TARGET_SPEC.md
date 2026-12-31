@@ -322,11 +322,11 @@ the consuming operation rejects absence where native code requires a value.
 
 | Record | Fields in order |
 | --- | --- |
-| DeviceDesc | window, swapchain_format, swapchain_color_space, desired_swapchain_image_count, steam_overlay_compatibility, desired_queue_count, desired_compute_queue_count, desired_copy_queue_count, timestamp_query_count |
+| DeviceDesc | window, swapchain_format, swapchain_color_space, vsync, desired_swapchain_image_count, steam_overlay_compatibility, desired_queue_count, desired_compute_queue_count, desired_copy_queue_count, timestamp_query_count, allow_descriptor_buffer_fallback |
 | SubmitDesc | command_refs, waits, completion; commands are opt(ref), waits/completion are TimelinePoint |
 | TimelinePoint | semaphore opt(ref), value |
-| TextureDesc | type, extent [x,y,z], mip_levels, layer_count, format, mutable_format, usage |
-| RenderViewDesc | mip_level, slice |
+| TextureDesc | type, extent [x,y,z], mip_levels, layer_count, format, mutable_format, srgb_views, usage |
+| RenderViewDesc | format, mip_level, slice |
 | TextureDescriptorDesc | format, aspect, base_mip, mip_count, base_layer, layer_count |
 | TextureCopyDesc | mip_level, base_slice, slice_count, offset [x,y,z], extent [x,y,z], row_pitch_bytes, slice_pitch_bytes |
 | SamplerDesc | min_filter, mag_filter, mip_filter, address_u, address_v, address_w, anisotropic, compare_enabled, compare |
@@ -346,7 +346,7 @@ the consuming operation rejects absence where native code requires a value.
 | StencilAttachment | view, load, store, clear |
 | RenderingDesc | colors, depth DepthAttachment, stencil StencilAttachment |
 | TextureFormatInfo | block_extent [x,y], bytes_per_block, depth, stencil |
-| DeviceCaps | device_name_bar, queue_count, general_queue_count, compute_queue_count, copy_queue_count, copy_texture_granularity [x,y,z], max_push_data_size, texture_heap_alignment, timestamp_period_ns, sub_texel_precision_bits, texture_compression_bc, texture_compression_astc, storage_input_output16, indirect_mesh_draw |
+| DeviceCaps | device_name_bar, queue_count, general_queue_count, compute_queue_count, copy_queue_count, copy_texture_granularity [x,y,z], max_push_data_size, root_alignment, texture_heap_alignment, timestamp_period_ns, sub_texel_precision_bits, texture_compression_bc, texture_compression_astc, storage_input_output16, indirect_mesh_draw, storage_push_constant16, storage_root16, descriptor_buffer_fallback |
 | TextState | id, epoch, revision, text_bar, selection [start,end], marked [start,end], flags, keyboard |
 | TextGeometry | id, epoch, revision, caret [x,y,w,h], viewport [x,y,w,h], boxes |
 | TextBox | range [start,end], rect [x,y,w,h], rtl |
@@ -637,6 +637,8 @@ in `include/buffer_ops.def`, preserving all existing operation indices.
 | `GfxUploadBufferBatch` | [CpuGpuRange, ByteBuffer] | \[\[[destination_offset, source_offset, count], ...\]\] | unit |
 | `DiagMark` | [] | [cat, kind, phase, a, b, c, d] | 0 |
 | `DiagConfig` | [] | [] | [enabled, level, exp_mask, nursery_bytes, old_alloc, old_live, gc2_live, gc2_alloc] |
+| `GfxSetSwapchainVsync` | [Device] | [enabled] | unit |
+| `GfxSetPresentInterval` | [Device] | [nanoseconds] | bool: whether current swapchain supports requested interval |
 
 Source bytes are borrowed until completion of the call, copied directly to the
 CPU-visible GPU allocation, and never encoded through the bar bridge protocol.

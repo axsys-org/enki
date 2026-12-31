@@ -1487,6 +1487,26 @@ void validate_texture(const nogfx_texture_desc& d) {
               d.layer_count && d.layer_count <= 65536,
           "invalid texture descriptor");
 }
+void sync_linux_window_extent(const P& dev) {
+#if defined(__linux__)
+  if (!dev)
+    return;
+  for (const auto& dep : dev->deps) {
+    if (dep && dep->kind == "Window" && !dep->closed && dep->ptr &&
+        !dep->deps.empty() && dep->deps[0] &&
+        dep->deps[0]->kind == "LinuxWindow" && dep->deps[0]->ptr) {
+      int pw = 0, ph = 0;
+      SDL_GetWindowSizeInPixels((SDL_Window*)dep->ptr, &pw, &ph);
+      auto* lw = (nogfx_linux_window*)dep->deps[0]->ptr;
+      lw->extent.x = pw > 0 ? uint32_t(pw) : 0u;
+      lw->extent.y = ph > 0 ? uint32_t(ph) : 0u;
+      break;
+    }
+  }
+#else
+  (void)dev;
+#endif
+}
 void validate_pipeline(const nogfx_shader_stage& s) {
   require(s.code && s.code_size && s.code_size <= limit && s.entry_point &&
               *s.entry_point,
@@ -2096,6 +2116,8 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
 #if !TARGET_OS_IPHONE
     MacProMotionLink pm_link{};
 #endif
+#elif defined(__linux__)
+    nogfx_linux_window* lw = nullptr;
 #endif
     run_on_os_main([&] {
 #ifdef __APPLE__
@@ -2127,6 +2149,33 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
         pm_link = mac_attach_promotion_link(x, layer);
 #endif
       }
+#elif defined(__linux__)
+      const char* drv = SDL_GetCurrentVideoDriver();
+      if (drv && strcmp(drv, "dummy") != 0) {
+        SDL_PropertiesID props = SDL_GetWindowProperties(x);
+        void* wl_disp = SDL_GetPointerProperty(
+            props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
+        void* wl_surf = SDL_GetPointerProperty(
+            props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+        void* x11_disp = SDL_GetPointerProperty(
+            props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+        Sint64 x11_win =
+            SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+        if ((wl_disp && wl_surf) || (x11_disp && x11_win != 0)) {
+          int pw = 0, ph = 0;
+          SDL_GetWindowSizeInPixels(x, &pw, &ph);
+          lw = new nogfx_linux_window{};
+          if (wl_disp && wl_surf) {
+            lw->display = wl_disp;
+            lw->wayland_surface = wl_surf;
+          } else {
+            lw->display = x11_disp;
+            lw->x11_window = (unsigned long)x11_win;
+          }
+          lw->extent.x = pw > 0 ? uint32_t(pw) : 0u;
+          lw->extent.y = ph > 0 ? uint32_t(ph) : 0u;
+        }
+      }
 #endif
     });
     auto p = make("Window", x,
@@ -2150,6 +2199,11 @@ V dispatch(Ctx& c, const std::string& op, const V& d) {
       };
 #endif
       auto q = make("MetalLayer", layer);
+      depend(p, q);
+    }
+#elif defined(__linux__)
+    if (lw) {
+      auto q = make("LinuxWindow", lw, [lw] { delete lw; });
       depend(p, q);
     }
 #endif

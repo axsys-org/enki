@@ -217,7 +217,7 @@ V val<nogfx_texture_format_info>(const nogfx_texture_format_info& r) {
               val(r.stencil)});
 }
 template <> nogfx_device_caps get<nogfx_device_caps>(Ctx& c, const V& v) {
-  record(v, 14, 1);
+  record(v, 18, 1);
   nogfx_device_caps r{};
   r.device_name = c.string(at(v, 1));
   r.queue_count = get<uint32_t>(c, at(v, 2));
@@ -226,13 +226,17 @@ template <> nogfx_device_caps get<nogfx_device_caps>(Ctx& c, const V& v) {
   r.copy_queue_count = get<uint32_t>(c, at(v, 5));
   r.copy_texture_granularity = get<nogfx_uint32x3>(c, at(v, 6));
   r.max_push_data_size = get<uint64_t>(c, at(v, 7));
-  r.texture_heap_alignment = get<uint64_t>(c, at(v, 8));
-  r.timestamp_period_ns = get<float>(c, at(v, 9));
-  r.sub_texel_precision_bits = get<uint32_t>(c, at(v, 10));
-  r.texture_compression_bc = get<bool>(c, at(v, 11));
-  r.texture_compression_astc = get<bool>(c, at(v, 12));
-  r.storage_input_output16 = get<bool>(c, at(v, 13));
-  r.indirect_mesh_draw = get<bool>(c, at(v, 14));
+  r.root_alignment = get<uint64_t>(c, at(v, 8));
+  r.texture_heap_alignment = get<uint64_t>(c, at(v, 9));
+  r.timestamp_period_ns = get<float>(c, at(v, 10));
+  r.sub_texel_precision_bits = get<uint32_t>(c, at(v, 11));
+  r.texture_compression_bc = get<bool>(c, at(v, 12));
+  r.texture_compression_astc = get<bool>(c, at(v, 13));
+  r.storage_input_output16 = get<bool>(c, at(v, 14));
+  r.indirect_mesh_draw = get<bool>(c, at(v, 15));
+  r.storage_push_constant16 = get<bool>(c, at(v, 16));
+  r.storage_root16 = get<bool>(c, at(v, 17));
+  r.descriptor_buffer_fallback = get<bool>(c, at(v, 18));
   return r;
 }
 template <> V val<nogfx_device_caps>(const nogfx_device_caps& r) {
@@ -242,13 +246,15 @@ template <> V val<nogfx_device_caps>(const nogfx_device_caps& r) {
               val(r.queue_count), val(r.general_queue_count),
               val(r.compute_queue_count), val(r.copy_queue_count),
               val(r.copy_texture_granularity), val(r.max_push_data_size),
-              val(r.texture_heap_alignment), val(r.timestamp_period_ns),
-              val(r.sub_texel_precision_bits), val(r.texture_compression_bc),
-              val(r.texture_compression_astc), val(r.storage_input_output16),
-              val(r.indirect_mesh_draw)});
+              val(r.root_alignment), val(r.texture_heap_alignment),
+              val(r.timestamp_period_ns), val(r.sub_texel_precision_bits),
+              val(r.texture_compression_bc), val(r.texture_compression_astc),
+              val(r.storage_input_output16), val(r.indirect_mesh_draw),
+              val(r.storage_push_constant16), val(r.storage_root16),
+              val(r.descriptor_buffer_fallback)});
 }
 template <> nogfx_device_desc get<nogfx_device_desc>(Ctx& c, const V& v) {
-  record(v, 9, 1);
+  record(v, 11, 1);
   nogfx_device_desc r{};
   r.window = get<void*>(c, at(v, 1));
   r.swapchain_format = get<nogfx_format>(c, at(v, 2));
@@ -256,23 +262,26 @@ template <> nogfx_device_desc get<nogfx_device_desc>(Ctx& c, const V& v) {
   r.swapchain_color_space = get<nogfx_color_space>(c, at(v, 3));
   require(r.swapchain_color_space <= NOGFX_COLOR_SPACE_EXTENDED_SRGB_LINEAR,
           "invalid nogfx_color_space");
-  r.desired_swapchain_image_count = get<uint32_t>(c, at(v, 4));
-  r.steam_overlay_compatibility = get<bool>(c, at(v, 5));
-  r.desired_queue_count = get<uint32_t>(c, at(v, 6));
-  r.desired_compute_queue_count = get<uint32_t>(c, at(v, 7));
-  r.desired_copy_queue_count = get<uint32_t>(c, at(v, 8));
-  r.timestamp_query_count = get<uint32_t>(c, at(v, 9));
+  r.vsync = get<bool>(c, at(v, 4));
+  r.desired_swapchain_image_count = get<uint32_t>(c, at(v, 5));
+  r.steam_overlay_compatibility = get<bool>(c, at(v, 6));
+  r.desired_queue_count = get<uint32_t>(c, at(v, 7));
+  r.desired_compute_queue_count = get<uint32_t>(c, at(v, 8));
+  r.desired_copy_queue_count = get<uint32_t>(c, at(v, 9));
+  r.timestamp_query_count = get<uint32_t>(c, at(v, 10));
+  r.allow_descriptor_buffer_fallback = get<bool>(c, at(v, 11));
   return r;
 }
 template <> V val<nogfx_device_desc>(const nogfx_device_desc& r) {
   return row(
       {num(1), absent(), val(r.swapchain_format), val(r.swapchain_color_space),
-       val(r.desired_swapchain_image_count), val(r.steam_overlay_compatibility),
-       val(r.desired_queue_count), val(r.desired_compute_queue_count),
-       val(r.desired_copy_queue_count), val(r.timestamp_query_count)});
+       val(r.vsync), val(r.desired_swapchain_image_count),
+       val(r.steam_overlay_compatibility), val(r.desired_queue_count),
+       val(r.desired_compute_queue_count), val(r.desired_copy_queue_count),
+       val(r.timestamp_query_count), val(r.allow_descriptor_buffer_fallback)});
 }
 template <> nogfx_texture_desc get<nogfx_texture_desc>(Ctx& c, const V& v) {
-  record(v, 7, 1);
+  record(v, 8, 1);
   nogfx_texture_desc r{};
   r.type = get<nogfx_texture_type>(c, at(v, 1));
   require(r.type <= NOGFX_TEXTURE_TYPE_CUBE_ARRAY,
@@ -283,7 +292,8 @@ template <> nogfx_texture_desc get<nogfx_texture_desc>(Ctx& c, const V& v) {
   r.format = get<nogfx_format>(c, at(v, 5));
   require(r.format <= NOGFX_FORMAT_UNDEFINED, "invalid nogfx_format");
   r.mutable_format = get<bool>(c, at(v, 6));
-  r.usage = get<nogfx_texture_usage>(c, at(v, 7));
+  r.srgb_views = get<bool>(c, at(v, 7));
+  r.usage = get<nogfx_texture_usage>(c, at(v, 8));
   require((uint64_t(r.usage) &
            ~uint64_t(NOGFX_TEXTURE_USAGE_NONE | NOGFX_TEXTURE_USAGE_SAMPLED |
                      NOGFX_TEXTURE_USAGE_STORAGE |
@@ -297,18 +307,20 @@ template <> nogfx_texture_desc get<nogfx_texture_desc>(Ctx& c, const V& v) {
 template <> V val<nogfx_texture_desc>(const nogfx_texture_desc& r) {
   return row({num(1), val(r.type), val(r.extent), val(r.mip_levels),
               val(r.layer_count), val(r.format), val(r.mutable_format),
-              val(r.usage)});
+              val(r.srgb_views), val(r.usage)});
 }
 template <>
 nogfx_render_view_desc get<nogfx_render_view_desc>(Ctx& c, const V& v) {
-  record(v, 2, 1);
+  record(v, 3, 1);
   nogfx_render_view_desc r{};
-  r.mip_level = get<uint32_t>(c, at(v, 1));
-  r.slice = get<uint32_t>(c, at(v, 2));
+  r.format = get<nogfx_format>(c, at(v, 1));
+  require(r.format <= NOGFX_FORMAT_UNDEFINED, "invalid nogfx_format");
+  r.mip_level = get<uint32_t>(c, at(v, 2));
+  r.slice = get<uint32_t>(c, at(v, 3));
   return r;
 }
 template <> V val<nogfx_render_view_desc>(const nogfx_render_view_desc& r) {
-  return row({num(1), val(r.mip_level), val(r.slice)});
+  return row({num(1), val(r.format), val(r.mip_level), val(r.slice)});
 }
 template <>
 nogfx_texture_descriptor_desc get<nogfx_texture_descriptor_desc>(Ctx& c,

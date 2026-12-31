@@ -156,6 +156,8 @@
 (#bind GfxUploadBufferBatch (#pin (#law "GfxUploadBufferBatch" (GfxUploadBufferBatch handles data) (NogfxOps ("GfxUploadBufferBatch" handles data)))))
 (#bind DiagMark (#pin (#law "DiagMark" (DiagMark handles data) (NogfxOps ("DiagMark" handles data)))))
 (#bind DiagConfig (#pin (#law "DiagConfig" (DiagConfig handles data) (NogfxOps ("DiagConfig" handles data)))))
+(#bind GfxSetSwapchainVsync (#pin (#law "GfxSetSwapchainVsync" (GfxSetSwapchainVsync handles data) (NogfxOps ("GfxSetSwapchainVsync" handles data)))))
+(#bind GfxSetPresentInterval (#pin (#law "GfxSetPresentInterval" (GfxSetPresentInterval handles data) (NogfxOps ("GfxSetPresentInterval" handles data)))))
 
 (#bind NogfxIo (#pin 82))
 (#bind NogfxBase (#pin 66))

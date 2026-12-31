@@ -1161,4 +1161,60 @@ TEST(nogfx, lane_b_input_wait_no_batch_freeze_on_stall) {
 
   cleanup(&rt);
 }
+
+TEST(nogfx, vulkan_abi_defaults_and_backend) {
+  test_rt rt = test_rt_new();
+  pl_thread* t = rt.t;
+
+  size_t be = call(&rt, "GfxGetBackend", 0, 0);
+  ok(&rt, be);
+#if defined(__APPLE__)
+  ASSERT_EQ(out(&rt, be), (pl_val)1);
+#else
+  ASSERT_EQ(out(&rt, be), (pl_val)0);
+#endif
+
+  /* Updated DeviceDesc: [1, window, swapchain_format, swapchain_color_space,
+   * vsync, desired_swapchain_image_count, steam_overlay_compatibility,
+   * desired_queue_count, desired_compute_queue_count, desired_copy_queue_count,
+   * timestamp_query_count, allow_descriptor_buffer_fallback] -> 12 elements. */
+  size_t dd = call(&rt, "GfxDefaultDeviceDesc", 0, 0);
+  ok(&rt, dd);
+  ASSERT_EQ(pl_app_n(pl_ptr(out(&rt, dd))), 12);
+  ASSERT_EQ(field(out(&rt, dd), 0), 1);
+  ASSERT_EQ(field(out(&rt, dd), 4), 1);  /* vsync default true */
+  ASSERT_EQ(field(out(&rt, dd), 11), 0); /* allow_descriptor_buffer_fallback */
+
+  /* Updated TextureDesc: 9 elements (version + 8 fields incl. srgb_views). */
+  size_t td = call(&rt, "GfxDefaultTextureDesc", 0, 0);
+  ok(&rt, td);
+  ASSERT_EQ(pl_app_n(pl_ptr(out(&rt, td))), 9);
+  ASSERT_EQ(field(out(&rt, td), 7), 0); /* srgb_views default false */
+
+  /* Updated RenderViewDesc: 4 elements (version + format, mip_level, slice). */
+  size_t rvd = call(&rt, "GfxDefaultRenderViewDesc", 0, 0);
+  ok(&rt, rvd);
+  ASSERT_EQ(pl_app_n(pl_ptr(out(&rt, rvd))), 4);
+
+  /* New ops registered and reject malformed handle args cleanly. */
+  size_t bad_vsync = call(&rt, "GfxSetSwapchainVsync", 0, nr(t, 1, (pl_val)1));
+  ASSERT(field(t->vstack[bad_vsync], 0) != 0);
+  size_t bad_pi = call(&rt, "GfxSetPresentInterval", 0, nr(t, 1, (pl_val)0));
+  ASSERT(field(t->vstack[bad_pi], 0) != 0);
+
+  if (getenv("ENKI_TEST_GPU")) {
+    size_t opt = t->vsp;
+    pl_vpush(t, nr(t, 1, (pl_val)0));
+    size_t dev = call(&rt, "GfxCreateDevice", 0, nr(t, 1, t->vstack[opt]));
+    ok(&rt, dev);
+    size_t caps = call(&rt, "GfxGetDeviceCaps", nr(t, 1, handle(&rt, dev)), 0);
+    ok(&rt, caps);
+    /* Updated DeviceCaps: version + 18 fields (19 elements). */
+    ASSERT_EQ(pl_app_n(pl_ptr(out(&rt, caps))), 19);
+    ASSERT(field(out(&rt, caps), 8) >= 16); /* root_alignment >= 16 */
+    ok(&rt, call(&rt, "GfxDestroyDevice", nr(t, 1, handle(&rt, dev)), 0));
+  }
+
+  cleanup(&rt);
+}
 #endif

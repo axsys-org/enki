@@ -68,8 +68,8 @@ claims that every shader or backend feature has a hardware integration test.
 
 ## Current boundaries
 
-- Linux headless Vulkan is wired; Linux native-window presentation is unavailable.
-  macOS windows use SDL Metal views. Mobile hosts are not packaged.
+- Linux headless, Wayland, and X11 Vulkan presentation are wired via SDL3
+  `nogfx_linux_window`. macOS windows use SDL Metal views. Mobile hosts are not packaged.
 - The bridge accepts compiled SPIR-V/metallib. Font shader source still needs a
   matching shader compiler and integration shader; it is not directly a PSO.
 - Native fatal diagnostics may abort, as documented by no-gfx. The bridge is not

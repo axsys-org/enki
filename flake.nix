@@ -18,7 +18,7 @@
       flake = false;
     };
     # Keep its newer nixpkgs pin for Metal 4, SDL3 and HarfBuzz GPU support.
-    nogfx.url = "github:axsys-org/no-gfx";
+    nogfx.url = "github:axsys-org/no-gfx/lf/vulkan-support";
   };
 
   outputs = {

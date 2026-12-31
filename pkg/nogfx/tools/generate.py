@@ -18,7 +18,7 @@ for path in headers:
         for stmt in body.split(';'):
             stmt=' '.join(stmt.split())
             if not stmt: continue
-            match=re.match(r'((?:const )?[\w]+)(.*)',stmt)
+            match=re.match(r'((?:(?:const|unsigned|signed)\s+)*[\w]+)(.*)',stmt)
             typ,decl=match.groups()
             for field in decl.split(','):
                 field=field.strip(); fm=re.fullmatch(r'([*\s]*(?:const\s*\*)?)\s*(\w+)(?:\[(\d+)\])?',field)
@@ -26,7 +26,7 @@ for path in headers:
                 ptr,fn,arr=fm.groups(); fields.append((typ+ptr.replace(' ',''),fn,arr))
         structs[name]=fields
 # Explicit adapters handle ownership-bearing structs and bytes.
-skip={'nogfx_gpu_range','nogfx_gpu_cpu_range','nogfx_gpu_heap','nogfx_texture_heap','nogfx_device_init','nogfx_swapchain_frame','si_batch','sf_optional_int','sf_bytes','si_text'}
+skip={'nogfx_gpu_range','nogfx_gpu_cpu_range','nogfx_gpu_heap','nogfx_texture_heap','nogfx_device_init','nogfx_swapchain_frame','nogfx_linux_window','si_batch','sf_optional_int','sf_bytes','si_text'}
 vectors={'nogfx_uint32x2','nogfx_uint32x3','nogfx_clear_color','sf_point','sf_vec','sf_bounds','sf_range','sf_unicode_range','si_point','si_rect','si_range'}
 # Each pointer/count pair is encoded as one row (or a bar for shader bytes).
 counts={'commands':'command_count','waits':'wait_count','color_targets':'color_target_count','colors':'color_count','variations':'variation_count','axes':'axis_count','features':'feature_count','scripts':'script_count','ranges':'count','items':'count','positions':'count','glyphs':'count','segments':'count','boxes':'count'}
@@ -66,7 +66,7 @@ for name,fields in structs.items():
 spec=(root/'TARGET_SPEC.md').read_text()
 ops=re.findall(r'^\| `(\w+)` \|',spec,re.M)
 assert len(ops)==len(set(ops))
-local=lambda n:n.startswith(('GfxDefault','Font')) or n in ('GfxGetBackend','GfxGetTextureFormatInfo','InputNoRange','InputNow','TextAnalyze')
+local=lambda n:n.startswith(('GfxDefault','Font','Diag')) or n in ('GfxGetBackend','GfxGetTextureFormatInfo','InputNoRange','InputNow','TextAnalyze')
 oldops=re.findall(r'NG_OP\("(\w+)"', (root/'include/ops.def').read_text()) if (root/'include/ops.def').exists() else []
 lateops=re.findall(r'NG_OP\("(\w+)"', (root/'include/buffer_ops.def').read_text())
 assert ops[:len(oldops)+len(lateops)]==oldops+lateops, 'opcode order is append-only'
